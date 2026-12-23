@@ -25,7 +25,7 @@ pub struct CodexTasks {
     // Read by the Unix control socket path; unused on non-Unix builds where
     // rpc() degrades to CODEX_OFFLINE.
     #[cfg_attr(not(unix), allow(dead_code))]
-    socket_path: PathBuf,
+    pub(crate) socket_path: PathBuf,
 }
 
 impl CodexTasks {
@@ -169,12 +169,15 @@ impl CodexTasks {
         }
         let directory = body["directory"].as_str().ok_or_else(actions::invalid)?;
         let relative = directory.strip_prefix('/').ok_or_else(actions::invalid)?;
-        let items = crate::transcript::list_workspace_files(
-            Some("/"),
-            Some("/"),
-            Some(relative),
-            Some(page),
-        )?;
+        let items = match body["query"].as_str().filter(|q| !q.is_empty()) {
+            Some(query) => crate::transcript::search_files(relative, query).await?,
+            None => crate::transcript::list_workspace_files(
+                Some("/"),
+                Some("/"),
+                Some(relative),
+                Some(page),
+            )?,
+        };
         if rt.current().await?["cwd"] != detail["cwd"] {
             return Err(runtime::stale());
         }

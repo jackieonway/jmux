@@ -118,16 +118,24 @@ function Card({
                   </label>
                 ))}
                 {(!q.options || q.isOther === true) && (
-                  <input
-                    type="text"
-                    aria-label={q.question}
-                    maxLength={16000}
-                    value={other.get(q.id) ?? ""}
-                    onChange={(e) => {
-                      write(new Map(other).set(q.id, e.target.value));
-                      if (!multi) set(new Map(values).set(q.id, []));
-                    }}
-                  />
+                  <label className="prompt-text">
+                    <span>
+                      {q.options
+                        ? t("其他回答", "Other answer")
+                        : t("输入回答", "Type an answer")}
+                    </span>
+                    <input
+                      type="text"
+                      aria-label={q.question}
+                      maxLength={16000}
+                      value={other.get(q.id) ?? ""}
+                      onChange={(e) => {
+                        write(new Map(other).set(q.id, e.target.value));
+                        if (!multi && e.target.value.trim())
+                          set(new Map(values).set(q.id, []));
+                      }}
+                    />
+                  </label>
                 )}
               </fieldset>
             );
@@ -165,24 +173,34 @@ export function Prompts({
   const [target, bind] = useState("");
   const sent = useRef(new Set<string>());
   const [notice, report] = useState("");
-  const autoOpened = useRef("");
+  const shown = useRef(new Set<string>());
   const [controller] = useState(() => new AbortController());
   useEffect(() => () => controller.abort(), [controller]);
-  const version = JSON.stringify([
-    binding(view),
-    prompts.map((p) => p.token).sort(),
-  ]);
+  const version = binding(view);
+  const questionTokens = JSON.stringify(
+    prompts
+      .filter((p) => p.kind === "questions")
+      .map((p) => p.token)
+      .sort(),
+  );
   useEffect(() => {
-    if (open && live && version !== target) menu.back();
-  }, [open, live, version, target]);
+    if (open && live && (version !== target || !prompts.length)) menu.back();
+  }, [open, live, version, target, prompts.length]);
   useEffect(() => {
-    const question = prompts.find(p => p.kind === "questions");
-    if (live && question && !menu.panel && autoOpened.current !== question.token) {
-      autoOpened.current = question.token;
+    if (!live) return;
+    const tokens: string[] = JSON.parse(questionTokens);
+    const previous = shown.current;
+    shown.current = new Set(tokens.filter((token) => previous.has(token)));
+    if (open && target === version) {
+      shown.current = new Set(tokens);
+    } else if (
+      !menu.panel &&
+      tokens.some((token) => !shown.current.has(token))
+    ) {
       bind(version);
       menu.open("approval");
     }
-  }, [live, version, menu.panel]);
+  }, [live, version, questionTokens, menu.panel, open, target]);
   if (!prompts.length) return null;
   async function reply(p: Prompt, answer: unknown) {
     if (
@@ -233,9 +251,14 @@ export function Prompts({
         {t("查看待处理", "Review requests")} · {prompts.length}
       </button>
       {open && target === version && (
-        <Panel label={t("审批与提问", "Requests")} close={menu.back} sheet>
+        <Panel
+          label={t("审批与提问", "Requests")}
+          close={menu.back}
+          className="prompt-panel"
+          sheet
+        >
           <button onClick={menu.back}>{t("关闭", "Close")}</button>
-          <p>{notice}</p>
+          <p role="status">{notice}</p>
           {prompts.map((p) => (
             <Card
               key={p.token}

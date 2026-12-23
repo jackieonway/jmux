@@ -1,3 +1,5 @@
+import { Suggestions } from "../features/Suggestions";
+import { KeyboardAssist } from "../features/KeyboardAssist";
 import { useEffect, useRef, useState } from "react";
 import { TerminalPane, loadTerminal } from "../features/Terminal";
 import { ClaudeTools } from "../features/ClaudeTools";
@@ -23,8 +25,8 @@ function choicesOnScreen(lines:string[]): Choice[] {
 type Pending = {text:string; seen:string[]; imageOnly:boolean; preserveDraft?:boolean};
 export type ClaudeDraft = {text:string; files:File[]; pending:Pending | null};
 type Detail = { session: { id: string; title: string; provider: string; model?: string; effort?:string; cwd:string }; messages: Turn[]; hasMore: boolean; cursorLost: boolean };
-export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: string; server: Server; t: Translate; menu: Menu; drafts:Map<string, ClaudeDraft>; back:()=>void }) {
-  const [screen, setScreen] = useState<"loading" | "chat" | "terminal">("loading");
+export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: initialTerminal }: { id: string; server: Server; t: Translate; menu: Menu; drafts:Map<string, ClaudeDraft>; back:()=>void; terminal?:boolean }) {
+  const [screen, setScreen] = useState<"loading" | "chat" | "terminal">(initialTerminal ? "terminal" : "loading");
   const [detail, setDetail] = useState<Detail>();
   const [title, setTitle] = useState("");
   const [error, setError] = useState("");
@@ -59,6 +61,8 @@ export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: st
   const [attempt, setAttempt] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const composing = useRef(false);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const [cursor, setCursor] = useState(0);
   const [draft, setDraft] = useState(() => drafts.get(id)?.text || "");
   const [pending, setPending] = useState<Pending | null>(() => drafts.get(id)?.pending || null);
   const [files, setFiles] = useState<File[]>(() => drafts.get(id)?.files || []);
@@ -77,10 +81,10 @@ export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: st
       setTitle(entry?.title || "");
       const supported = entry?.provider === "claude" && entry.claudeSessionId === id;
       setChatAvailable(supported);
-      setScreen(supported ? "chat" : "terminal");
+      setScreen(supported && !initialTerminal ? "chat" : "terminal");
     }).catch(() => { if (!c.signal.aborted) setScreen("terminal"); });
     return () => c.abort();
-  }, [id]);
+  }, [id, initialTerminal]);
   useEffect(() => {
     if (screen !== "chat") return;
     const c = new AbortController();
@@ -254,7 +258,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: st
     <button type="button" aria-label={t("详情", "Details")} onClick={() => menu.open("info")}>•••</button>
   </header>;
   if (screen === "loading") return <>{header}<main>{t("加载中…", "Loading…")}</main></>;
-  if (screen === "terminal") return <>{header}<TerminalPane id={id} server={server} t={t} menu={menu} /></>;
+  if (screen === "terminal") return <>{header}<TerminalPane autoConnect={initialTerminal} id={id} server={server} t={t} menu={menu} /></>;
   return <>{header}<div className="dedicated-chat conversation">
     {connected && !inputReady && <button type="button" className="prompt-toggle" onClick={() => setPromptOpen(!promptOpen)}>{promptOpen ? t("收起 Claude 提示", "Hide Claude prompt") : t("查看并处理 Claude 提示", "Show Claude prompt")}</button>}
     {promptOpen && choices.length > 0 && <section className="prompt-choices" role="alert"><strong>{t("Claude 需要你的选择", "Claude needs your choice")}</strong>{choices.map(choice => <button type="button" key={choice.number} aria-pressed={choice.selected} onClick={() => void selectChoice(choice.number)}>{choice.number}. {choice.label}</button>)}</section>}
@@ -264,6 +268,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: st
     {actionError && <p role="alert">{actionError}</p>}
     {detail && <Timeline provider="claude" t={t} rows={transcript(detail.messages, base, true)} earlier={detail.hasMore ? earlier : undefined} />}
     {!detail && !error && <p>{t("正在读取对话…", "Loading conversation…")}</p>}
+    <KeyboardAssist t={t} />
     <footer>
       <small role="status">{connected ? t("已连接 Claude", "Connected to Claude") : t("连接已断开或被其他设备占用", "Disconnected or controlled by another device")}{!connected && <button type="button" onClick={() => setAttempt(n => n + 1)}>{t("重新连接", "Reconnect")}</button>}</small>
       {connected && !inputReady && !promptOpen && <button type="button" onClick={() => { if (confirm(t("向 Claude 发送停止信号？", "Send a stop signal to Claude?")) && socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify({type:"input",data:"\x1b"})); }}>{t("停止", "Stop")}</button>}
@@ -272,13 +277,18 @@ export function DedicatedSession({ id, server, t, menu, drafts, back }: { id: st
       {modelNotice && <small role="status">{modelNotice}</small>}
       {detail && <div className="claude-model">{t("模型", "Model")} · {detail.session.model || t("CLI 默认（尚未记录）", "CLI default (not yet recorded)")} · {t("思考强度", "Reasoning")} · {detail.session.effort || t("CLI 默认", "CLI default")}</div>}
       <Selection t={t} extra={{files}} disabled={uploading || !!pending} change={value => setFiles(value.files || [])} />
+      {detail && !pending && !uploading && <Suggestions view={{id,cwd:detail.session.cwd,claudeBase:base}} t={t} value={draft} cursor={cursor} pick={(start,end,item) => {
+        setDraft(draft.slice(0,start)+item.value+draft.slice(end));
+        const pos=start+item.value.length; setCursor(pos);
+        requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
+      }}/>}
       <div className="composer">
-        <textarea aria-label={t("消息", "Message")} placeholder={t("发消息给 Claude…", "Message Claude…")} value={draft} readOnly={!!pending || uploading} style={{height:expanded ? "min(180px, 35vh)" : "44px"}} onCompositionStart={() => {composing.current = true;}} onCompositionEnd={() => {composing.current = false;}} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current && !matchMedia("(pointer:coarse)").matches) {e.preventDefault(); void send();} }} onChange={e => setDraft(e.target.value)} maxLength={12000} />
+        <textarea aria-label={t("消息", "Message")} placeholder={t("发消息给 Claude…", "Message Claude…")} value={draft} readOnly={!!pending || uploading} style={{height:expanded ? "min(180px, 35vh)" : "44px"}} onCompositionStart={() => {composing.current = true;}} onCompositionEnd={() => {composing.current = false;}} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current && !matchMedia("(pointer:coarse)").matches) {e.preventDefault(); void send();} }} ref={editor} onSelect={e => setCursor(e.currentTarget.selectionStart)} onChange={e => {setCursor(e.target.selectionStart);setDraft(e.target.value);}} maxLength={12000} />
         <div className="dedicated-toolbar">
           <div className="toolrow">
             {detail && <ClaudeTools base={base} cwd={detail.session.cwd} model={detail.session.model} server={server} t={t} disabled={uploading || !!pending} canSwitch={connected && inputReady && !uploading && !pending} switchModel={switchModel} insert={value => setDraft(old => value + old)} />}
             {server.capabilities.upload && <><input ref={fileInput} type="file" multiple hidden onChange={e => { const next = [...files, ...Array.from(e.target.files || [])]; if (validFiles(next)) setFiles(next); else setActionError(t("最多选择 4 个文件，每个不超过 10 MiB。", "Select up to four files, each at most 10 MiB.")); e.currentTarget.value = ""; }} /><button type="button" aria-label={t("添加文件", "Add files")} disabled={uploading || !!pending} onClick={() => fileInput.current?.click()}>＋</button></>}
-            <button type="button" aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起", "Collapse") : t("展开", "Expand")}</button>
+            <button type="button" onPointerDown={e => { if (e.pointerType === "touch") e.preventDefault(); }} aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起", "Collapse") : t("展开", "Expand")}</button>
           </div>
           <button type="button" className="primary" disabled={!connected || !inputReady || !detail || !!pending || uploading || (!draft.trim() && !files.length)} onClick={() => void send()}>{t("发送", "Send")}</button>
         </div>

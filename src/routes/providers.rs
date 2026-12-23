@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! `/api/providers/*`: external CLI spawn and home-directory suggestions.
+//! `/api/providers/*`: external CLI spawn and working-directory suggestions.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,7 +16,7 @@ use crate::auth::require_auth;
 use crate::errors::AppError;
 use crate::routes::{parse_json_body, query_params, query_string};
 use crate::state::AppState;
-use crate::tmux::home_dir_suggestions;
+
 use crate::util::json_response;
 
 const MAX_SPAWN_PROMPT_LENGTH: usize = 16_000;
@@ -37,49 +36,23 @@ fn valid_spawn_name(name: &str) -> bool {
 }
 
 fn expand_cwd(input: &str, home: &Path) -> Option<PathBuf> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
         return None;
     }
-    if trimmed == "~" {
+    if input == "~" {
         return Some(home.to_path_buf());
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return Some(home.join(rest));
+    if let Some(rest) = input.strip_prefix("~/") {
+        return Some(home.join(rest.trim_start_matches('/')));
     }
-    let path = PathBuf::from(trimmed);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        None
-    }
+    let path = Path::new(input);
+    path.is_absolute().then(|| path.to_path_buf())
 }
 
-fn ensure_home_cwd(path: &Path, home: &Path) -> Option<String> {
-    let home_real = fs::canonicalize(home).ok()?;
-    let Ok(relative) = path.strip_prefix(home) else {
-        return None;
-    };
-    let mut cursor = home.to_path_buf();
-    for component in relative.components() {
-        let name = component.as_os_str();
-        if name.is_empty() {
-            continue;
-        }
-        cursor.push(name);
-        let meta = fs::symlink_metadata(&cursor).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-    }
-    if !cursor.is_dir() {
-        return None;
-    }
-    let real = fs::canonicalize(&cursor).ok()?;
-    if !real.starts_with(&home_real) || !real.is_dir() {
-        return None;
-    }
-    Some(real.to_string_lossy().to_string())
+fn validate_cwd(input: &str, home: &Path) -> Option<String> {
+    let path: PathBuf = expand_cwd(input, home)?.components().collect();
+    crate::workspace::open(&path, true).ok()?;
+    Some(path.to_str()?.to_owned())
 }
 
 pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -88,9 +61,11 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         Err(r) => return r,
     };
     #[cfg(target_os = "linux")]
-    let sessions = crate::dedicated::list(&state, session.user.id);
+    let mut sessions = crate::dedicated::list(&state, session.user.id);
     #[cfg(not(target_os = "linux"))]
-    let sessions = Vec::<serde_json::Value>::new();
+    let mut sessions = Vec::<serde_json::Value>::new();
+
+    super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions);
     json_response(StatusCode::OK, &json!({"sessions":sessions}))
 }
 
@@ -287,11 +262,11 @@ pub async fn dedicated_files(
     };
     #[cfg(target_os = "linux")]
     {
-        let detail = match crate::dedicated::claude_history(&state, session.user.id, &id, None) {
+        let detail = match crate::dedicated::claude_entry(&state, session.user.id, &id) {
             Ok(v) => v,
             Err(e) => return e.into_response(),
         };
-        let Some(cwd) = detail["session"]["cwd"].as_str() else {
+        let Some(cwd) = detail["cwd"].as_str() else {
             return AppError::bare(409, "Workspace unavailable").into_response();
         };
         if parsed["expectedRoot"] != cwd {
@@ -302,6 +277,8 @@ pub async fn dedicated_files(
         };
         let result = if parsed["kind"] == "file" {
             crate::workspace::read_text("/", "/", path).map(|content| json!({"content":content}))
+        } else if let Some(query) = parsed["query"].as_str().filter(|q| !q.is_empty()) {
+            crate::transcript::search_files(path, query).await
         } else {
             crate::transcript::list_workspace_files(
                 Some("/"),
@@ -459,28 +436,16 @@ pub async fn spawn_external(
             }
         }
     }
-    let cwd_input = body_obj
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim())
-        .unwrap_or("");
-    if cwd_input.is_empty() {
+    let cwd_input = body_obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    if cwd_input.trim().is_empty() {
         return AppError::new(400, "EMPTY_CWD", "cwd is required.").into_response();
     }
     let home = crate::config::workspace_home();
-    let Some(expanded) = expand_cwd(cwd_input, &home) else {
+    let Some(cwd) = validate_cwd(cwd_input, &home) else {
         return AppError::new(
             400,
             "INVALID_CWD",
-            "cwd must be an existing directory under HOME (without symlinks).",
-        )
-        .into_response();
-    };
-    let Some(cwd) = ensure_home_cwd(&expanded, &home) else {
-        return AppError::new(
-            400,
-            "INVALID_CWD",
-            "cwd must be an existing directory under HOME (without symlinks).",
+            "cwd must be an accessible directory (without symlinks).",
         )
         .into_response();
     };
@@ -518,6 +483,7 @@ pub async fn spawn_external(
                 &cli,
                 &cwd,
                 (prompt.as_deref(), permission, model, effort),
+                None,
             )
             .await;
             #[cfg(not(target_os = "linux"))]
@@ -538,18 +504,125 @@ pub async fn dir_suggestions(
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
+    if !crate::capabilities::Capability::Terminal.enabled() {
+        return AppError::bare(403, "Disabled").into_response();
+    }
     let params = query_params(&uri);
-    let prefix = query_string(&params, "prefix").unwrap_or_default();
-    let (home, suggestions) = home_dir_suggestions(&prefix);
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "success": true,
-            "data": {
-                "home": home,
-                "suggestions": suggestions,
-                "fullAccessEnabled": true
+    let home = crate::config::workspace_home();
+    let prefix = params.get("prefix").map(String::as_str).unwrap_or_default();
+    let page = params.get("page").and_then(|v| v.parse().ok()).unwrap_or(0);
+    match directory_page(
+        &home,
+        prefix,
+        page,
+        params.get("hidden").is_some_and(|v| v == "1"),
+    ) {
+        Some(data) => json_response(StatusCode::OK, &json!({"success":true,"data":data})),
+        None => AppError::bare(400, "Directory unavailable").into_response(),
+    }
+}
+
+fn directory_page(
+    home: &Path,
+    input: &str,
+    page: usize,
+    hidden: bool,
+) -> Option<serde_json::Value> {
+    if input.len() > 4096 || input.chars().any(char::is_control) {
+        return None;
+    }
+    let path = if input.is_empty() {
+        home.to_path_buf()
+    } else {
+        expand_cwd(input, home).unwrap_or_else(|| home.join(input))
+    };
+    // An exact directory shows its children; an unfinished path filters its siblings.
+    let absolute = path.to_str()?;
+    let (parent, fragment) = absolute.rsplit_once('/')?;
+    let exact = (fragment != ".")
+        .then(|| crate::workspace::open(&path, true).ok())
+        .flatten();
+    let (dir, parent, fragment) = if let Some(dir) = exact {
+        (dir, path.as_path(), "")
+    } else {
+        if fragment.is_empty() || fragment == ".." || matches!(input, "" | "~") {
+            return None;
+        }
+        let parent = Path::new(if parent.is_empty() { "/" } else { parent });
+        (crate::workspace::open(parent, true).ok()?, parent, fragment)
+    };
+    let filter = fragment.to_lowercase();
+    let mut dirs: Vec<_> = crate::workspace::entries(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !e.file_type().ok()?.is_dir()
+                || !crate::workspace::allowed(&name)
+                || (!hidden && !fragment.starts_with('.') && name.starts_with('.'))
+                || !name.to_lowercase().starts_with(&filter)
+            {
+                return None;
             }
-        }),
+            Some(parent.join(name))
+        })
+        .collect();
+    dirs.sort();
+    let start = page.saturating_mul(50);
+    Some(
+        json!({"home":home, "suggestions":dirs.get(start..dirs.len().min(start.saturating_add(50))).unwrap_or_default(),"hasMore":dirs.len()>start.saturating_add(50),"fullAccessEnabled":true}),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn directory_picker_browses_home_and_pages() {
+    use std::fs;
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let home = base.join("home/user");
+    fs::create_dir_all(home.join("work/中文 项目")).unwrap();
+    fs::create_dir_all(base.join("outside/.hidden")).unwrap();
+    fs::create_dir(base.join("outside/.ssh")).unwrap();
+    for i in 0..52 {
+        fs::create_dir(home.join(format!("p{i:02}"))).unwrap();
+    }
+    std::os::unix::fs::symlink("/", home.join("link")).unwrap();
+    assert_eq!(
+        directory_page(&home, "~", 0, false).unwrap()["hasMore"],
+        true
+    );
+    assert_eq!(
+        directory_page(&home, "~/", 1, false).unwrap()["suggestions"],
+        json!([home.join("p50"), home.join("p51"), home.join("work")])
+    );
+    for prefix in ["~/work/".to_owned(), format!("{}/work/中", home.display())] {
+        assert_eq!(
+            directory_page(&home, &prefix, 0, false).unwrap()["suggestions"],
+            json!([home.join("work/中文 项目")])
+        );
+    }
+    assert!(directory_page(&home, "/", 0, false).is_some());
+    assert_eq!(
+        directory_page(&home, base.to_str().unwrap(), 0, false).unwrap()["suggestions"],
+        json!([base.join("home"), base.join("outside")])
+    );
+    assert_eq!(
+        directory_page(&home, &format!("{}/outside/.", base.display()), 0, false).unwrap()
+            ["suggestions"],
+        json!([base.join("outside/.hidden")])
+    );
+    for prefix in ["../", "link/", "~/missing/"] {
+        assert!(directory_page(&home, prefix, 0, false).is_none());
+    }
+    assert_eq!(validate_cwd("~", &home).as_deref(), home.to_str());
+    assert_eq!(validate_cwd("/", &home).as_deref(), Some("/"));
+    let outside = base.join("outside");
+    assert_eq!(
+        validate_cwd(outside.to_str().unwrap(), &home).as_deref(),
+        outside.to_str()
+    );
+    for path in ["~/link", "~/..", "~/missing", "outside"] {
+        assert!(validate_cwd(path, &home).is_none());
+    }
+    fs::remove_dir_all(base).unwrap();
 }

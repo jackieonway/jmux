@@ -3,6 +3,7 @@ import { read } from "../transport/read";
 import { status, type Row } from "./filter";
 export type Task = Row & {
   cwd?: string;
+  activeFlags?: string[] | null;
   projectId?: string;
   updatedAt?: number;
   parentThreadId?: string;
@@ -12,37 +13,43 @@ export type Task = Row & {
 type Page = { tasks: Task[]; nextCursor?: string | null };
 export function useSource(path: string) {
   const [rows, save] = useState<Task[]>([]),
-    [next, cursor] = useState<string>(),
     [failed, error] = useState(false),
-    [busy, setBusy] = useState(false);
-  const request = useRef<AbortController | null>(null),
-    retry = useRef<string | undefined>(undefined);
-  async function load(after?: string) {
+    [busy, setBusy] = useState(true);
+  const request = useRef<AbortController | null>(null);
+  async function load() {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     error(false);
-    retry.current = after;
+    const seen = new Set<string>();
+    const tasks: Task[] = [];
+    let after: string | undefined;
     try {
-      const page = await read<Page>(
-        path + (after ? "?" + new URLSearchParams({ cursor: after }) : ""),
-        controller.signal,
-      );
-      if (
-        !Array.isArray(page.tasks) ||
-        page.tasks.some((r) => !r || typeof r.id !== "string" || !r.id)
-      )
-        throw Error();
-      if (controller.signal.aborted) return;
-      save((old) => (after ? [...old, ...page.tasks] : page.tasks));
-      cursor(
-        page.nextCursor && page.nextCursor !== after
-          ? page.nextCursor
-          : undefined,
-      );
+      // 两个来源各自走完游标。首屏先展示，后续批量合并，避免每页重排项目。
+      for (;;) {
+        const page: Page = await read<Page>(
+          path + (after ? "?" + new URLSearchParams({ cursor: after }) : ""),
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        if (
+          !Array.isArray(page.tasks) ||
+          page.tasks.some((r) => !r || typeof r.id !== "string" || !r.id)
+        ) throw Error();
+        tasks.push(...page.tasks);
+        if (!page.nextCursor) break;
+        if (typeof page.nextCursor !== "string" || seen.has(page.nextCursor)) throw Error();
+        if (!after) save(tasks.slice());
+        seen.add(page.nextCursor);
+        after = page.nextCursor;
+      }
+      save(tasks);
     } catch {
-      if (!controller.signal.aborted) error(true);
+      if (!controller.signal.aborted) {
+        if (tasks.length) save(tasks);
+        error(true);
+      }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -51,7 +58,7 @@ export function useSource(path: string) {
     void load();
     return () => request.current?.abort();
   }, [path]);
-  return { rows, next, failed, busy, load, retry: () => load(retry.current) };
+  return { rows, failed, busy, load };
 }
 const priority = { wait: 0, run: 1, ready: 2, error: 3, unknown: 4 };
 export function mergeTasks(active: Task[], saved: Task[]) {
@@ -65,6 +72,7 @@ export function mergeTasks(active: Task[], saved: Task[]) {
       const projectId = a?.projectId || b?.projectId || a?.cwd || b?.cwd || "";
       return {
         ...row,
+        status: row.status === "active" && row.activeFlags?.length ? "waiting" : row.status,
         title: row.title || b?.title,
         projectId,
         projectPath: row.cwd || b?.cwd,

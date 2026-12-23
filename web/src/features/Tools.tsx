@@ -327,13 +327,45 @@ function Options({
     </>
   );
 }
+export function AttachmentPicker({ t, extra, change, disabled }: {
+  t: Translate;
+  extra: Extras;
+  change: (v: Extras) => void;
+  disabled: boolean;
+}) {
+  const [error, fail] = useState(false);
+  return (
+    <>
+      <label className="native-file-picker">
+        <Icon name="plus" size={18} />
+        <input
+          type="file"
+          multiple
+          disabled={disabled}
+          aria-label={t("添加文件", "Attach files")}
+          onChange={(e) => {
+            const next = [...(extra.files ?? []), ...Array.from(e.currentTarget.files ?? [])];
+            e.currentTarget.value = "";
+            if (!validFiles(next)) { fail(true); return; }
+            fail(false);
+            change({files: next});
+          }}
+        />
+      </label>
+      {error && (
+        <button type="button" role="alert" onClick={() => fail(false)}>
+          {t("最多 4 个文件，每个 ≤10 MiB", "4 files, ≤10 MiB each")}
+        </button>
+      )}
+    </>
+  );
+}
 export function Tools({
   view,
   t,
   extra,
   change,
   menu,
-  upload,
   server,
   insert,
   disabled,
@@ -343,19 +375,14 @@ export function Tools({
   extra: Extras;
   change: (v: Extras) => void;
   menu: Overlay;
-  upload: boolean;
   server: Server;
   insert: (s: string) => void;
   disabled: boolean;
 }) {
-  const input = useRef<HTMLInputElement>(null);
-  const [error, fail] = useState(false);
   const files = menu.panel === "files";
-  const attachments = menu.panel === "attachments";
   const commandPanel = menu.panel === "commands" || !!menu.panel?.startsWith("commands:");
   return (
     <>
-      {upload && <button type="button" aria-label={t("添加文件", "Attach files")} disabled={disabled} onClick={() => menu.open("attachments")}><Icon name="plus" size={18} /></button>}
       <button
         aria-label={t("模型与技能", "Model and skills")}
         disabled={disabled}
@@ -372,32 +399,15 @@ export function Tools({
           <Icon name="folder" size={18} />
         </button>
       )}
-      {error && (
-        <button role="alert" onClick={() => fail(false)}>
-          {t("最多 4 个文件，每个 ≤10 MiB", "4 files, ≤10 MiB each")}
-        </button>
-      )}
-      {(files || attachments || menu.panel === "options" || commandPanel) && (
+      {(files || menu.panel === "options" || commandPanel) && (
         <Panel label={t("输入工具", "Tools")} sheet close={menu.back}>
           <div className="tools">
             {files && <h2>{t("工作区", "Workspace")}</h2>}
-            {attachments && <h2>{t("添加文件", "Attach files")}</h2>}
             <button className="done" onClick={menu.back}>
               {t("关闭", "Close")}
             </button>
             <fieldset disabled={disabled}>
-              {attachments ? (
-                <div className="attachment-picker">
-                  <p>{t("选择图片或普通文件，最多 4 个，每个不超过 10 MiB。", "Choose up to four images or files, 10 MiB each.")}</p>
-                  <input type="file" multiple ref={input} aria-label={t("选择文件", "Choose files")} onChange={(e) => {
-                    const next = [...(extra.files ?? []), ...Array.from(e.target.files ?? [])];
-                    e.target.value = "";
-                    if (!validFiles(next)) { fail(true); return; }
-                    fail(false); change({files: next}); menu.back();
-                  }} />
-                  {error && <p role="alert">{t("最多 4 个文件，每个 ≤10 MiB", "4 files, ≤10 MiB each")}</p>}
-                </div>
-              ) : files ? (
+              {files ? (
                 view.cwd && (
                   <Files key={view.cwd} view={view} t={t} insert={insert} />
                 )

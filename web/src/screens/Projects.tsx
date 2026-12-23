@@ -7,12 +7,14 @@ import { headers, type View } from "../transport/task";
 import type { Server } from "../transport/read";
 export function Projects({
   go,
+  openTerminals,
   t,
   catalog,
   isActive,
   server,
 }: {
   go: (path: string) => void;
+  openTerminals: () => void;
   t: Translate;
   catalog: boolean;
   isActive: boolean;
@@ -77,9 +79,9 @@ export function Projects({
   return (
     <>
       <header className="top">
-        <span className="logo">
+        <button type="button" className="logo" aria-label={t("打开终端", "Open terminal")} onClick={openTerminals}>
           <Icon name="terminal" />
-        </span>
+        </button>
         <div className="min-w-0 flex-1">
           <h1>
             Codex{" "}
@@ -92,7 +94,9 @@ export function Projects({
             </span>
           </h1>
           <div className="scope-label">
-            {t("按项目 · 仅已加载", "By project · Loaded only")}
+            {busy || active.failed || saved.failed
+              ? t("按项目 · 部分统计", "By project · Partial counts")
+              : t("按项目 · 未归档", "By project · Unarchived")}
           </div>
         </div>
         <button
@@ -160,27 +164,11 @@ export function Projects({
       {[active, saved].map(
         (source, i) =>
           source.failed && (
-            <button className="notice" key={i} onClick={source.retry}>
+            <button className="notice" key={i} onClick={source.load}>
               {i
                 ? t("目录加载失败", "Catalog unavailable")
                 : t("活动列表失败", "Active list unavailable")}{" "}
               · {t("重试", "Retry")}
-            </button>
-          ),
-      )}
-      {[active, saved].map(
-        (source, i) =>
-          source.next &&
-          !source.failed && (
-            <button
-              className="w-full"
-              disabled={source.busy}
-              key={i}
-              onClick={() => source.load(source.next)}
-            >
-              {i
-                ? t("更多目录项", "More saved")
-                : t("更多活动项", "More active")}
             </button>
           ),
       )}

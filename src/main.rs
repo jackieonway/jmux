@@ -18,6 +18,7 @@ mod dedicated;
 mod errors;
 mod jwt;
 mod operations;
+mod push;
 mod realtime;
 mod routes;
 mod screen;
@@ -127,6 +128,8 @@ async fn main() {
     );
 
     let background = tokio::spawn(background_tasks(state.clone()));
+    #[cfg(target_os = "linux")]
+    tokio::spawn(push::watch_claude(state.clone()));
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -186,6 +189,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/codex-tasks", get(routes::codex_tasks::list_tasks))
         .route("/codex-tasks/catalog", get(routes::codex_tasks::catalog))
         .route("/codex-tasks/{id}", get(routes::codex_tasks::task_detail))
+        .route(
+            "/codex-tasks/{id}/terminal",
+            post(routes::codex_tasks::task_terminal),
+        )
+        .route("/claude/archive", put(routes::phone::archive_claude))
         .route(
             "/codex-tasks/{id}/release",
             post(routes::codex_tasks::release_view),
@@ -680,6 +688,7 @@ mod tests {
         let token = auth::generate_token(&state, &owner, None);
         let app = build_router(state);
         for path in [
+            "jmux/codex-tasks/t/terminal",
             "jmux/codex-tasks/t/messages",
             "jmux/codex-tasks/t/interrupt",
             "jmux/codex-tasks/t/commands",

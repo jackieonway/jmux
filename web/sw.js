@@ -59,3 +59,28 @@ self.addEventListener("fetch", (event) => {
         .then(async (c) => (await c.match(path)) || Response.error()),
     );
 });
+self.addEventListener("push", (event) => {
+  let payload;
+  try { payload = event.data?.json(); } catch {}
+  const {kind, id} = payload || {};
+  const session = ["codex-task", "session", "dedicated"].includes(kind) && typeof id === "string" && /^[\w-]{1,160}$/.test(id);
+  const zh = self.navigator.language.toLowerCase().startsWith("zh");
+  const provider = kind === "codex-task" ? "Codex" : "Claude";
+  event.waitUntil(self.registration.showNotification("JMux", {
+    body: session ? provider + (zh ? " 会话已完成一轮回复" : " turn completed") : (zh ? "本设备测试通知" : "Test notification"),
+    icon: "/icon-192.png",
+    tag: session ? `jmux-${kind}-${id}` : "jmux-test",
+    data: {path: session ? `/#/${kind}/${id}` : "/#/settings"},
+  }));
+});
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const path = event.notification.data?.path;
+  const url = new URL(typeof path === "string" && path.startsWith("/#/") ? path : "/", self.location.origin);
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({type:"window",includeUncontrolled:true});
+    const existing = windows.find(client=>client.url===url.href);
+    if (existing) return existing.focus();
+    return self.clients.openWindow(url.href);
+  })());
+});

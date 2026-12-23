@@ -25,7 +25,7 @@ export async function reloadToLatest() {
     // 清理失败时仍继续强制刷新；服务端会返回最新资源。
   }
   try {
-    await fetch("/reload", { method: "POST", cache: "no-store", keepalive: true });
+    await fetch("/reload", { method: "POST", cache: "no-store", keepalive: true, signal: AbortSignal.timeout(5000) });
   } catch {
     // 旧版服务没有该路由时继续刷新。
   }

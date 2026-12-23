@@ -16,7 +16,12 @@ let prompts = [choice],
 const answers = [];
 await run(
   async ({ browser, base }) => {
-    const page = await browser.newPage({ locale: "zh-CN" });
+    const page = await browser.newPage({
+      locale: "zh-CN",
+      isMobile: true,
+      hasTouch: true,
+      viewport: { width: 390, height: 844 },
+    });
     page.setDefaultTimeout(4500);
     const button = (name) => page.getByRole("button", { name, exact: true });
     const live = () => page.locator("[data-phase=live]").waitFor();
@@ -64,26 +69,31 @@ await run(
     assert.deepEqual(answers, ["decline"]);
     await update([], "task.prompt.submitted");
     await gone();
-    await update([
-      {
-        token: "form",
-        kind: "questions",
-        questions: [
-          { id: "q", question: "one", options },
-          { id: "m", question: "multiple", options, multiSelect: true },
-          { id: "f", question: "custom", options, isOther: true },
-        ],
-      },
-    ]);
-    await page.locator("dialog").waitFor();
-    await page.getByRole("radio").first().check();
+    const form = {
+      token: "form",
+      kind: "questions",
+      questions: [
+        { id: "q", question: "one", options },
+        { id: "m", question: "multiple", options, multiSelect: true },
+        { id: "f", question: "custom", options, isOther: true },
+      ],
+    };
+    await update([form]);
+    await page.locator("dialog:modal").waitFor();
+    await page.getByText("A", { exact: true }).first().tap();
+    assert(await page.getByRole("radio").first().isChecked());
     const check = page.getByRole("checkbox");
     await check.last().check();
     await check.first().check();
-    await page.getByRole("textbox", { name: "custom" }).fill("free");
-    await button("提交回答").click();
+    const custom = page.getByRole("textbox", { name: "custom" });
+    await custom.tap();
+    await page.keyboard.insertText("自己输入");
+    await update([form, { ...choice, token: "alongside" }]);
+    assert.equal(await custom.inputValue(), "自己输入");
+    await page.setViewportSize({ width: 390, height: 420 });
+    await button("提交回答").tap();
     await page.getByText(/已受理/).waitFor();
-    assert.deepEqual(answers[1], { q: "A", m: ["B", "A"], f: "free" });
+    assert.deepEqual(answers[1], { q: "A", m: ["B", "A"], f: "自己输入" });
     turn = "next";
     await update([], "task.turn.started");
     await gone();
@@ -92,6 +102,7 @@ await run(
     turn = "third";
     await update([], "task.turn.started");
     await gone();
+    await page.fill("#msg", "未发送的草稿");
     await update([choice]);
     await open();
     bootId = "restarted";
@@ -100,6 +111,13 @@ await run(
     assert(await button("拒绝").isDisabled());
     await button("关闭").click();
     await gone();
+    const confirmation = page.waitForEvent("dialog");
+    const click = button("重新加载").click();
+    const dialog = await confirmation;
+    assert.match(dialog.message(), /未发送的草稿/);
+    await dialog.dismiss();
+    await click;
+    assert.equal(await page.inputValue("#msg"), "未发送的草稿");
     bootId = "demo";
     await page.reload();
     await live();

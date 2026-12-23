@@ -8,12 +8,13 @@ JMux 是自托管的移动端 PWA，用于安全查看和控制长时间运行�
 - HTTP-only、SameSite=Strict 会话 Cookie；设备撤销立即断开会话和实时连接。
 - Codex 同线程历史、实时消息与受约束控制；发送、追问、中断和审批绑定线程、轮次与视图。
 - 只读观察已有 Claude/Codex tmux 窗格；需要输入时新建由 JMux 独占的专用 PTY。
-- 移动端 PWA、主题、语言、状态页、PWA 安装与可选通知偏好。
+- 移动端 PWA、主题、语言、状态页及可选的会话完成 Web Push 通知。
 - 默认仅监听 `127.0.0.1`，生产要求 HTTPS 域名与匹配的 WebAuthn RP ID。
 - 写能力默认关闭，通过 `JMUX_TASK_WRITE`、`JMUX_APPROVAL`、`JMUX_TERMINAL_WRITE`、`JMUX_UPLOAD` 等开关逐项开放；`JMUX_READ_ONLY=1` 可全局止损。
 
 ## 文档
 
+- [发布日志](CHANGELOG.md)：版本功能、安装与部署说明。
 - [架构文档](ARCHITECTURE.md)：系统结构、数据流、接口、安全边界与验收体系。
 - [开发文档](DEVELOPMENT.md)：本地构建、测试、CI、发布流程与仓库约定。
 - [部署文档](DEPLOYMENT.md)：下载、安装、systemd、Caddy/nginx/frp 等网络接入配置。

@@ -30,6 +30,24 @@ fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
             if !seen.insert((turn.as_str().ok_or_else(stale)?, id)) {
                 continue;
             }
+            // 仅向时间线投影服务端提供的摘要，避免通用消息映射带出原始内容。
+            if item["type"] == "reasoning" {
+                let summary: Vec<_> = item["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(64)
+                    .map(|part| {
+                        part.as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(16384)
+                            .collect::<String>()
+                    })
+                    .collect();
+                list.push(json!({"turnId":turn,"id":id,"type":"reasoning","summary":summary}));
+                continue;
+            }
             list.push(json!({"turnId":turn,"id":id,"type":item["type"],"images":super::images::references(item),"content":item["content"].as_array().map(|parts|parts.iter().filter(|p|p["type"]=="text").map(|p|json!({"text":p["text"]})).collect::<Vec<_>>()),"text":item["text"],"name":item["name"],"command":item["command"].as_str().map(|s|s.chars().take(16384).collect::<String>()),"output":item["aggregatedOutput"].as_str().map(|s|s.chars().take(32768).collect::<String>()),"commandStatus":item["status"],"exitCode":item["exitCode"],"changes":item["changes"].as_array().map(|changes| changes.iter().take(50).map(|c| json!({"path":c["path"],"kind":c["kind"],"diff":c["diff"].as_str().map(|v|v.chars().take(32768).collect::<String>())})).collect::<Vec<_>>()),"agentTool":item["tool"],"receiverThreadIds":item["receiverThreadIds"],"agentsStates":item["agentsStates"],"agentThreadId":item["agentThreadId"],"agentPath":item["agentPath"],"agentKind":item["kind"]}));
         }
     }
@@ -217,6 +235,22 @@ impl CodexTasks {
             .await?;
         rt.verify(session, view)?;
         Ok(page)
+    }
+}
+#[test]
+fn reasoning_history_only_projects_summary_in_both_formats() {
+    let item = json!({"id":"r","type":"reasoning","summary":["检查配置","验证结果"],
+        "content":[{"type":"text","text":"private"}],"text":"private","encryptedContent":"private"});
+    let expected =
+        json!({"turnId":"t","id":"r","type":"reasoning","summary":["检查配置","验证结果"]});
+    for (legacy, row) in [
+        (false, json!({"turnId":"t","item":item})),
+        (true, json!({"id":"t","items":[item]})),
+    ] {
+        assert_eq!(
+            entries(&json!({"data":[row]}), legacy).unwrap(),
+            std::slice::from_ref(&expected)
+        );
     }
 }
 #[test]

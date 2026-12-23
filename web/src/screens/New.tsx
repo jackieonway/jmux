@@ -14,12 +14,15 @@ export function NewSession({
   server,
   menu,
   go,
+  terminalCwd,
 }: {
   t: Translate;
   server: Server;
   menu: Menu;
   go: (path: string, replace?: boolean) => void;
+  terminalCwd?: string;
 }) {
+  const terminalOnly = terminalCwd !== undefined;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
     if (created && !menu.panel)
@@ -28,8 +31,8 @@ export function NewSession({
   const allowed = !!server.capabilities.terminalWrite;
   const [form, edit] = useState({
     cli: "codex",
-    cwd: "~",
-    name: "",
+    cwd: terminalCwd === "~" ? undefined : terminalCwd,
+    name: terminalOnly ? "codex-terminal" : "",
     permission: "restricted",
     model: "",
     effort: "",
@@ -51,27 +54,35 @@ export function NewSession({
   const locked = useRef(false),
     [life] = useState(() => new AbortController());
   useEffect(() => () => life.abort(), [life]);
+  const [dirState, setDirState] = useState<"loading" | "error" | "ready">("loading");
+  const [home, setHome] = useState("");
+  const [hidden, setHidden] = useState(false);
+  const [dirPage, setDirPage] = useState(0);
+  const [hasMore, setMore] = useState(false);
+  const [retry, reload] = useState(0);
+  const cwd = form.cwd ?? (home || "~");
+  function move(cwd: string) { edit(form => ({...form, cwd})); setDirPage(0); }
   useEffect(() => {
-    show([]);
-    if (!allowed || !(form.cwd === "~" || form.cwd.startsWith("~/")) || form.cwd.includes(".."))
-      return;
-    const c = new AbortController(),
-      timer = setTimeout(async () => {
-        try {
-          const r = await read<{ data: { suggestions: string[] } }>(
-            "/api/providers/fs/dir-suggestions?prefix=" +
-              encodeURIComponent(form.cwd === "~" ? "" : form.cwd.slice(2)),
-            c.signal,
-          );
-          if (!c.signal.aborted && Array.isArray(r.data.suggestions))
-            show(r.data.suggestions);
-        } catch {}
-      }, 250);
-    return () => {
-      clearTimeout(timer);
-      c.abort();
-    };
-  }, [form.cwd, allowed]);
+    if (!allowed) return;
+    show([]); setMore(false); setDirState("loading");
+    const c = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({prefix:form.cwd ?? "~",page:String(dirPage),hidden:hidden ? "1" : "0"});
+        const {data} = await read<{data:{home:string;suggestions:string[];hasMore?:boolean}}>(
+          `/api/providers/fs/dir-suggestions?${params}`, AbortSignal.any([c.signal,AbortSignal.timeout(8000)]));
+        if (!Array.isArray(data?.suggestions) || typeof data.home !== "string") throw Error();
+        if (c.signal.aborted) return;
+        setHome(data.home); show(data.suggestions); setMore(!!data.hasMore); setDirState("ready");
+      } catch { if (!c.signal.aborted) setDirState("error"); }
+    }, 150);
+    return () => {clearTimeout(timer); c.abort();};
+  }, [form.cwd, allowed, hidden, dirPage, retry]);
+  const absolute = cwd.startsWith("/") ? cwd : home && (
+    cwd === "~" ? home : `${home}/${cwd.replace(/^~\//, "")}`
+  );
+  const current = absolute.replace(/\/+/g, "/").replace(/\/+$/, "");
+  const parent = cwd && current ? current.slice(0, current.lastIndexOf("/")) || "/" : undefined;
   async function create() {
     if (locked.current || !allowed) return;
     locked.current = true;
@@ -85,6 +96,7 @@ export function NewSession({
         redirect: "error",
         body: JSON.stringify({
           ...form,
+          cwd,
           fullAccess: form.permission === "full",
           operationId: crypto.randomUUID(),
         }),
@@ -124,7 +136,10 @@ export function NewSession({
           className="fields launch"
           disabled={!allowed || state === "busy" || state === "unknown"}
         >
-          <div role="group" aria-label={t("提供方", "Provider")}>
+          {terminalOnly ? <>
+            <h2>{t("新建独立 Codex 终端", "New standalone Codex terminal")}</h2>
+            <p>{t("启动新的 Codex CLI，不会接管当前任务或发送对话内容。", "Starts a new Codex CLI without attaching to the task or sending its messages.")}</p>
+          </> : <div role="group" aria-label={t("提供方", "Provider")}>
             <h2>{t("提供方", "Provider")}</h2>
             <div className="providers">
               {["claude", "codex"].map((cli) => (
@@ -142,7 +157,7 @@ export function NewSession({
                 </button>
               ))}
             </div>
-          </div>
+          </div>}
           <label>
             {t("名称", "Name")}
             <input
@@ -158,29 +173,36 @@ export function NewSession({
             <input
               required
               list="dirs"
-              placeholder="~/project"
-              value={form.cwd}
-              onChange={(e) => edit({ ...form, cwd: e.target.value })}
+              placeholder={home || "/home/user"}
+              value={cwd}
+              onChange={(e) => move(e.target.value)}
             />
           </label>
           <div className="directory-picker">
             <span>{t("选择目录", "Choose a directory")}</span>
-            <button type="button" onClick={() => edit({...form, cwd: form.cwd === "~" ? "~/" : (form.cwd.replace(/\/$/, "").split("/").slice(0,-1).join("/") || "~") + "/"})}>{t("上一级", "Parent")}</button>
-            {dirs.map(d => <button type="button" key={d} onClick={() => edit({...form, cwd: "~/" + d + "/"})}>{d.split("/").at(-1)}/</button>)}
+            <button type="button" onClick={() => move(home || "~")}>{t("主目录", "Home")}</button>
+            <button type="button" disabled={!parent} onClick={() => { if (parent) move(parent); }}>{t("上一级", "Parent")}</button>
+            <button type="button" aria-pressed={hidden} onClick={() => {setHidden(!hidden);setDirPage(0);}}>{hidden ? t("隐藏点目录", "Hide dot folders") : t("显示隐藏目录", "Show hidden")}</button>
+            {dirState === "loading" && <span role="status">{t("正在读取目录…", "Loading…")}</span>}
+            {dirState === "error" && <button type="button" onClick={() => reload(n=>n+1)}>{t("读取失败，请检查目录路径或点此重试", "Check the directory path or tap to retry")}</button>}
+            {dirState === "ready" && !dirs.length && <span>{t("没有匹配的子目录", "No matching subfolders")}</span>}
+            {dirs.map(d => <button type="button" key={d} onClick={() => move(d)}><Icon name="folder" size={16}/>{d.split("/").at(-1)}/</button>)}
+            {dirPage > 0 && <button type="button" onClick={() => setDirPage(dirPage-1)}>{t("上一页", "Previous")}</button>}
+            {hasMore && <button type="button" onClick={() => setDirPage(dirPage+1)}>{t("下一页", "Next")}</button>}
           </div>
           <datalist id="dirs">
             {dirs.map((d) => (
-              <option key={d} value={"~/" + d} />
+              <option key={d} value={d} />
             ))}
           </datalist>
-          <label>
+          {!terminalOnly && <label>
             {t("初始提示", "Initial prompt")}
             <textarea
               rows={3}
               value={form.prompt}
               onChange={(e) => edit({ ...form, prompt: e.target.value })}
             />
-          </label>
+          </label>}
           <label>
             {t("模型", "Model")}
             <select value={form.model} onChange={(e) => edit({ ...form, model: e.target.value, effort: "" })}>
@@ -221,7 +243,7 @@ export function NewSession({
               {form.cli} · {form.name}
             </h2>
             <p>
-              {form.cwd} · {restricted} ·{" "}
+              {cwd} · {restricted} ·{" "}
               {form.model || t("默认模型", "Default model")} · {form.effort || t("默认强度", "Default effort")}
             </p>
             <p>
@@ -250,8 +272,8 @@ export function NewSession({
       {state === "invalid" && (
         <p role="alert">
           {t(
-            "创建被拒绝，请检查名称、主目录下的真实路径和权限。",
-            "Rejected. Check name, HOME directory and permissions.",
+            "创建被拒绝，请检查名称、工作目录路径和权限。",
+            "Rejected. Check the name, working directory and permissions.",
           )}
         </p>
       )}

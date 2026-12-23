@@ -1311,6 +1311,137 @@ pub fn list_workspace_files(
     Ok(json!({ "entries": out_entries, "hasMore": start.saturating_add(page_size) < items.len() }))
 }
 
+/// Rank exact names before prefixes, substrings and ordered subsequences.
+fn name_rank(name: &str, needle: &str) -> Option<u8> {
+    let lower = name.to_lowercase();
+    if lower == needle {
+        Some(0)
+    } else if lower.starts_with(needle) {
+        Some(1)
+    } else if lower.contains(needle) {
+        Some(2)
+    } else {
+        let mut chars = lower.chars();
+        needle
+            .chars()
+            .all(|wanted| chars.any(|c| c == wanted))
+            .then_some(3)
+    }
+}
+
+struct Search<'a> {
+    needle: &'a str,
+    remaining: usize,
+    results: Vec<(u8, usize, bool, String)>,
+}
+impl Search<'_> {
+    fn visit(&mut self, dir: &std::fs::File, prefix: &str, depth: usize) {
+        let Ok(entries) = crate::workspace::entries(dir) else {
+            return;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten().take(self.remaining) {
+            self.remaining -= 1;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !crate::workspace::allowed(&name) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            if let Some(rank) = name_rank(&name, self.needle) {
+                self.results
+                    .push((rank, depth, !kind.is_dir(), format!("{prefix}{name}")));
+            }
+            // Generated trees remain directly browsable, but don't starve source matches.
+            if kind.is_dir()
+                && depth < 24
+                && !matches!(
+                    name.as_str(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | ".cache"
+                        | ".venv"
+                        | "__pycache__"
+                        | "dist"
+                        | "build"
+                )
+            {
+                children.push((name.starts_with('.'), name));
+            }
+        }
+        children.sort();
+        for (_, name) in children {
+            if self.remaining == 0 {
+                break;
+            }
+            if let Ok(child) = crate::workspace::open_child(dir, &name) {
+                self.visit(&child, &format!("{prefix}{name}/"), depth + 1);
+            }
+        }
+    }
+}
+
+pub fn search_workspace_files(
+    root: &str,
+    directory: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Value, AppError> {
+    if !Path::new(root).is_absolute()
+        || directory.len() > 4096
+        || limit == 0
+        || query.len() > 255
+        || !crate::workspace::allowed(query)
+        || query.contains('/')
+        || (!directory.is_empty() && !directory.split('/').all(crate::workspace::allowed))
+    {
+        return Err(AppError::new(
+            400,
+            "INVALID_DIRECTORY",
+            "Invalid search request.",
+        ));
+    }
+    let dir = crate::workspace::open(&Path::new(root).join(directory), true)?;
+    let mut search = Search {
+        needle: &query.to_lowercase(),
+        remaining: 30000,
+        results: Vec::new(),
+    };
+    search.visit(&dir, "", 0);
+    search.results.sort_unstable();
+    let truncated = search.remaining == 0 || search.results.len() > limit;
+    let entries: Vec<_> = search
+        .results
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, file, path)| {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            json!({"name":name,"path":path,"kind":if file {"file"} else {"directory"}})
+        })
+        .collect();
+    Ok(json!({"entries":entries,"hasMore":false,"truncated":truncated}))
+}
+
+pub async fn search_files(directory: &str, query: &str) -> Result<Value, AppError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let busy = || AppError::bare(503, "Search busy");
+    let slot = SLOTS.try_acquire().map_err(|_| busy())?;
+    let (dir, query) = (directory.to_owned(), query.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        search_workspace_files("/", &dir, &query, 100)
+    })
+    .await
+    .map_err(|_| busy())?
+}
+
 // ---------------------------------------------------------------------------
 // Skill discovery
 // ---------------------------------------------------------------------------

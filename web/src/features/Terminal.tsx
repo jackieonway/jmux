@@ -46,11 +46,11 @@ const keys = {
   "↓": "\x1b[B",
   "→": "\x1b[C",
 };
-type Props = { t: Translate; menu?: Menu } & (
+type Props = { autoConnect?: boolean; t: Translate; menu?: Menu } & (
   | { mirror: Mirror; id?: never; server?: never }
   | { mirror?: never; id: string; server: Server }
 );
-export function TerminalPane({ mirror, id, server, t, menu }: Props) {
+export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props) {
   const [title, rename] = useState(""),
     [notice, report] = useState("");
   const pending = useRef(false);
@@ -64,7 +64,7 @@ export function TerminalPane({ mirror, id, server, t, menu }: Props) {
         }
       | undefined
     >(undefined);
-  const [attempt, start] = useState(mirror ? 1 : 0),
+  const [attempt, start] = useState(mirror || autoConnect ? 1 : 0),
     [status, set] = useState<"idle" | "connecting" | "ready" | "lost">("idle"),
     [copied, notify] = useState<boolean>();
   const target = JSON.stringify(

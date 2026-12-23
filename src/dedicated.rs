@@ -73,11 +73,24 @@ pub async fn launch(
     cli: &str,
     cwd: &str,
     options: (Option<&str>, &str, &str, &str),
+    thread: Option<&str>,
 ) -> Result<Value, AppError> {
     let (prompt, permission, model, effort) = options;
     static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LAUNCH.lock().await;
-    if list(state, user).len() >= 8 {
+    let sessions = list(state, user);
+    if let Some(thread) = thread {
+        if cli != "codex" || Uuid::parse_str(thread).is_err() {
+            return Err(failed());
+        }
+        if let Some(existing) = sessions
+            .iter()
+            .find(|s| s["provider"] == "codex" && s["codexThreadId"] == thread)
+        {
+            return Ok(existing.clone());
+        }
+    }
+    if sessions.len() >= 8 {
         return Err(failed());
     }
     let id = Uuid::new_v4();
@@ -103,6 +116,10 @@ pub async fn launch(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(thread) = thread {
+        let path = std::path::absolute(&state.codex.socket_path).map_err(|_| failed())?;
+        command.arg(thread).arg(path);
+    }
     // SAFETY: setsid is async-signal-safe; the broker does not inherit a service terminal.
     unsafe {
         command.pre_exec(|| {
@@ -113,7 +130,7 @@ pub async fn launch(
             }
         });
     }
-    let meta = json!({"id":id.to_string(),"title":name,"provider":cli,"owner":user,"dedicated":true,"model":model,"effort":effort,"permission":permission,"cwd":cwd,"claudeSessionId":if cli == "claude" {Some(id.to_string())} else {None}});
+    let meta = json!({"id":id.to_string(),"title":name,"provider":cli,"owner":user,"dedicated":true,"codexThreadId":thread,"model":model,"effort":effort,"permission":permission,"cwd":cwd,"claudeSessionId":if cli == "claude" {Some(id.to_string())} else {None}});
     state.db.set_config(&format!("pty:{id}"), &meta.to_string());
     if entry(state, user, id).is_none() {
         return Err(failed());
@@ -148,21 +165,12 @@ pub async fn launch(
     }
     Ok(meta)
 }
-/// Return only the transcript belonging to this owner's live dedicated Claude process.
-fn claude_messages(
-    state: &AppState,
-    user: i64,
-    id: &str,
-) -> Result<(Value, Vec<crate::transcript::NormalizedMessage>), AppError> {
-    let uuid = id.parse::<Uuid>().map_err(|_| failed())?;
-    let meta = entry(state, user, uuid).ok_or_else(failed)?;
-    if meta["provider"] != "claude"
-        || meta["claudeSessionId"] != id
-        || !socket(uuid)
-            .ok()
-            .and_then(|p| fs::symlink_metadata(p).ok())
-            .is_some_and(|m| m.file_type().is_socket())
-    {
+pub fn transcript_path(meta: &Value) -> Result<PathBuf, AppError> {
+    let uuid = meta["claudeSessionId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(failed)?;
+    if meta["provider"] != "claude" || meta["id"] != uuid.to_string() {
         return Err(failed());
     }
     let cwd = meta["cwd"]
@@ -181,6 +189,32 @@ fn claude_messages(
         .join("projects")
         .join(encoded)
         .join(format!("{uuid}.jsonl"));
+    Ok(path)
+}
+
+pub fn claude_entry(state: &AppState, user: i64, id: &str) -> Result<Value, AppError> {
+    let uuid = id.parse::<Uuid>().map_err(|_| failed())?;
+    let meta = entry(state, user, uuid).ok_or_else(failed)?;
+    if meta["provider"] != "claude"
+        || meta["claudeSessionId"] != id
+        || !socket(uuid)
+            .ok()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .is_some_and(|m| m.file_type().is_socket())
+    {
+        return Err(failed());
+    }
+    Ok(meta)
+}
+
+/// Return only the transcript belonging to this owner's live dedicated Claude process.
+fn claude_messages(
+    state: &AppState,
+    user: i64,
+    id: &str,
+) -> Result<(Value, Vec<crate::transcript::NormalizedMessage>), AppError> {
+    let meta = claude_entry(state, user, id)?;
+    let path = transcript_path(&meta)?;
     let messages = match crate::workspace::pinned(&path, false, Some(".claude")) {
         Ok(file) => {
             let metadata = file.metadata().map_err(|_| failed())?;
@@ -410,7 +444,7 @@ fn accept_input(master: &mut fs::File, lease: &mut SizeLease, line: &[u8]) -> io
     master.write_all(data.as_bytes())
 }
 pub fn broker(args: &[String]) -> io::Result<()> {
-    let [_, id, cli, permission, model, effort] = args else {
+    let [_, id, cli, permission, model, effort, resume @ ..] = args else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let id = id
@@ -443,6 +477,17 @@ pub fn broker(args: &[String]) -> io::Result<()> {
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
+    match resume {
+        [] => {}
+        [thread, path]
+            if cli == "codex"
+                && Uuid::parse_str(thread).is_ok()
+                && std::path::Path::new(path).is_absolute() =>
+        {
+            command.args(["resume", "--remote", &format!("unix://{path}"), thread]);
+        }
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    }
     if cli == "claude" {
         command.args(["--session-id", &id.to_string()]);
     }

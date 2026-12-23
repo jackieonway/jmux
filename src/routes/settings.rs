@@ -17,7 +17,7 @@ use crate::errors::AppError;
 use crate::routes::{parse_json_body, parse_json_object};
 use crate::state::AppState;
 use crate::tmux::{discover_sessions, ExternalCliSession};
-use crate::util::{b64url_decode, b64url_encode, json_response};
+use crate::util::json_response;
 
 const TEST_PUSH_COOLDOWN_MS: i64 = 3000;
 
@@ -30,53 +30,13 @@ fn bounded_string(value: Option<&Value>, max: usize) -> Option<String> {
     }
 }
 
-fn valid_push_endpoint(endpoint: &str) -> bool {
-    if endpoint.is_empty() || endpoint.len() > 2048 {
-        return false;
-    }
-    let Some((scheme, rest)) = endpoint.split_once("://") else {
-        return false;
-    };
-    if rest.contains('@') || rest.is_empty() {
-        return false;
-    }
-    match scheme {
-        "https" => true,
-        "http" => rest
-            .split('/')
-            .next()
-            .map(|h| h == "localhost" || h.starts_with("localhost:"))
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-fn valid_base64url_key(key: &str) -> bool {
-    if key.is_empty()
-        || key.len() > 512
-        || !key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return false;
-    }
-    match b64url_decode(key) {
-        Ok(bytes) => !bytes.is_empty() && b64url_encode(&bytes) == key,
-        Err(_) => false,
-    }
-}
-
 fn parse_push_subscription(body: &Map<String, Value>) -> Option<(String, String, String)> {
     let endpoint = body.get("endpoint")?.as_str()?;
-    if !valid_push_endpoint(endpoint) {
-        return None;
-    }
+    crate::push::endpoint(endpoint)?;
     let keys = body.get("keys")?.as_object()?;
     let p256dh = keys.get("p256dh")?.as_str()?;
     let auth = keys.get("auth")?.as_str()?;
-    if !valid_base64url_key(p256dh) || !valid_base64url_key(auth) {
-        return None;
-    }
+    crate::push::keys(p256dh, auth)?;
     Some((endpoint.to_string(), p256dh.to_string(), auth.to_string()))
 }
 
@@ -162,6 +122,11 @@ pub async fn put_locale(
     )
 }
 
+fn delivery(state: &AppState, session: &crate::auth::Session) -> Value {
+    json!({"enabled":crate::capabilities::Capability::Preferences.enabled(),
+        "registered":state.db.has_push_device(session.user.id,session.credential_id.as_deref(),session.version)})
+}
+
 pub async fn get_notification_preferences(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -173,7 +138,7 @@ pub async fn get_notification_preferences(
     let preferences = state.db.get_preferences(session.user.id);
     json_response(
         StatusCode::OK,
-        &json!({ "success": true, "preferences": preferences, "delivery":{"enabled":false,"sent":0} }),
+        &json!({ "success": true, "preferences": preferences, "delivery":delivery(&state,&session) }),
     )
 }
 
@@ -201,7 +166,7 @@ pub async fn put_notification_preferences(
     }
     json_response(
         StatusCode::OK,
-        &json!({ "success": true, "preferences": preferences, "delivery":{"enabled":false,"sent":0} }),
+        &json!({ "success": true, "preferences": preferences, "delivery":delivery(&state,&session) }),
     )
 }
 
@@ -625,10 +590,14 @@ pub async fn push_subscribe(
     let Some((endpoint, p256dh, auth)) = parse_push_subscription(&parsed) else {
         return invalid_subscription();
     };
-    match state
-        .db
-        .create_push_subscription(session.user.id, &endpoint, &p256dh, &auth)
-    {
+    match state.db.create_push_subscription(
+        session.user.id,
+        session.credential_id.as_deref(),
+        session.version,
+        &endpoint,
+        &p256dh,
+        &auth,
+    ) {
         Ok(()) => {}
         Err("endpoint_owned_by_another_user") => {
             return AppError::bare(409, "endpoint_owned_by_another_user").into_response();
@@ -666,10 +635,14 @@ pub async fn push_register(
     let Some((endpoint, p256dh, auth)) = parse_push_subscription(&parsed) else {
         return invalid_subscription();
     };
-    match state
-        .db
-        .create_push_subscription(session.user.id, &endpoint, &p256dh, &auth)
-    {
+    match state.db.create_push_subscription(
+        session.user.id,
+        session.credential_id.as_deref(),
+        session.version,
+        &endpoint,
+        &p256dh,
+        &auth,
+    ) {
         Ok(()) => {}
         Err("endpoint_owned_by_another_user") => {
             return AppError::bare(409, "endpoint_owned_by_another_user").into_response();
@@ -716,7 +689,7 @@ pub async fn push_unsubscribe(
 pub async fn push_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    _body: Bytes,
+    body: Bytes,
 ) -> Response {
     let session = match require_auth(&state, &headers) {
         Ok(s) => s,
@@ -727,7 +700,7 @@ pub async fn push_test(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     {
-        let guard = state.push_last_test.lock().unwrap();
+        let mut guard = state.push_last_test.lock().unwrap();
         if let Some(last) = guard.get(&session.user.id) {
             if now - *last < TEST_PUSH_COOLDOWN_MS {
                 return AppError::new(
@@ -738,30 +711,22 @@ pub async fn push_test(
                 .into_response();
             }
         }
+        guard.insert(session.user.id, now);
     }
-    state
-        .push_last_test
-        .lock()
-        .unwrap()
-        .insert(session.user.id, now);
-    let subscriptions = state.db.push_subscription_endpoints(session.user.id).len();
-    if subscriptions == 0 {
-        return AppError::new(
-            400,
-            "NO_PUSH_SUBSCRIPTIONS",
-            "No push subscription is registered for this account.",
-        )
-        .into_response();
-    }
-    // Delivery is a no-op without an external push gateway in this build.
+    let Ok(parsed) = parse_json_body(&body) else {
+        return invalid_subscription();
+    };
+    let Some(endpoint) = parsed["endpoint"].as_str() else {
+        return invalid_subscription();
+    };
+    let ok = crate::push::deliver(&state, session.user.id, endpoint, &json!({"kind":"test"})).await;
     json_response(
-        StatusCode::OK,
-        &json!({
-            "success": false,
-            "subscriptionCount": subscriptions,
-            "sent": 0,
-            "failed": 0, "skipped":subscriptions, "enabled":false
-        }),
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_GATEWAY
+        },
+        &json!({"success":ok,"sent":usize::from(ok),"enabled":true}),
     )
 }
 

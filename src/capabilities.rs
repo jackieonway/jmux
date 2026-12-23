@@ -67,7 +67,10 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 
 fn required(path: &str) -> Option<Capability> {
     let path = path.strip_prefix("/api/jmux").unwrap_or(path);
-    if path.starts_with("/api/settings/") || path == "/status/claude-quota" {
+    if path.starts_with("/api/settings/")
+        || path == "/status/claude-quota"
+        || path == "/claude/archive"
+    {
         return Some(Preferences);
     }
     if path == "/diagnostics" || path == "/codex-tasks/{id}/release" {
@@ -91,7 +94,7 @@ fn required(path: &str) -> Option<Capability> {
     if path == "/api/providers/dedicated/{id}/files" {
         return None;
     }
-    if path == "/api/providers/dedicated" {
+    if path == "/api/providers/dedicated" || path == "/codex-tasks/{id}/terminal" {
         return Some(Terminal);
     }
     if path.starts_with("/codex-tasks/") {

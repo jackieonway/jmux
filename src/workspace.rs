@@ -61,6 +61,26 @@ pub fn entries(file: &File) -> io::Result<std::fs::ReadDir> {
 pub fn entries(_: &File) -> io::Result<std::fs::ReadDir> {
     Err(io::ErrorKind::Unsupported.into())
 }
+
+/// Open a direct child directory from an already-pinned directory fd.
+/// Unlike `pinned`, this never reopens any parent path by name.
+#[cfg(target_os = "linux")]
+pub fn open_child(parent: &File, name: &str) -> Result<File, AppError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    if !allowed(name) {
+        return Err(unavailable());
+    }
+    let c = std::ffi::CString::new(name).map_err(|_| unavailable())?;
+    let flags =
+        libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_RDONLY | libc::O_DIRECTORY;
+    // SAFETY: live directory fd, NUL-terminated single component, O_DIRECTORY.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(unavailable());
+    }
+    // SAFETY: openat returned a unique, owned fd.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
 pub fn read_text(root: &str, expected: &str, relative: &str) -> Result<String, AppError> {
     use std::io::Read;
     if root != expected
@@ -149,5 +169,50 @@ fn replace_after_open() {
             ["entries"],
         serde_json::json!([])
     );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn recursive_search_rejects_escape_and_symlink() {
+    use crate::transcript::search_workspace_files;
+    use std::{fs, os::unix::fs::symlink};
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let root = base.join("root");
+    let outside = base.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), b"no").unwrap();
+    symlink(&outside, root.join("link")).unwrap();
+    let base_str = base.to_str().unwrap();
+    assert!(search_workspace_files(base_str, "../outside", "secret", 10).is_err());
+    let found = search_workspace_files(base_str, "root", "secret", 10).unwrap();
+    assert_eq!(found["entries"], serde_json::json!([]));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn recursive_search_finds_nested_entries() {
+    use crate::transcript::search_workspace_files;
+    use std::fs;
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let nested = base.join("alpha/beta");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("deep.txt"), b"ok").unwrap();
+    fs::write(base.join("other.md"), b"no").unwrap();
+    let root = base.to_str().unwrap();
+    let found = search_workspace_files(root, "", "deep", 100).unwrap();
+    assert_eq!(found["entries"][0]["path"], "alpha/beta/deep.txt");
+    assert_eq!(found["entries"][0]["kind"], "file");
+    assert_eq!(
+        search_workspace_files(root, "", "Dpt", 1).unwrap()["entries"][0]["path"],
+        "alpha/beta/deep.txt"
+    );
+    assert_eq!(
+        search_workspace_files(root, "", "bt", 1).unwrap()["entries"][0]["kind"],
+        "directory"
+    );
+    assert!(search_workspace_files(root, "", "..", 10).is_err());
     fs::remove_dir_all(base).unwrap();
 }

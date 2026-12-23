@@ -526,6 +526,13 @@ curl https://jmux.example.com/api/jmux/capabilities
 
 不要在共享 tmux 会话上开启通用写入。需要输入时使用 JMux 新建的专用 PTY。
 
+### 11.1 手机通知
+
+1. 使用 HTTPS 打开 JMux。iPhone、iPad 请先在 Safari 选择「添加到主屏幕」，再从主屏幕打开。确认没有通过 `JMUX_READ_ONLY=1` 或 `JMUX_PREFERENCES=0` 禁止偏好写入。
+2. 在「设置 → 通知」点击「启用并测试本机通知」，允许系统通知，检查通知栏。旧版本只启用过本地提醒的设备也需要执行一次。每台设备单独订阅，退出登录或撤销设备后需重新启用。
+3. 若测试请求失败，检查 JMux 服务端到手机浏览器推送域名（如 `web.push.apple.com`、`fcm.googleapis.com`、`updates.push.services.mozilla.com`）的 HTTPS 出站连接。若服务已接收但无横幅，检查系统通知权限、专注模式和浏览器设置。
+4. 保持「会话完成通知」开启，发送一个任务后锁屏验证，再点击通知返回对应会话。停用本机通知只取消该设备的订阅。
+
 ## 12. 验证清单
 
 ```bash

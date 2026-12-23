@@ -80,6 +80,69 @@ pub async fn catalog(State(state): State<Arc<AppState>>, headers: HeaderMap, uri
     }
 }
 
+pub async fn task_terminal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let parsed = match parse_json_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let result = state
+        .launches
+        .run(
+            &session.user.id.to_string(),
+            &format!("terminal:{id}"),
+            &parsed,
+            async {
+                let stale = crate::codex::runtime::stale;
+                require_thread_id(&id)?;
+                let view = parsed["attachment"].as_str().ok_or_else(stale)?;
+                let rt = state.codex.registry.bound(&session, &id, view)?;
+                let detail = rt.current().await?;
+                let cwd = detail["cwd"]
+                    .as_str()
+                    .filter(|path| std::path::Path::new(path).is_absolute())
+                    .ok_or_else(stale)?;
+                if detail["id"] != id
+                    || parsed["expectedRoot"] != cwd
+                    || require_auth(&state, &headers).is_err()
+                    || !crate::capabilities::Capability::Terminal.enabled()
+                {
+                    return Err(stale());
+                }
+                rt.verify(&session, view)?;
+                #[cfg(target_os = "linux")]
+                {
+                    let meta = crate::dedicated::launch(
+                        &state,
+                        session.user.id,
+                        &format!("Codex · {}", &id[..8]),
+                        "codex",
+                        cwd,
+                        (None, "default", "", ""),
+                        Some(&id),
+                    )
+                    .await?;
+                    Ok(json!({"id":meta["id"],"threadId":meta["codexThreadId"]}))
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(stale())
+            },
+        )
+        .await;
+    match result {
+        Ok(v) => json_response(StatusCode::OK, &v),
+        Err(e) => e.into_response(),
+    }
+}
+
 pub async fn task_detail(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -101,6 +164,17 @@ pub async fn task_detail(
         }
         None => state.codex.view(&session, &id).await,
     };
+    if let Ok(snapshot) = &result {
+        if let Some(view) = snapshot["attachment"].as_str() {
+            if let Ok(rt) = state.codex.registry.bound(&session, &id, view) {
+                rt.watch_completion(
+                    &state,
+                    session.user.id,
+                    snapshot["activeTurnId"].is_string(),
+                );
+            }
+        }
+    }
     match result {
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(err) => err.into_response(),

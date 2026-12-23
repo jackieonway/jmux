@@ -1,22 +1,25 @@
+import { headers } from "../transport/task";
+import type { Server } from "../transport/read";
 import { useRef, useState, useEffect } from "react";
 import { Icon, Badge } from "../design/kit";
-import { useFilter, label, status, type Row } from "../features/filter";
-import { read } from "../transport/read";
+import { useFilter, label, status } from "../features/filter";
+import { terminalPath, terminalSource, type TerminalRow } from "../features/terminalSources";
 import type { Translate } from "../app/shell";
-type Result = { sessions: Row[]; discovery?: string; tmuxRuntime?: string };
 export function Terminals({
   t,
   go,
   owned,
+  server,
   active,
 }: {
   t: Translate;
   go: (path: string) => void;
+  server: Server;
   owned: boolean;
   active: boolean;
 }) {
-  const [shared, save] = useState<Row[]>([]),
-    [dedicated, keep] = useState<Row[]>([]),
+  const [shared, save] = useState<TerminalRow[]>([]),
+    [dedicated, keep] = useState<TerminalRow[]>([]),
     [error, fail] = useState(false),
     [busy, loading] = useState(true),
     [unavailable, missing] = useState(false),
@@ -39,20 +42,17 @@ export function Terminals({
       running = true;
       loading(true);
       const [a, b] = await Promise.allSettled([
-        read<Result>("/api/jmux/sessions", signal),
+        terminalSource(false, signal),
         owned
-          ? read<Result>("/api/providers/dedicated", signal)
+          ? terminalSource(true, signal)
           : Promise.resolve({ sessions: [] }),
       ]);
       if (signal.aborted) return;
-      const ok =
-        a.status === "fulfilled" &&
-        Array.isArray(a.value.sessions) &&
-        a.value.discovery !== "unavailable";
-      const good = b.status === "fulfilled" && Array.isArray(b.value.sessions);
+      const ok = a.status === "fulfilled";
+      const good = b.status === "fulfilled";
       if (ok) {
         save(a.value.sessions);
-        missing(a.value.tmuxRuntime === "unavailable");
+        missing(a.value.unavailable);
       }
       if (good) keep(b.value.sessions);
       fail(!ok || !good);
@@ -67,13 +67,24 @@ export function Terminals({
       clearInterval(timer);
     };
   }, [refresh, active, owned]);
-  const { controls, visible } = useFilter(
-    [
-      ...shared.map((row) => ({ ...row, kind: "session" })),
-      ...dedicated.map((row) => ({ ...row, kind: "dedicated" })),
-    ],
-    t,
-  );
+  const [archiveMode, setArchiveMode] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [archiveError, setArchiveError] = useState(false);
+  const all = [...shared,...dedicated];
+  const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode),t);
+  async function archive(row:TerminalRow) {
+    if (saving) return;
+    setSaving(true); setArchiveError(false);
+    const archived = !row.archived;
+    try {
+      const response=await fetch("/api/jmux/claude/archive",{method:"PUT",headers:headers(server),signal:AbortSignal.timeout(10000),
+        body:JSON.stringify({kind:row.kind,id:row.id,generation:row.generation,archived})});
+      if (!response.ok || (await response.json()).archived !== archived) throw Error();
+      const change=row.kind === "session" ? save : keep;
+      change(old => old.map(v => v.id === row.id ? {...v,archived} : v));
+      expand(""); update(n=>n+1);
+    } catch { setArchiveError(true); } finally { setSaving(false); }
+  }
   const reload = () => {
     if (!busy) update((n) => n + 1);
   };
@@ -150,6 +161,8 @@ export function Terminals({
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
         {controls}
+        {archiveError && <p role="alert">{t("归档状态更新失败，请刷新重试。", "Archive failed. Refresh and retry.")}</p>}
+        {(archiveMode || all.some(row=>row.archived)) && <button className="archive-switch" onClick={()=>{setArchiveMode(!archiveMode);expand("");}}>{archiveMode ? t("返回未归档", "Back to active") : t("已归档", "Archived") + ` (${all.filter(row=>row.archived).length})`}</button>}
         <div className="scope">
           <span>
             {t("已加载范围 · 左滑查看操作", "Loaded only · Swipe for actions")}
@@ -175,6 +188,7 @@ export function Terminals({
         {visible.map((row) => {
           const key = row.kind + "/" + encodeURIComponent(row.id),
             mirror = row.kind === "session",
+            canArchive = row.provider === "claude" && !!server.capabilities.preferences,
             state = status(row.status);
           return (
             <article
@@ -182,6 +196,7 @@ export function Terminals({
               key={key}
               data-key={key}
               data-open={open === key}
+              data-archive={canArchive}
             >
               {open === key && (
                 <button
@@ -194,8 +209,9 @@ export function Terminals({
                   {mirror ? t("查看镜像", "Mirror") : t("详情", "Details")}
                 </button>
               )}
+              {open === key && canArchive && <button data-action className="action archive" disabled={saving} onClick={() => void archive(row)}>{archiveMode ? t("取消归档","Unarchive") : t("归档","Archive")}</button>}
               <div className="card" data-tone={state}>
-                <button className="enter" onClick={() => go(key)}>
+                <button className="enter" onClick={() => go(terminalPath(row))}>
                   <span className="row-title">
                     <span className="logo" data-provider={row.provider}>
                       <Icon

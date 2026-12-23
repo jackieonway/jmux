@@ -54,11 +54,13 @@ export function Panel({
   children,
   close,
   sheet = false,
+  className,
   label,
 }: {
   children: ReactNode;
   close: () => void;
   sheet?: boolean;
+  className?: string;
   label: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -76,7 +78,7 @@ export function Panel({
     <dialog
       ref={ref}
       aria-label={label}
-      className={sheet ? "sheet" : ""}
+      className={[sheet && "sheet", className].filter(Boolean).join(" ")}
       onCancel={(e) => {
         e.preventDefault();
         close();

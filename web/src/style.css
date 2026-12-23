@@ -108,6 +108,48 @@ button:disabled {
   padding-inline: 16px;
   border-radius: 16px;
 }
+.startup-notice {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: max(20px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  background: radial-gradient(ellipse at 50% 35%, light-dark(#e0f5f4, #12313d), transparent 66%), var(--bg);
+}
+.startup-notice section {
+  width: min(100%, 410px);
+  border-radius: 26px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  overflow: hidden;
+  text-align: center;
+  box-shadow: 0 18px 54px -22px light-dark(#144a5a40, #020912b0);
+  padding-bottom: 28px;
+}
+.startup-art {
+  color: light-dark(#188485, #52cebb);
+  padding: 14px 0 4px;
+  background:
+    linear-gradient(transparent 45%, var(--surface)),
+    radial-gradient(circle, light-dark(#90c8ca70, #4b848c66) 1px, transparent 1.2px) center / 16px 16px,
+    light-dark(#e4f8f6, #11333e);
+}
+.startup-art svg { width: 100%; height: clamp(100px, 21dvh, 178px); }
+.startup-notice h1 { font-size: clamp(22px, 6vw, 27px); padding: 0 16px; margin-top: 6px; }
+.startup-notice p { color: var(--sub); margin: 12px auto 25px; width: min(84%, 310px); line-height: 1.7; text-wrap: balance; }
+.startup-notice button { width: calc(100% - 52px); min-height: 52px; font-size: 17px; gap: 10px; border-radius: 14px; }
+.startup-notice small { display: block; margin-top: 10px; }
+.task-reload { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 16px; color: var(--ink); background: var(--select); }
+.task-reload button { border-radius: 10px; }
+@media (prefers-reduced-motion: no-preference) {
+  .reload-button:disabled svg { animation: reload-spin 1s linear infinite; }
+  @keyframes reload-spin { to { transform: rotate(360deg); } }
+}
+@media (max-height: 450px) {
+  .startup-art { padding: 0; }
+  .startup-art svg { height: 80px; }
+  .startup-notice section { padding-bottom: 16px; }
+  .startup-notice p { margin: 6px auto 14px; line-height: 1.45; }
+}
 .badge {
   white-space: nowrap;
   font-size: 12px;
@@ -180,6 +222,9 @@ dialog::backdrop {
 .frame {
   height: min(100dvh, var(--visible-height, 100dvh));
   padding-top: env(safe-area-inset-top);
+  position: fixed;
+  inset-inline: 0;
+  top: var(--visible-top, 0px);
 }
 .detail {
   height: 100%;
@@ -571,6 +616,19 @@ nav button[aria-current] svg {
 .conversation details > summary::before { content: "▸"; flex: none; }
 .conversation details[open] > summary::before { content: "▾"; }
 .conversation details > summary > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.conversation article.activity { margin-bottom: 6px; color: var(--sub); font-size: 13px; }
+.conversation .activity summary { min-height: 44px; align-items: center; gap: 8px; }
+.activity summary :is(strong, small) { flex: none; white-space: nowrap; }
+.activity summary :is(svg, small) { color: var(--accent); }
+.activity summary small.command-error { color: var(--danger); }
+.activity summary span { flex: 1; }
+.activity .commands summary span { font: 12.5px/1.5 ui-monospace, monospace; }
+.activity > details[open] > summary strong { color: var(--ink); }
+.activity > .thought[open] > summary span,
+.activity > .commands[open]:has(> .command-steps) > summary span { visibility: hidden; }
+.command-steps, .thought-text { margin: 0 0 10px 23px; padding-left: 14px; border-left: 2px solid var(--line); }
+.thought-text { font-size: 14px; line-height: 1.7; }
+.activity .tool-output { background: var(--surface); color: var(--ink); padding: 12px; border-radius: 10px; margin-bottom: 8px; }
 .project .task-card {
   display: block;
   width: 100%;
@@ -838,7 +896,7 @@ nav button[aria-current] svg {
   flex-wrap: wrap;
 }
 .composer textarea {
-  max-height: 44dvh;
+  max-height: calc(var(--visible-height, 100dvh) * .44);
 }
 .toolrow,
 .selection {
@@ -898,11 +956,15 @@ nav button[aria-current] svg {
   padding: 0 10px;
   background: var(--bg);
 }
+.terminal-choices { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.terminal-choices .file { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 12px; text-align: left; gap: 4px 10px; overflow-wrap: anywhere; }
+.terminal-choices .file code { grid-column: 1 / -1; color: var(--sub); }
 .done {
   justify-self: end;
   color: var(--accent);
 }
 .conversation footer {
+  flex: none;
   max-height: calc(var(--visible-height, 100dvh) * 0.65);
   overflow: auto;
 }
@@ -1247,7 +1309,14 @@ nav button[aria-current] svg {
 
 .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; font-size: 12px; }
 
-.attachment-picker input[type="file"] { display: block; width: 100%; min-height: 48px; padding: 8px; background: var(--bg); color: inherit; }
+.native-file-picker { position: relative; display: inline-grid; place-items: center; flex: none; min-width: 44px; min-height: 44px; color: var(--accent); border-radius: 10px; }
+.native-file-picker input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.native-file-picker:focus-within { outline: 2px solid var(--accent); }
+.native-file-picker:has(:disabled) { opacity: .45; }
+.prompt-panel { min-height: 0; max-height: min(85dvh, var(--visible-height, 85dvh)); overscroll-behavior: contain; }
+.prompt-panel .approval label { min-height: 44px; padding: 4px 0; }
+.prompt-panel .approval label.prompt-text { display: grid; gap: 4px; }
+.prompt-panel .prompt-text input { width: 100%; font-size: 16px; }
 
 .tools .skill-option { display: flex; align-items: flex-start; padding: 12px; border-radius: 12px; background: var(--bg); }
 .tools .skill-option[data-selected="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
@@ -1276,6 +1345,14 @@ nav button[aria-current] svg {
 .dedicated-chat { display:flex; flex-direction:column; flex:1; min-height:0; }
 .dedicated-chat-header { display:flex; align-items:center; justify-content:space-between; padding:4px 14px; }
 .dedicated-chat footer { flex:none; max-height:calc(var(--visible-height, 100dvh) * .65); overflow:auto; padding:8px 14px; }
+:root[data-keyboard] .detail:has(.composer),
+:root[data-keyboard] .dedicated-chat footer { padding-bottom: 0; }
+.keyboard-assist { display:none; }
+:root[data-keyboard-assist] .keyboard-assist {
+  display:flex; align-items:center; flex:none; gap:6px; padding-inline:16px;
+  color:var(--accent); font-size:13px; border-top:1px solid var(--line);
+}
+.keyboard-assist span { flex:1; color:var(--sub); }
 .dedicated-chat footer small { display:block; }
 .dedicated-chat .composer { display:block; }
 .dedicated-chat .composer textarea { width:100%; }
@@ -1291,3 +1368,13 @@ nav button[aria-current] svg {
 .prompt-choices { flex:none; display:grid; gap:4px; max-height:22vh; overflow:auto; padding:4px 8px; }
 .prompt-choices button { text-align:left; height:auto; min-height:40px; padding:7px 10px; border:1px solid var(--line); border-radius:10px; }
 .prompt-choices button[aria-pressed="true"] { border-color:var(--accent); }
+.directory-picker button { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; border: 1px solid var(--line); overflow-wrap: anywhere; }
+.directory-picker button svg { color: var(--accent); flex: none; }
+.directory-picker button[aria-pressed="true"], .archive-switch { background: var(--select); color: var(--accent); }
+.archive-switch { margin: 0 20px; border-radius: 12px; padding-inline: 16px; }
+.swipe[data-archive="true"][data-open="true"] .card { transform: translateX(-176px); }
+.swipe .action.archive { right: 88px; background: var(--solid); color: var(--on); font-weight: 650; }
+.settings .capture-button { display: flex; width: 100%; align-items: center; justify-content: center; gap: 10px; min-height: 48px; border-radius: 12px; font-weight: 650; }
+.settings .capture-button.secondary { border: 1px solid var(--accent); color: var(--accent); background: var(--select); }
+.settings .capture-button:active { transform: scale(.98); }
+.suggestions > button { overflow-wrap: anywhere; }

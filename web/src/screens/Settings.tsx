@@ -1,6 +1,8 @@
+import { Notifications } from "../features/Notifications";
+import { keyboardLayout } from "../app/viewport";
 import { useState, useRef, useEffect, type ReactNode } from "react";
 import type { Translate } from "../app/shell";
-import { Panel } from "../design/kit";
+import { Icon, Panel } from "../design/kit";
 import { Install } from "../features/Install";
 import { read, type Server } from "../transport/read";
 import { headers } from "../transport/task";
@@ -11,7 +13,7 @@ const prefs = "/api/settings/notification-preferences",
 type Device = { id: string; deviceName: string; lastUsedAt: number };
 type Preference = {
   preferences: { events: { stop: boolean } };
-  delivery: { enabled: boolean };
+  delivery: { enabled: boolean; registered?:boolean };
 };
 type Capture = { claude: { capture: string } };
 export function Settings({
@@ -36,9 +38,6 @@ export function Settings({
     [rev, refresh] = useState(0);
   const target = useRef<Device | undefined>(undefined),
     writing = useRef(false);
-  const [notificationPermission, setNotificationPermission] = useState(() => typeof Notification === "undefined" ? "unsupported" : Notification.permission);
-  const [notificationMessage, setNotificationMessage] = useState("");
-  const [localNoticeEnabled, setLocalNoticeEnabled] = useState(() => { try { return localStorage.getItem("jmux.ui.local-notifications") === "1"; } catch { return false; } });
   const [life] = useState(() => new AbortController());
   useEffect(() => () => life.abort(), [life]);
   const can = !!server.capabilities.preferences;
@@ -142,43 +141,35 @@ export function Settings({
               void write(prefs, "PUT", { events: { stop: e.target.checked } })
             }
           />
-          {t("完成通知偏好", "Completion preference")}
+          {t("会话完成通知", "Completion preference")}
         </label>
-        <button type="button" onClick={async () => {
-          if (!("Notification" in window) || !("serviceWorker" in navigator)) { setNotificationMessage(t("此浏览器不支持通知", "Notifications unavailable")); return; }
-          try {
-            const permission = await Notification.requestPermission();
-            setNotificationPermission(permission);
-            if (permission === "granted") {
-              const registration = await navigator.serviceWorker.ready;
-              await registration.showNotification("JMux", {body:t("本设备通知已启用", "Notifications enabled on this device"), tag:"jmux-test"});
-              try { localStorage.setItem("jmux.ui.local-notifications", "1"); setLocalNoticeEnabled(true); } catch { setNotificationMessage(t("本机偏好保存失败", "Could not save notification preference")); return; }
-              setNotificationMessage(t("测试通知已发出", "Test notification sent"));
-            } else setNotificationMessage(t("系统未授权通知", "Notification permission not granted"));
-          } catch { setNotificationMessage(t("通知不可用，请检查系统和浏览器设置", "Notification unavailable; check browser settings")); }
-        }}>{t("启用并测试本机通知", "Enable and test notifications")}</button>
-        {localNoticeEnabled && <button type="button" onClick={() => { try { localStorage.removeItem("jmux.ui.local-notifications"); } catch {} setLocalNoticeEnabled(false); }}>{t("停用本机通知", "Disable local notifications")}</button>}
-        <small>{t("仅监视当前打开的会话；关闭页面后的后台推送尚不可用。", "Only the open conversation is monitored; background push is unavailable.")} · {notificationPermission}</small>
-        {notificationMessage && <small role="status">{notificationMessage}</small>}
-        <small>
-          {notifications?.delivery?.enabled === false
-            ? t("推送未启用，仅保存偏好", "Push disabled. Preferences only.")
-            : t("送达状态未知", "Delivery unknown")}
-        </small>
+        {notifications && <Notifications active={active} t={t} server={server} canPush={can && notifications.delivery?.enabled===true}
+          registered={notifications.delivery?.registered} paused={!notifications.preferences?.events?.stop} onEnable={()=> {
+            setPrefs({...notifications,delivery:{...notifications.delivery,registered:true}});
+            if (!notifications.preferences?.events?.stop) void write(prefs,"PUT",{events:{stop:true}});
+          }}/>}
       </section>
       <section className="card">
         <h2>Claude · {t("配额采集", "Quota capture")}</h2>
         {capture === "off" || enabled ? (
-          <button disabled={busy || !can} onClick={() => menu.open("capture")}>
+          <button className={"capture-button " + (enabled ? "secondary" : "primary")} disabled={busy || !can} onClick={() => menu.open("capture")}>
+            <Icon name="pulse" size={20}/>
             {enabled
               ? t("停用采集", "Disable capture")
-              : t("启用采集", "Enable capture")}
+              : t("启用采集", "Enable capture")}<Icon name="next" size={18}/>
           </button>
         ) : (
           t("未知", "Unknown")
         )}
         {!can && <small>{t("偏好只读", "Preferences read-only")}</small>}
       </section>
+      {active && keyboardLayout() && (
+        <details className="card">
+          <summary>{t("键盘布局诊断", "Keyboard layout")}</summary>
+          <small>{t("上次输入时：窗口高度 / 可见高度 / 顶部偏移 / 键盘报告高度 / 输入栏下沿 / 文本框下沿", "Last edit: window / viewport / offset / keyboard / bar bottom / input bottom")}</small>
+          <code>{keyboardLayout()} px</code>
+        </details>
+      )}
       <section className="card preferences">
         <h2>{t("外观与语言", "Appearance and language")}</h2>
         {children}

@@ -70,7 +70,7 @@ jmux/
 |`DATABASE_PATH`|SQLite 路径|
 |`JMUX_TMUX_SOCKETS`|显式 tmux socket 清单，最多 8 项|
 |`JMUX_SESSION_DAYS`|会话天数，1..365，默认 30|
-|`JMUX_WORKSPACE_HOME`|工作目录根和专用 CLI HOME|
+|`JMUX_WORKSPACE_HOME`|新建时的默认工作目录和专用 CLI HOME|
 |`JMUX_SESSION_WATCH_POLLING`|强制轮询转录变化|
 |`JMUX_LIVE_NOTIFY`|关闭窗格输入提醒|
 |`JMUX_CUSTOM_TERMINAL_AGENTS`|自定义终端 agent 定义|
@@ -110,7 +110,7 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 |---|---|
 |`users`、`user_notification_preferences`|用户、语言与通知偏好；数据库触发器强制关闭不可用的 live-stop|
 |`passkey_credentials`、`pairing_tokens`、`auth_challenges`|Passkey 设备、配对码与一次性挑战|
-|`vapid_keys`、`push_subscriptions`|Web Push 材料与订阅；当前没有真实派发网关|
+|`vapid_keys`、`push_subscriptions`、`push_devices`|Web Push 密钥、订阅与登录设备版本绑定|
 |`projects`、`sessions`、`scan_state`|项目/会话缓存与扫描状态|
 |`app_config`|JWT secret、设备版本、专用终端归属等键值|
 |`viewport_events`|诊断与布局事件，保留 7 天|
@@ -162,15 +162,18 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 
 - 连接同用户 `${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock`，不是所有 CLI 进程都连接该实例。
 - `runtime.rs` 维护线程运行时、视图绑定、轮次与修订；陈旧视图、busy 状态和 URL 错误分别返回明确错误。
-- `history.rs` 合并线程历史与目录分页，按游标去重；保存任务不触发 resume。
+- `history.rs` 提供活动线程和当前账号未归档目录的分页接口。前端分别遍历两个游标，按线程 ID 去重，活动状态优先；未读完或失败时显示部分统计。
+- `notLoaded` 是已保存的就绪线程。读取历史、订阅 JMux 视图和起草消息不会唤醒它；发送时由 `actions.rs` 恢复指定线程，复核工作目录、状态和末轮后再发起新轮。
 - `actions.rs` 按线程、轮次、视图和请求 ID 校验发送/追问/中断/命令；拒绝过期目标，不猜审批赢家。
 - `prompts.rs` 只按服务端 questions 投影卡片，使用原请求 ID 答复；缺省单值，显式 multiSelect 且白名单选项才允许多选。
 - `events.rs` 不转发原始 daemon packet，不发布原始事件到全局总线；只投影可消费的 Task 事件，失效时要求重新订阅。
-- `images.rs` 从同一个可信 item 派生并解析图片引用；`X-JMux-View` 授权路径不能越权读取任意文件。
+- `images.rs` 依据 `X-JMux-View` 绑定的线程重新读取原消息，再从同一条消息解析图片引用。除工作目录外，Markdown 图片还可读取 `$CODEX_HOME/visualizations/YYYY/MM/DD/<当前线程 UUID>/` 内的生成图。不接受客户端传入的文件路径，拒绝跨线程、符号链接、多硬链接和无效图片。
 - `options.rs` 提交前重查模型和技能，最多 8 个技能；选项失效时保留草稿。
 
 ### 7.3 tmux 观察与专用 PTY
 
+- 项目页保留 `TerminalChoices`，可选共享窗格、专用 PTY 或创建独立终端。共享 Codex 窗格只提供镜像。
+- 会话页的终端按钮直接请求 `POST /api/jmux/codex-tasks/{id}/terminal`。需要终端控制权限，服务端核对视图、线程、工作目录和登录状态；优先复用当前账号绑定该线程的 PTY，否则用 `codex resume --remote unix://<控制套接字> <线程 UUID>` 接入同一 App Server。此操作会恢复已保存的线程，不按目录匹配，不自动发送提示或创建新线程。
 - `tmux.rs` 发现窗格、校验 socket、进程代际、PID 启动时间和祖先链；每次动作前重新验证，目标换代即拒绝。
 - `realtime.rs` 仅在订阅时采集；watch channel 只保存完整状态，不拼接部分增量。
 - `tmux/approval.rs` 把屏幕视为证据而非请求 ID，必须同时匹配活动工具记录；当前不向共享窗格发送审批答案。
@@ -184,13 +187,18 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 - 已验证独立 CLI 进程退出后 `--resume` 返回同一会话 ID；没有证据证明任意既有 CLI 具备原生双端订阅或结构化多写协议。
 - 已有 tmux 会话保持只读；提示卡不发送按键，不通过转录恢复或屏幕哈希绕过。
 - 只有 JMux 新建并独占的 PTY 可交互；专用 PTY 的单行适配器测试不等于原生双端写入或交互式 Claude TUI。
+- 专用 Claude 以 `claudeSessionId` 和会话所有者核对转录。对话页从 PTY 读取提示状态，只有识别到空输入行和就绪栏才放行普通发送；文本或附件发出后等待转录确认。切到终端页时释放对话页的连接，点击「连接」后由终端接手，切回对话再重新连接。
+- 简单编号单选可在对话中操作。多选、多问题、计划确认或未识别的交互不能假设为单选；保留终端人工处理路径。共享会话不复用这条专用输入通道。
+
+- Claude 共享窗格与专用终端都支持左滑或更多菜单归档。归档只改变当前账号的列表可见性，按专用终端 UUID 或共享窗格 ID 和进程代次区分；仍存活的终端可从「已归档」恢复，不停止进程或删除转录。
 
 ### 7.5 上传、工作区与操作去重
 
 - `JMUX_UPLOAD=1` 时每次最多 4 个文件、每个 10 MiB、完整 JSON 25 MiB；暂存目录限 256 MiB。
 - PNG/JPEG/GIF/WebP 解码并限制尺寸与并发行；其他文件保存在私有目录，通过路径交给 Codex 按需读取。
 - 未派发上传立即清除；已派发或结果未知保留至 24 小时过期，启动和每小时清理。
-- `workspace.rs` 在打开前固定路径组件，禁止“验证后再按名重开”的竞态；`JMUX_WORKSPACE_HOME` 限定根目录。
+- `workspace.rs` 在打开前固定路径组件，禁止“验证后再按名重开”的竞态；新建默认使用 `JMUX_WORKSPACE_HOME`（未配置时使用服务端用户的 HOME），可逐级浏览至 `/` 或手动输入绝对路径。目录建议每页 50 条，可显示隐藏目录，不跟随符号链接。
+- Codex 消息、目标和专用 Claude 对话使用同一个 `@` 建议组件。从当前工作目录或指定子目录递归匹配文件和目录名，按精确、前缀、子串、有序字符排列，插入绝对路径。每次最多访问 30000 项，深度 24，返回前 100 项；默认不深入依赖和构建目录，指定子目录后可单独检索。
 - `operations.rs` 对同一目标串行化写操作，内存保留最多 600 秒、每组 512 条去重记录；重启不保留，未知结果不自动重放。
 
 ### 7.6 状态与通知
@@ -198,12 +206,15 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 - 状态页显示采样值：系统资源、会话/任务、Codex 配额、Claude 配额和本地告警；过期显示未知，不把缺项显示为 0。
 - 资源 90% 为本地占用提示阈值，未接入推送；保存通知偏好不等于告警已投递。
 - Claude 配额通过安装 status-line 脚本采集；脚本安装失败只降级采集，不阻塞服务启动。
-- Push 订阅与 VAPID 材料可配置，但没有外部派发网关；完成通知 outbox 是本地能力，不代表移动端送达。
+- `push.rs` 使用设备订阅、公钥和 VAPID 向浏览器推送服务发送加密消息，只包含事件类型与导航 ID，不包含消息正文。只接受已知推送域名的 HTTPS 端点，不跟随重定向，404/410 移除失效订阅。发送前检查设备版本和账号偏好，退出或撤销后不再向该绑定发送。
+- Codex 监听 JMux 已接入线程的 `turn/completed`，中断不通知；离开页面后运行中的轮次最多保留 6 小时监听。Claude 在有订阅时每 4 秒检查存活的专用终端及有转录绑定的共享窗格，基于新追加的助手结束记录通知，不回放历史。服务重启期间的结束事件不会补发。
+- `web/sw.js` 在后台显示通知，点击后打开对应会话；测试接口只向当前请求指定且已绑定的端点发送。推送网关接受请求不等于手机已展示通知。
 
 ## 8. 前端架构
 
 - 技术栈：React 19、TypeScript 5.9、Vite 8、Tailwind CSS 4、react-markdown/remark-gfm；生产二进制不携带 Node。
 - `app/shell.tsx` 负责四个底部导航入口、认证、主题、语言、深链和全局浮层；路由使用 hash 形式。
+- `app/viewport.ts` 优先使用实际可见区域和键盘边界。竖屏触摸输入且浏览器未报告明显缩小时，显示可微调的键盘避让栏。调整值按窗口宽度保存在本机；最近一次输入的布局数值仅保留在本页内存，供「设置 → 键盘布局诊断」查看。
 - `screens/` 包含配对、终端列表、Codex 项目列表、共享会话、Codex 对话、新建、专用会话、状态、设置。
 - `features/` 包含时间线、Markdown、代码复制、草稿与附件、技能/模型选择、审批卡、工具面板、终端与安装提示。
 - `transport/` 封装服务端读取、Passkey、任务请求与版本兼容；写请求统一携带 boot/asset/protocol 头。
@@ -248,7 +259,22 @@ cargo clippy --locked --offline --all-targets -- -D warnings
 cargo build --release --locked --offline
 ```
 
-浏览器脚本按目标使用 `tests/gate.cjs`、`tests/dual.sh` 及 `web/tests/` 的界面、实时、CLI、PTY 与回滚测试。
+构建后在 `web/` 验证移动端项目统计、输入法、时间线与终端入口。后五项使用隔离网络、临时 HOME 与本地模型桩，需支持 `unshare -Urn` 并已安装相应 CLI 和 tmux。
+
+```bash
+cd web
+node tests/projects.mjs
+node tests/keyboard.mjs
+node tests/activity.mjs
+node tests/terminal-entry.mjs
+node tests/notifications.mjs
+export JMUX_TEST_BIN=../target/release/jmux
+JMUX_SAVED_TEST=1 bash tests/dual.sh
+JMUX_TERMINAL_TEST=1 bash tests/dual.sh
+JMUX_VISUAL_TEST=1 bash tests/dual.sh
+unshare -Urn sh -ec 'ip link set lo up; exec node tests/gate.cjs --claude'
+unshare -Urn sh -ec 'ip link set lo up; exec node tests/gate.cjs --claude-chat'
+```
 
 ## 10. 发布与回退
 

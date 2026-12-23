@@ -6,6 +6,7 @@ export type Message = {
   id: string;
   turnId: string;
   text?: string;
+  summary?: string[];
   content?: { text: string }[];
   name?: string;
   command?: string | null;
@@ -32,7 +33,7 @@ export type View = {
   interruption: string | null;
   actions: string[];
 };
-export type Phase = "sync" | "live" | "lost" | "saved" | "changed";
+export type Phase = "sync" | "live" | "lost" | "changed";
 export const binding = (v: View) =>
   JSON.stringify([
     v.id,
@@ -182,11 +183,7 @@ export function follow(
         if (signal.aborted) return;
         view = v;
         revision = v.revision;
-        if (v.status === "notLoaded") {
-          clearTimeout(timeout);
-          publish("saved", v);
-          return;
-        }
+        // 订阅的是 JMux 的视图事件，不会唤醒已保存的线程。发送后沿用该订阅接收新轮次。
         publish("sync", v);
         const socket = new WebSocket("/ws");
         ws = socket;
@@ -238,19 +235,28 @@ export function follow(
             if (m.revision <= revision) return;
             if (m.revision !== revision + 1) return restart();
             revision = m.revision;
-            if (m.kind === "task.message.delta") {
+            if (m.kind === "task.message.delta" || m.kind === "task.summary.delta") {
               if (typeof m.delta !== "string" || !m.turnId || !m.itemId)
                 return restart();
               const messages = [...view.messages];
               const i = messages.findIndex(
                 (row) => row.turnId === m.turnId && row.id === m.itemId,
               );
-              messages[i < 0 ? messages.length : i] = {
-                type: "agentMessage",
-                id: m.itemId,
-                turnId: m.turnId,
-                text: (messages[i]?.text || "") + m.delta,
-              };
+              const index = i < 0 ? messages.length : i;
+              const ids = { id: m.itemId, turnId: m.turnId };
+              if (m.kind === "task.summary.delta") {
+                const part = m.summaryIndex;
+                if (!Number.isInteger(part) || part < 0 || part >= 64) return restart();
+                const summary = [...(messages[i]?.summary ?? [])];
+                summary[part] = ((summary[part] || "") + m.delta).slice(0, 32768);
+                messages[index] = { ...ids, type: "reasoning", summary };
+              } else {
+                messages[index] = {
+                  ...ids,
+                  type: "agentMessage",
+                  text: (messages[i]?.text || "") + m.delta,
+                };
+              }
               view = { ...view, messages, revision };
               if (m.turnId !== view.activeTurnId && !pending) sync();
               else publish(pending ? "sync" : "live", view);

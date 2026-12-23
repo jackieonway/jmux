@@ -13,11 +13,13 @@ assert(validSkills(ids.slice(0, 8)) && !validSkills(ids));
 const s = "x".repeat(25 * MiB - 8);
 assert.equal(payload({ s }).length, 25 * MiB);
 assert.throws(() => payload({ s: s + "x" }));
-let data, late;
+let data, late, attachment = "one";
 await run(
   async ({ browser, base, state }) => {
     const p = await browser.newPage({
       locale: "zh-CN",
+      hasTouch: true,
+      isMobile: true,
       viewport: { width: 390, height: 844 },
     });
     p.setDefaultTimeout(4500);
@@ -101,28 +103,38 @@ await run(
     assert(await c.nth(8).isDisabled());
     await button("关闭").click();
     await p.locator("dialog").waitFor({ state: "hidden" });
-    await button("添加文件").click();
-    const chooserWait = p.waitForEvent("filechooser");
-    await p.locator("input[type=file]").click();
-    assert(await chooserWait);
-    await button("关闭").click();
+    const input = p.getByLabel("添加文件");
     const png = await p.evaluate(
       () => document.createElement("canvas").toDataURL().split(",")[1],
     );
-    const pick = async () =>
-      (await button("添加文件").click(), p)
-        .locator("input[type=file]")
-        .setInputFiles({
-          name: "a.png",
-          mimeType: "image/png",
-          buffer: Buffer.from(png, "base64"),
+    const pick = async (file, reconnect = false) => {
+      const chooserWait = p.waitForEvent("filechooser");
+      await input.tap();
+      const chooser = await chooserWait;
+      assert(chooser.isMultiple());
+      if (reconnect) {
+        await p.evaluate(() => {
+          Object.defineProperty(document, "hidden", {configurable: true, value: true});
+          document.dispatchEvent(new Event("visibilitychange"));
         });
-    await pick();
+        await p.locator("[data-phase=lost]").waitFor();
+        attachment = "after-picker";
+        await p.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await ready();
+      }
+      await chooser.setFiles(file);
+    };
+    const photo = {name: "a.png", mimeType: "image/png", buffer: Buffer.from(png, "base64")};
+    await pick(photo);
     await button("移除a.png").click();
     await p.waitForFunction(() => !window.urls.size);
-    await pick();
-    await button("添加文件").click();
-    await p.locator("input[type=file]").setInputFiles({name:"notes.txt", mimeType:"text/plain", buffer:Buffer.from("hello")});
+    await pick(photo);
+    await pick({name:"notes.txt", mimeType:"text/plain", buffer:Buffer.from("hello")}, true);
+    await button("移除notes.txt").waitFor();
+    await button("确认沿用").click();
     await p.click("#send");
     await p.locator("footer [role=alert]").waitFor();
     assert.equal(data.model, "m1");
@@ -198,7 +210,7 @@ await run(
       const id = path.split("/").at(-1);
       return {
         id,
-        attachment: id,
+        attachment: id === "one" ? attachment : id,
         cwd: "/demo",
         revision: 1,
         status: id === "two" ? "active" : "idle",

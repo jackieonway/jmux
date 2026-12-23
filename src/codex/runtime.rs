@@ -39,6 +39,8 @@ pub struct Snapshot {
     pub interrupt: Option<String>,
     pub content: u64,
     pub prompts: HashMap<String, Value>,
+    active_since: Option<Instant>,
+    last_notification: Option<String>,
     views: HashMap<String, (Option<String>, i64, Instant)>,
 }
 struct Call {
@@ -54,6 +56,7 @@ pub struct Runtime {
     pub subscribed: OnceCell<()>,
     pub writes: crate::operations::Operations,
     pub snapshot: Mutex<Snapshot>,
+    recipient: std::sync::OnceLock<(std::sync::Weak<crate::state::AppState>, i64)>,
     tx: mpsc::Sender<Call>,
     disconnected: AtomicBool,
 }
@@ -177,6 +180,7 @@ impl Registry {
             .to_string();
         validate_thread_id(&id)?;
         let rt = Runtime::attach(ws, &id);
+        rt.watch_completion(state, session.user.id, false);
         let _ = rt.subscribed.set(());
         {
             let mut slots = self.0.lock().unwrap();
@@ -238,6 +242,16 @@ impl Registry {
     }
 }
 impl Runtime {
+    pub fn watch_completion(&self, state: &Arc<crate::state::AppState>, user: i64, active: bool) {
+        let _ = self.recipient.set((Arc::downgrade(state), user));
+        if active {
+            self.snapshot
+                .lock()
+                .unwrap()
+                .active_since
+                .get_or_insert_with(Instant::now);
+        }
+    }
     pub fn live(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && !self.tx.is_closed()
     }
@@ -378,6 +392,7 @@ impl Runtime {
             return Err(AppError::new(409, "OUTCOME_UNKNOWN", "Refresh task list."));
         }
         let rt = Self::attach(ws, id);
+        rt.watch_completion(&permit.state, permit.session.user.id, false);
         let _ = rt.subscribed.set(());
         slots.insert(key, Arc::new(OnceCell::new_with(Some(rt))));
         Ok(json!({"threadId":id}))
@@ -399,6 +414,7 @@ impl Runtime {
             subscribed: OnceCell::new(),
             writes: Default::default(),
             snapshot: Mutex::default(),
+            recipient: Default::default(),
             disconnected: AtomicBool::new(false),
         });
         let handle = Arc::downgrade(&rt);
@@ -443,6 +459,21 @@ impl Runtime {
             s.prompts.remove(&p["requestId"].to_string());
         } else if matches!(method, "turn/started" | "turn/completed") {
             let turn = p["turn"]["id"].as_str();
+            if method == "turn/started" {
+                s.active_since = Some(Instant::now());
+            } else {
+                s.active_since = None;
+                if let (Some(turn), Some((state, user))) = (turn, self.recipient.get()) {
+                    if s.last_notification.as_deref() != Some(turn)
+                        && p["turn"]["status"] != "interrupted"
+                    {
+                        s.last_notification = Some(turn.to_owned());
+                        if let Some(state) = state.upgrade() {
+                            crate::push::completed(state, *user, "codex-task", &self.thread);
+                        }
+                    }
+                }
+            }
             s.prompts.retain(|_, q| {
                 let owner = q["params"]["turnId"].as_str();
                 method == "turn/started" && turn.is_some() && owner == turn
@@ -483,7 +514,8 @@ impl Runtime {
                     pending.retain(|_,c|!c.is_closed());
                     let Some(rt)=handle.upgrade() else {break};
                     let mut s=rt.snapshot.lock().unwrap();s.views.retain(|_,(_,_,at)|at.elapsed()<TTL);
-                    if pending.is_empty() && s.views.is_empty() && s.prompts.is_empty() && idle.elapsed()>Duration::from_secs(60){break;}
+                    let running=s.active_since.is_some_and(|start| start.elapsed()<Duration::from_secs(6*3600));
+                    if !running && pending.is_empty() && s.views.is_empty() && s.prompts.is_empty() && idle.elapsed()>Duration::from_secs(60){break;}
                 }
                 call=rx.recv()=>{
                     let Some(mut call)=call else{break};if call.result.is_closed(){continue;}

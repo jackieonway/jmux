@@ -39,7 +39,22 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   const settings = () => page.locator("nav button").last().click();
   await settings();
   await page.getByText(/其他设备/).waitFor();
-  await page.getByText(/推送未启用/).waitFor();
+  await btn("启用并测试本机通知").waitFor();
+  const ec = require("node:crypto").createECDH("prime256v1");
+  const subscription = {endpoint:"https://web.push.apple.com/isolated-fixture",keys:{
+    p256dh:ec.generateKeys().toString("base64url"),auth:Buffer.alloc(16,3).toString("base64url")
+  }};
+  const enrolled = () => page.evaluate(async () => (await (await fetch("/api/settings/notification-preferences")).json()).delivery.registered);
+  assert.equal(await enrolled(),false);
+  const registered=await page.evaluate(async sub=>{
+    const info=await (await fetch("/api/jmux/capabilities")).json();
+    const headers={"Content-Type":"application/json","X-JMux-Protocol":String(info.protocolVersion),"X-JMux-Boot":info.bootId,"X-JMux-Assets":info.assetRevision};
+    const result=await fetch("/api/settings/push/subscribe",{method:"POST",headers,body:JSON.stringify(sub)});
+    return (await result.json()).device?.registered;
+  },subscription);
+  assert.equal(registered,true);
+  assert.equal(await enrolled(),true);
+  assert.equal(await other.evaluate(async () => (await (await fetch("/api/settings/notification-preferences")).json()).delivery.registered),false);
   await page.locator("select").selectOption("dark");
   await btn("中文 / EN").click();
   await page.getByText("Sign out").waitFor();
@@ -53,9 +68,11 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await page.locator("dialog").waitFor({ state: "hidden" });
   assert.equal(writes, 0);
   assert(!fs.existsSync(home + "/.claude/settings.json"));
-  await page.getByRole("checkbox").click();
-  await until(() => page.getByRole("checkbox").isChecked());
-  await page.getByText(/推送未启用/).waitFor();
+  const stop = page.getByRole("checkbox");
+  const initial = await stop.isChecked();
+  await stop.click();
+  await until(async () => (await stop.isChecked()) !== initial);
+  await btn("启用并测试本机通知").waitFor();
   await page
     .getByText(/其他设备/)
     .locator("..")
@@ -73,6 +90,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   assert.equal(await page.locator(".frame").count(), 0);
   await page.click("#pair-go");
   await settings();
+  await until(async () => (await enrolled()) === false);
   await btn("撤销").click();
   await page
     .locator("dialog")
@@ -82,6 +100,6 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await page.locator("#pair-code").waitFor();
   assert.equal(await page.locator(".frame").count(), 0);
   console.log(
-    "双虚拟设备真实认证、主题语言持久化无重连、拒绝采集、仅保存偏好、异端撤销断流、退出再登录与自撤销清屏通过",
+    "双虚拟设备真实认证、主题语言持久化无重连、拒绝采集、推送设备隔离和退出失效、异端撤销断流、退出再登录与自撤销清屏通过",
   );
 };

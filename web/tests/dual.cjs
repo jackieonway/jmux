@@ -66,7 +66,9 @@ module.exports = async ({
         res.end();
         return;
       }
-      const text = "fixture-reply-" + n;
+      const text = process.env.JMUX_VISUAL_TEST && n === 1
+        ? `扫码配对：\n\n![当前会话图片](${home}/.codex/visualizations/2026/12/23/${threadId}/pair.png)`
+        : "fixture-reply-" + n;
       const item = {
         type: "message",
         id: "msg_" + n,
@@ -101,7 +103,7 @@ module.exports = async ({
     fs.writeFileSync(home + "/input.txt", "demo");
     fs.symlinkSync("/nonexistent", home + "/outside-link");
   }
-  const cli = start("codex", [
+  const cliArgs = [
     "app-server",
     "--listen",
     "unix://" + control,
@@ -115,10 +117,15 @@ module.exports = async ({
     "analytics.enabled=false",
     "-c",
     "check_for_update_on_startup=false",
-  ]);
-  cli.stdout.resume();
-  cli.stderr.resume();
-  await until(() => fs.existsSync(control));
+  ];
+  async function launch() {
+    const child = start("codex", cliArgs);
+    child.stdout.resume();
+    child.stderr.resume();
+    await until(() => fs.existsSync(control));
+    return child;
+  }
+  const cli = await launch();
   const bridge = await listen(
     net.createServer((socket) => {
       const unix = track(net.connect(control));
@@ -126,12 +133,10 @@ module.exports = async ({
       socket.on("close", () => unix.destroy());
     }),
   );
-  ws = new WebSocket("ws://127.0.0.1:" + bridge);
-  await once(ws, "open");
   const events = [],
     pending = new Map();
   let seq = 0;
-  ws.onmessage = (e) => {
+  const receive = (e) => {
     const v = JSON.parse(e.data);
     if (v.method) {
       events.push(v);
@@ -151,11 +156,17 @@ module.exports = async ({
       });
       ws.send(JSON.stringify({ id, method, params }));
     });
-  await call("initialize", {
-    clientInfo: { name: "probe", version: "1.0" },
-    capabilities: { experimentalApi: true },
-  });
-  ws.send(JSON.stringify({ method: "initialized" }));
+  async function connect() {
+    ws = new WebSocket("ws://127.0.0.1:" + bridge);
+    await once(ws, "open");
+    ws.onmessage = receive;
+    await call("initialize", {
+      clientInfo: { name: "probe", version: "1.0" },
+      capabilities: { experimentalApi: true },
+    });
+    ws.send(JSON.stringify({ method: "initialized" }));
+  }
+  await connect();
   const { thread } = await call("thread/start", {
     cwd: home,
     approvalPolicy: "untrusted",
@@ -163,6 +174,20 @@ module.exports = async ({
     ephemeral: false,
   });
   const threadId = thread.id;
+  if (process.env.JMUX_VISUAL_TEST) {
+    const dir=`${home}/.codex/visualizations/2026/12/23/${threadId}`;
+    fs.mkdirSync(dir,{recursive:true});
+    fs.copyFileSync(require("node:path").join(__dirname,"../public/icon-192.png"),dir+"/pair.png");
+  }
+  if (process.env.JMUX_TERMINAL_TEST === "1") {
+    fs.mkdirSync(home+"/my project/文件目录",{recursive:true});
+    fs.writeFileSync(home+"/my project/文件目录/HelloWorld.rs","demo");
+    const cli = require("node:child_process").execFileSync("which", ["codex"], opts).toString().trim();
+    fs.symlinkSync(cli, home + "/codex");
+    fs.symlinkSync(process.execPath, home + "/node");
+    fs.symlinkSync("/usr/bin/tmux", home + "/tmux");
+    opts.env.JMUX_TMUX_SOCKETS = JSON.stringify([{ path: home + "/test.sock" }]);
+  }
   const send = (text) =>
     call("turn/start", { threadId, input: [{ type: "text", text }] });
   const trace = [];
@@ -173,6 +198,16 @@ module.exports = async ({
   await until(() => events.some((e) => e.method === "turn/completed"));
   mark("外端", "创建测试线程并完成首轮");
   console.log("外端已创建测试线程并完成首轮");
+  const saved = process.env.JMUX_SAVED_TEST === "1";
+  if (saved) {
+    // 重启隔离的测试进程，保留磁盘历史，不保留内存中的活动线程。
+    ws.close();
+    cli.kill();
+    await once(cli, "exit");
+    fs.rmSync(control, { force: true });
+    await launch();
+    await connect();
+  }
   return async function shared(page) {
     const writes = [];
     page.on("request", (r) => {
@@ -191,11 +226,76 @@ module.exports = async ({
     });
     await page.locator("nav button").nth(1).click();
     const card = page.locator(`[data-id="${threadId}"]`);
+    const picture = process.env.JMUX_VISUAL_TEST ? page.waitForResponse(r=>r.url().includes("/item-image?")) : null;
     await card.waitFor();
+    if (saved) {
+      assert.equal(await card.locator(".badge").getAttribute("data-state"), "ready");
+      await card.getByText("已保存").waitFor();
+    }
     const query = page.locator(".codex input");
     await query.fill(threadId.slice(0, 6));
     await card.click();
     const live = () => page.locator("[data-phase=live]").waitFor();
+    if (picture) {
+      const response = await picture;
+      assert.equal(response.status(),200);
+      assert.equal(response.headers()["content-type"],"image/png");
+      assert.match(response.headers()["cache-control"], /\bno-store\b/);
+      await page.waitForFunction(()=>document.querySelector('.image-preview img')?.naturalWidth===192);
+      await page.getByRole('button',{name:'放大图片'}).click();
+      await page.waitForFunction(()=>document.querySelector('.image-viewer img')?.naturalWidth===192);
+      assert.equal(await page.getByText('图片不可用').count(),0);
+      console.log('真实 App Server 跨工作区会话图片读取、解码及放大通过');
+      ws.close(); return;
+    }
+    if (process.env.JMUX_TERMINAL_TEST === "1") {
+      const tmux = (...args) => require("node:child_process").execFileSync(
+        "/usr/bin/tmux", ["-S", home + "/test.sock", "-f", "/dev/null", ...args], opts);
+      const btn = name => page.getByRole("button", {name, exact: true});
+      const open = async () => { await live(); await btn("打开终端").click(); };
+      const connected = async () => {
+        await page.locator('.terminal-pane [role=status]').filter({hasText: '已连接'}).waitFor();
+        await page.waitForFunction(() => /codex|openai/i.test(document.querySelector('.xterm-rows')?.textContent || ''));
+      };
+      tmux("new-session", "-d", "-s", "isolated", home + "/codex", "--sandbox", "read-only");
+      try {
+        await live();
+        await page.fill('#msg','@hlwrs');
+        await page.getByRole('option',{name:/HelloWorld/}).click();
+        assert.equal(await page.inputValue('#msg'),`@${home}/my project/文件目录/HelloWorld.rs `);
+        await page.fill('#msg','@文目');
+        await page.getByRole('option',{name:/文件目录/}).click();
+        assert.equal(await page.inputValue('#msg'),`@${home}/my project/文件目录 `);
+        await page.fill('#msg','');
+        await open();
+        await connected();
+        const target=page.locator('[data-route=dedicated]');
+        const id=await target.getAttribute('data-target');
+        const meta=await page.evaluate(async () => (await (await fetch('/api/providers/dedicated')).json()).sessions);
+        assert.equal(meta.find(s=>s.id===id)?.codexThreadId,threadId);
+        const history = async () => {
+          try {await page.waitForFunction(() => document.querySelector('.xterm-rows')?.textContent.includes('fixture-first'),null,{timeout:6000});}
+          catch (e) {console.log('隔离终端：',await page.locator('.terminal-pane').innerText());throw e;}
+        };
+        await history();
+        await btn('返回').click();
+        await open();
+        await connected();
+        assert.equal(await target.getAttribute('data-target'),id);
+        await history();
+        assert.equal(writes.length, 0);
+        assert.equal(count, 1);
+        await page.goto(new URL('/#/new',page.url()).href);
+        await btn('my project/').click();
+        await btn('文件目录/').click();
+        assert.equal(await page.getByLabel('工作目录').inputValue(),'~/my project/文件目录/');
+        await btn('上一级').click();
+        await btn('文件目录/').waitFor();
+        console.log('目录选择与文件、目录模糊检索通过');
+        console.log('真实 Codex 终端直达原线程并复用 PTY，未选中同目录镜像或发送输入');
+      } finally { tmux('kill-server'); ws.close(); }
+      return;
+    }
     const message = (text) =>
       page
         .locator(".conversation main")
@@ -211,6 +311,26 @@ module.exports = async ({
         page.click(button),
       ]);
       assert.equal(r.status(), 204);
+    }
+    if (saved) {
+      const loaded = async () => (await call("thread/loaded/list", {})).data.includes(threadId);
+      assert.equal(await loaded(), false);
+      await page.fill("#msg", "fixture-resume");
+      assert.equal(await loaded(), false);
+      await post("#send", "messages");
+      await message("fixture-resume");
+      await live();
+      assert.equal(await loaded(), true);
+      const history = async () => (await call("thread/turns/list", {
+        threadId, limit: 3, sortDirection: "desc", itemsView: "notLoaded",
+      })).data;
+      await until(async () => (await history())[0]?.status === "completed");
+      assert.equal((await history()).length, 2);
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].turn, null);
+      console.log("已保存线程：浏览和起草未唤醒，发送只恢复原线程一次，第二客户端确认两轮历史");
+      ws.close();
+      return;
     }
     await page.fill("#msg", "fixture-idle");
     await post("#send", "messages");
@@ -312,6 +432,10 @@ module.exports = async ({
     console.log("真实服务受理后丢弃响应，App Server 仅新增一轮，原稿锁定");
     await page.locator(".compact button").first().click();
     await card.waitFor();
+    if (saved) {
+      assert.equal(await card.locator(".badge").getAttribute("data-state"), "ready");
+      await card.getByText("已保存").waitFor();
+    }
     assert((await query.inputValue()) === threadId.slice(0, 6));
     console.log("定向中断经第二客户端确认，返回保留查询");
     mark("浏览器", "返回原项目列表，确认搜索条件保留");

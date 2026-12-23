@@ -32,7 +32,7 @@ export function Session({
   back: () => void;
   terminal: boolean;
 }) {
-  const [screen, toggle] = useState(terminal),
+  const [requestedTerminal, toggle] = useState(terminal),
     [data, show] = useState<Detail>(),
     [error, fail] = useState(false);
   const identity = useRef("");
@@ -91,6 +91,8 @@ export function Session({
   }, [id]);
   const s = data?.session;
   const verified = s?.transcript === "verified" && s.transcriptAvailable;
+  const terminalOnly = s?.provider === "codex";
+  const screen = terminalOnly || requestedTerminal;
   return (
     <section className="detail conversation">
       <header className="top compact">
@@ -100,13 +102,14 @@ export function Session({
         <h1 className="truncate flex-1">
           {s?.title || t("共享会话", "Shared session")}
         </h1>
-        <button onClick={() => toggle(!screen)}>
+        {s && !terminalOnly && <button onClick={() => toggle(!screen)}>
           {screen ? t("对话", "Chat") : t("终端", "Terminal")}
-        </button>
+        </button>}
       </header>
       <small className="px-5">
         {s?.provider} · {t("只读镜像", "Read-only mirror")}
       </small>
+      {!data && !error && <p role="status">{t("正在核对终端…", "Checking terminal…")}</p>}
       {s?.pendingPrompt && (
         <p className="pending">
           {t("请回原终端处理请求", "Respond in the original terminal")}
@@ -125,7 +128,7 @@ export function Session({
           ) : !screen && !data.messages.length ? (
             <p>{t("暂无消息", "No messages")}</p>
           ) : null}
-          {verified && (
+          {!terminalOnly && verified && (
             <Timeline
               provider={s.provider}
               hidden={screen}

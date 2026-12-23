@@ -143,6 +143,14 @@ CREATE TABLE IF NOT EXISTS passkey_credentials (
 );
 CREATE INDEX IF NOT EXISTS idx_passkey_credentials_created_at ON passkey_credentials(created_at DESC);
 
+-- Only explicitly enrolled devices may receive notifications. Old saved
+-- subscriptions have no device binding until their owner enables delivery.
+CREATE TABLE IF NOT EXISTS push_devices (
+    endpoint TEXT PRIMARY KEY REFERENCES push_subscriptions(endpoint) ON DELETE CASCADE,
+    credential_id TEXT NOT NULL REFERENCES passkey_credentials(id) ON DELETE CASCADE,
+    device_version INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pairing_tokens (
   token_hash TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL,
@@ -952,8 +960,8 @@ impl Db {
     // ---- push subscriptions --------------------------------------------
 
     pub fn get_vapid_keys(&self) -> (String, String) {
+        let guard = self.conn.lock().unwrap();
         let existing: Option<(String, String)> = {
-            let guard = self.conn.lock().unwrap();
             guard
                 .query_row(
                     "SELECT public_key, private_key FROM vapid_keys ORDER BY id DESC LIMIT 1",
@@ -968,7 +976,6 @@ impl Db {
             return keys;
         }
         let (public_key, private_key) = generate_vapid_keys();
-        let guard = self.conn.lock().unwrap();
         let _ = guard.execute(
             "INSERT INTO vapid_keys (public_key, private_key) VALUES (?, ?)",
             params![public_key, private_key],
@@ -979,7 +986,7 @@ impl Db {
     pub fn push_subscription_endpoints(&self, user_id: i64) -> Vec<String> {
         let guard = self.conn.lock().unwrap();
         let mut stmt =
-            match guard.prepare("SELECT endpoint FROM push_subscriptions WHERE user_id = ?") {
+            match guard.prepare("SELECT endpoint FROM push_subscriptions JOIN push_devices USING(endpoint) WHERE user_id = ?") {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
@@ -990,38 +997,77 @@ impl Db {
         }
     }
 
+    pub fn has_push_device(&self, user: i64, device: Option<&str>, version: i64) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM push_subscriptions JOIN push_devices USING(endpoint)
+             WHERE user_id=? AND credential_id=? AND device_version=?)",
+                params![user, device, version],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn push_users(&self) -> Vec<i64> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut query) = conn.prepare(
+            "SELECT DISTINCT user_id FROM push_subscriptions JOIN push_devices USING(endpoint)",
+        ) else {
+            return vec![];
+        };
+        let Ok(rows) = query.query_map([], |row| row.get(0)) else {
+            return vec![];
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn push_keys(&self, user: i64, endpoint: &str) -> Option<(String, String)> {
+        let (key,auth,device,version):(String,String,String,i64) = self.conn.lock().unwrap().query_row(
+            "SELECT keys_p256dh,keys_auth,credential_id,device_version FROM push_subscriptions JOIN push_devices USING(endpoint) WHERE user_id=? AND endpoint=?",
+            params![user,endpoint], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
+        ).ok()?;
+        (self.session_version(user, Some(&device)) == Some(version)).then_some((key, auth))
+    }
+
     pub fn create_push_subscription(
         &self,
         user_id: i64,
+        device: Option<&str>,
+        version: i64,
         endpoint: &str,
         p256dh: &str,
         auth: &str,
     ) -> Result<(), &'static str> {
-        let guard = self.conn.lock().unwrap();
-        let owner: Option<i64> = guard
+        let device = device.ok_or("missing_device")?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|_| "storage_error")?;
+        let owner: Option<i64> = tx
             .query_row(
-                "SELECT user_id FROM push_subscriptions WHERE endpoint = ?",
-                params![endpoint],
-                |row| row.get(0),
+                "SELECT user_id FROM push_subscriptions WHERE endpoint=?",
+                [endpoint],
+                |r| r.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
-        if let Some(existing_owner) = owner {
-            if existing_owner != user_id {
-                return Err("endpoint_owned_by_another_user");
-            }
-            let _ = guard.execute(
-                "UPDATE push_subscriptions SET keys_p256dh = ?, keys_auth = ? WHERE endpoint = ?",
-                params![p256dh, auth, endpoint],
-            );
-            return Ok(());
+            .map_err(|_| "storage_error")?;
+        if owner.is_some_and(|id| id != user_id) {
+            return Err("endpoint_owned_by_another_user");
         }
-        let _ = guard.execute(
-            "INSERT INTO push_subscriptions (user_id, endpoint, keys_p256dh, keys_auth) VALUES (?, ?, ?, ?)",
-            params![user_id, endpoint, p256dh, auth],
-        );
-        Ok(())
+        let count:i64=tx.query_row("SELECT count(*) FROM push_subscriptions JOIN push_devices USING(endpoint) WHERE user_id=? AND endpoint<>?",params![user_id,endpoint],|r|r.get(0)).map_err(|_|"storage_error")?;
+        if count >= 32 {
+            return Err("too_many_devices");
+        }
+        tx.execute(
+            "INSERT INTO push_subscriptions(user_id,endpoint,keys_p256dh,keys_auth) VALUES (?,?,?,?)
+             ON CONFLICT(endpoint) DO UPDATE SET keys_p256dh=excluded.keys_p256dh,keys_auth=excluded.keys_auth",
+            params![user_id,endpoint,p256dh,auth]
+        ).map_err(|_|"storage_error")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO push_devices(endpoint,credential_id,device_version) VALUES(?,?,?)",
+            params![endpoint,device,version],
+        ).map_err(|_|"storage_error")?;
+        tx.commit().map_err(|_| "storage_error")
     }
 
     pub fn delete_push_subscription_for_user(&self, user_id: i64, endpoint: &str) {

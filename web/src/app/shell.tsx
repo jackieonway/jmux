@@ -6,6 +6,7 @@ import { Session } from "../screens/Session";
 import { Conversation, type Draft } from "../screens/Conversation";
 import { Projects } from "../screens/Projects";
 import { Terminals } from "../screens/Terminals";
+import { TerminalChoices } from "../features/TerminalChoices";
 import type { Server } from "../transport/read";
 import { useEffect, useState } from "react";
 import { Icon, Panel } from "../design/kit";
@@ -99,6 +100,7 @@ export function Shell({ server }: { server: Server }) {
                 <Status t={t} active={route.name === tab} />
               ) : tab === "list" ? (
                 <Terminals
+                  server={server}
                   active={route.name === tab}
                   owned={!!server.capabilities.terminalWrite}
                   t={t}
@@ -106,6 +108,7 @@ export function Shell({ server }: { server: Server }) {
                 />
               ) : (
                 <Projects
+                  openTerminals={() => panel("terminal-choice")}
                   isActive={route.name === "codex"}
                   catalog={route.name === "codex" && route.id === "catalog"}
                   go={go}
@@ -164,6 +167,7 @@ export function Shell({ server }: { server: Server }) {
           </header>}
           {route.name === "dedicated" ? (
             <DedicatedSession
+              terminal={route.terminal}
               back={back}
               drafts={claudeDrafts}
               menu={{ open: panel, back, panel: route.panel }}
@@ -174,6 +178,7 @@ export function Shell({ server }: { server: Server }) {
             />
           ) : (
             <NewSession
+              terminalCwd={route.terminalCwd}
               t={t}
               go={go}
               server={server}
@@ -181,6 +186,9 @@ export function Shell({ server }: { server: Server }) {
             />
           )}
         </section>
+      )}
+      {route.name === "codex" && route.panel === "terminal-choice" && (
+        <TerminalChoices owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
       )}
       {route.panel === "info" && (
         <Panel sheet label={labels[route.name]} close={back}>

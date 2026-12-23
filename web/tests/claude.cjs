@@ -163,7 +163,7 @@ IFS= read -r done
     await page.goto(new URL("/#/new", page.url()).href);
     await page.getByRole("button", { name: /Claude/ }).click();
     await page.getByLabel("名称").fill("demo");
-    for (const name of ["创建专用会话", "确认创建", "连接", "Tab"]) {
+    for (const name of ["创建专用会话", "确认创建", "终端", "连接", "Tab"]) {
       const b = page.getByRole("button", { name, exact: true });
       if (name === "Tab") await b.waitFor();
       else await b.click();

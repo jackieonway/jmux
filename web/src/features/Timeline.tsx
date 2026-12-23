@@ -32,6 +32,8 @@ export type Entry = {
   body: string;
   user?: boolean;
   tool?: string;
+  command?: { turn?: string; title: string; running?: boolean };
+  thought?: "summary" | "thinking";
   error?: boolean;
   pictures?: string[];
   truncated?: boolean;
@@ -48,16 +50,21 @@ export function claudeUserText(row: Turn): string {
   const text = unwrapClaudePaste(row.content);
   return row.userImages?.length ? text.replace(/^(?:\[Image #\d+\]\s*)+/, "") : text;
 }
-export function transcript(rows: Turn[], base: string, includeToolDetails = false): Entry[] {
+export function transcript(rows: Turn[], base: string, dedicated = false): Entry[] {
   return rows
-    .filter((m, index) => ["text", "error", "notice", "tool"].includes(m.kind) && !(m.role === "user" && /^\[Image: source: [^\r\n]+\]$/.test(m.content.trim()) && rows[index - 1]?.userImages?.length))
-    .map((m) => {
+    .filter((m, index) => {
+      if (m.kind === "thinking") return dedicated && m.role === "assistant" && m.content?.trim();
+      return ["text", "error", "notice", "tool"].includes(m.kind) && !(m.role === "user" && /^\[Image: source: [^\r\n]+\]$/.test(m.content.trim()) && rows[index - 1]?.userImages?.length);
+    })
+    .map((m): Entry => {
       const tool = m.kind === "tool";
       const id = tool ? m.toolId : m.id;
       return {
         key: m.id,
         user: m.role === "user",
-        body: tool ? (includeToolDetails ? [m.toolInput || m.toolSummary, m.toolResult?.content].filter(Boolean).join("\n\n") : clip(m.toolSummary || "")) : m.role === "user" ? claudeUserText(m) : m.content,
+        body: tool ? (dedicated ? [m.toolInput || m.toolSummary, m.toolResult?.content].filter(Boolean).join("\n\n") : clip(m.toolSummary || "")) : m.role === "user" ? claudeUserText(m) : m.content,
+        thought: m.kind === "thinking" ? "thinking" : undefined,
+        command: tool && m.toolName === "Bash" ? { title: clip(m.toolSummary || m.toolName) } : undefined,
         tool: tool ? clip(m.toolName || "Tool") : undefined,
         truncated: m.truncated,
         error: m.kind === "error" || !!m.toolResult?.isError,
@@ -89,8 +96,9 @@ function displayReply(text: string): string {
 }
 export function taskRows(rows: Message[], base: string): Entry[] {
   return rows
-    .filter((m) =>
-      [
+    .filter((m) => {
+      if (m.type === "reasoning") return m.summary?.some(part => part?.trim());
+      return [
         "userMessage",
         "agentMessage",
         "commandExecution",
@@ -102,17 +110,33 @@ export function taskRows(rows: Message[], base: string): Entry[] {
         "mcpToolCall",
         "dynamicToolCall",
         "error",
-      ].includes(m.type),
-    )
-    .map((m) => {
+      ].includes(m.type);
+    })
+    .map((m): Entry => {
+      const key = JSON.stringify([m.turnId, m.id]);
+      if (m.type === "reasoning") {
+        return { key, thought: "summary", body: (m.summary ?? []).filter(Boolean).join("\n\n").trim() };
+      }
+      if (m.type === "commandExecution") {
+        const status = [
+          m.commandStatus && `状态: ${m.commandStatus}`,
+          m.exitCode != null && `退出码 ${m.exitCode}`,
+        ].filter(Boolean).join(" · ");
+        return {
+          key,
+          command: { turn: m.turnId, title: clip(m.command || ""), running: m.commandStatus === "inProgress" },
+          body: [m.command, status, m.output].filter(Boolean).join("\n\n"),
+          error: m.commandStatus === "failed" || m.commandStatus === "declined" || (m.exitCode != null && m.exitCode !== 0),
+        };
+      }
       const tool = !["userMessage", "agentMessage", "error", "imageView", "imageGeneration"].includes(m.type);
       return {
-        key: JSON.stringify([m.turnId, m.id]),
+        key,
         user: m.type === "userMessage",
-        tool: tool ? (m.type === "commandExecution" ? (m.command ? `命令 · ${clip(m.command)}` : "命令执行") : m.type === "fileChange" ? "文件变更" : m.type === "collabAgentToolCall" || m.type === "subAgentActivity" ? "子智能体" : clip(m.name || m.type)) : undefined,
+        tool: tool ? (m.type === "fileChange" ? "文件变更" : m.type === "collabAgentToolCall" || m.type === "subAgentActivity" ? "子智能体" : clip(m.name || m.type)) : undefined,
         agents: [...new Set([...(m.receiverThreadIds || []), ...(m.agentThreadId ? [m.agentThreadId] : [])])].filter(id => /^[0-9a-f-]{36}$/i.test(id)).map(id => ({ id, name: m.agentPath || id, status: m.agentsStates?.[id]?.status })),
         body: tool
-          ? (m.type === "commandExecution" ? [m.command, m.commandStatus ? `状态: ${m.commandStatus}${m.exitCode == null ? "" : ` · 退出码 ${m.exitCode}`}` : "", m.output].filter(Boolean).join("\n\n") : m.type === "fileChange" ? (m.changes || []).map(c => `${c.path} · ${typeof c.kind === "string" ? c.kind : JSON.stringify(c.kind)}\n${c.diff || ""}`).join("\n\n") : m.type === "collabAgentToolCall" ? (m.agentTool || "") : m.type === "subAgentActivity" ? (m.agentKind || "") : "")
+          ? (m.type === "fileChange" ? (m.changes || []).map(c => `${c.path} · ${typeof c.kind === "string" ? c.kind : JSON.stringify(c.kind)}\n${c.diff || ""}`).join("\n\n") : m.type === "collabAgentToolCall" ? (m.agentTool || "") : m.type === "subAgentActivity" ? (m.agentKind || "") : "")
           : displayReply(m.text ?? m.content?.map((p) => p.text).join("\n") ?? ""),
         error: m.type === "error",
         pictures: (m.images ?? [])
@@ -252,15 +276,70 @@ function DocumentViewer({ id, attachment, cwd, path, open, close, t }: {
     </div>
   </Panel>;
 }
+type TimelineBlock = { key: string; rows: Entry[] };
+function timelineBlocks(rows: Entry[], pageEdges: Set<string>) {
+  const blocks: TimelineBlock[] = [];
+  for (const row of rows) {
+    const last = blocks.at(-1);
+    if (row.command && last?.rows[0].command && last.rows[0].command.turn === row.command.turn) {
+      last.rows.push(row);
+      // 翻页补入同组的早期命令时，保留原组的展开状态和滚动锚点。
+      if (pageEdges.has(row.key)) last.key = row.key;
+    } else {
+      blocks.push({ key: row.key, rows: [row] });
+    }
+  }
+  return blocks;
+}
+
+function Commands({ rows, attachment, t }: { rows: Entry[]; attachment?: string; t: Translate }) {
+  const grouped = rows.length > 1;
+  const failed = rows.filter(row => row.error).length;
+  const running = rows.filter(row => row.command?.running).length;
+  const last = rows[rows.length - 1];
+  function output(row: Entry) {
+    return <>
+      {row.body && <pre className="tool-output">{row.body}</pre>}
+      {row.pictures?.map(url => <Picture key={url} url={url} attachment={attachment} t={t} />)}
+      {row.truncated && <small>{t("已截断", "Truncated")}</small>}
+    </>;
+  }
+  return (
+    <details className="commands">
+      <summary>
+        <Icon name="terminal" size={16} />
+        <strong>{grouped ? t(`${rows.length} 条命令`, `${rows.length} commands`) : t("命令", "Command")}</strong>
+        <span>{last.command?.title}</span>
+        {running > 0 && <small>{t("运行中", "Running")}</small>}
+        {failed > 0 && <small className="command-error">{grouped ? t(`${failed} 失败`, `${failed} failed`) : t("失败", "Failed")}</small>}
+      </summary>
+      {grouped ? (
+        <div className="command-steps">
+          {rows.map(row => (
+            <details key={row.key}>
+              <summary>
+                <span>{row.command?.title || t("命令执行", "Command execution")}</span>
+                {row.command?.running && <small>{t("运行中", "Running")}</small>}
+                {row.error && <small className="command-error">{t("失败", "Failed")}</small>}
+              </summary>
+              {output(row)}
+            </details>
+          ))}
+        </div>
+      ) : output(last)}
+    </details>
+  );
+}
+
 function Body({
-  row,
+  block,
   t,
   attachment,
   provider,
   openDocument,
   cwd,
 }: {
-  row: Entry;
+  block: TimelineBlock;
   t: Translate;
   attachment?: string;
   provider: string;
@@ -268,6 +347,27 @@ function Body({
   cwd?: string;
 }) {
   const [copied, note] = useState<boolean>();
+  const row = block.rows[0];
+  if (row.command) return (
+    <article data-entry={block.key} className="activity">
+      <Commands rows={block.rows} attachment={attachment} t={t} />
+    </article>
+  );
+  if (row.thought) return (
+    <article data-entry={row.key} className="activity">
+      <details className="thought">
+        <summary>
+          <Icon name="pulse" size={16} />
+          <strong>{row.thought === "summary" ? t("思考摘要", "Reasoning summary") : t("思考过程", "Thinking")}</strong>
+          <span>{clip(row.body.trim()).replace(/\*\*/g, "")}</span>
+        </summary>
+        <div className="thought-text">
+          {row.body}
+          {row.truncated && <small>{t("已截断", "Truncated")}</small>}
+        </div>
+      </details>
+    </article>
+  );
   const pictures = row.pictures?.map((url) => (
     <Picture key={url} url={url} attachment={attachment} t={t} />
   ));
@@ -364,6 +464,8 @@ export function Timeline({
     [busy, setBusy] = useState(false),
     [failed, fail] = useState(false);
   const [documentPath, setDocumentPath] = useState("");
+  const [pageEdges, setPageEdges] = useState(() => new Set<string>());
+  const opening = useRef<HTMLElement | null>(null);
   const restored = useRef(-1);
   function remember() {
     const el = main.current;
@@ -388,8 +490,20 @@ export function Timeline({
   function restore() {
     const el = main.current;
     if (!el?.clientHeight) return;
+    const summary = opening.current;
+    opening.current = null;
     const a = anchor.current;
     if (!a) {
+      // 贴底时展开长列表，最多滚到被点开的标题，避免跳过开头。
+      if (summary?.isConnected) {
+        const top = el.scrollTop + summary.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        if (top < el.scrollHeight - el.clientHeight) {
+          el.scrollTop = top;
+          restored.current = -1;
+          remember();
+          return;
+        }
+      }
       el.scrollTop = el.scrollHeight;
       restored.current = el.scrollTop;
       return;
@@ -418,7 +532,12 @@ export function Timeline({
   }, []);
   return (
     <>
-      <main hidden={hidden} ref={main} className="timeline" onScroll={remember}>
+      <main hidden={hidden} ref={main} className="timeline" onScroll={remember}
+        onClick={event => {
+          if (event.target instanceof Element) {
+            opening.current = event.target.closest(".activity details:not([open]) > summary");
+          }
+        }}>
         <div>
           {earlier && (
             <button
@@ -427,6 +546,7 @@ export function Timeline({
               onClick={async () => {
                 if (working.current) return;
                 remember();
+                if (rows[0]?.command) setPageEdges(old => new Set(old).add(rows[0].key));
                 working.current = true;
                 setBusy(true);
                 fail(false);
@@ -443,10 +563,10 @@ export function Timeline({
               {failed ? t("加载失败，重试", "Retry") : t("更早消息", "Earlier")}
             </button>
           )}
-          {rows.map((row) => (
+          {timelineBlocks(rows, pageEdges).map((block) => (
             <Body
-              key={row.key}
-              row={row}
+              key={block.key}
+              block={block}
               t={t}
               provider={provider}
               attachment={attachment}

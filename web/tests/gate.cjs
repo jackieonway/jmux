@@ -418,7 +418,7 @@ main()
     for (const s of streams) s.destroy();
     for (const s of servers) s.close();
     for (const child of children)
-      if (child.exitCode === null) {
+      if (child.exitCode === null && child.signalCode === null) {
         child.kill();
         await once(child, "exit");
       }

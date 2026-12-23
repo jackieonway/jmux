@@ -1,18 +1,12 @@
 import { Shell } from "./app/shell";
 import "./design/theme";
 import { createRoot } from "react-dom/client";
-import { compatible, reloadToLatest } from "./transport/version";
+import { compatible } from "./transport/version";
+import { StartupNotice } from "./screens/StartupNotice";
 import { takeCode, type Auth } from "./transport/passkey";
 import { Pair } from "./screens/Pair";
 import "./style.css";
-const viewport = window.visualViewport;
-function resizeViewport() {
-  document.documentElement.style.setProperty("--visible-height", `${viewport?.height || window.innerHeight}px`);
-}
-viewport?.addEventListener("resize", resizeViewport);
-viewport?.addEventListener("scroll", resizeViewport);
-window.addEventListener("resize", resizeViewport);
-resizeViewport();
+import "./app/viewport";
 const root = createRoot(document.getElementById("app")!);
 let generation = 0,
   socket: WebSocket | undefined;
@@ -33,16 +27,11 @@ async function check(revoked = false) {
         <Pair auth={auth} initial={initial} revoked={revoked} />,
       );
     const info = await fetch("/api/jmux/capabilities", { cache: "no-store" });
+    if (!info.ok) throw Error();
     const data = await info.json();
     if (current !== generation) return;
-    if (!info.ok || !compatible(data)) {
-      return root.render(
-        <div role="alert" style={{padding: "24px"}}>
-          <p>版本已更新，请重新加载页面 / Update available</p>
-          <button onClick={() => void reloadToLatest()}>重新加载 / Reload</button>
-        </div>,
-      );
-    }
+    if (!data?.assetRevision || !Number.isInteger(data.protocolVersion)) throw Error();
+    if (!compatible(data)) return root.render(<StartupNotice />);
     root.render(<Shell key={current} server={data} />);
     if (location.protocol === "https:") {
       const monitor = () => {
@@ -74,7 +63,7 @@ async function check(revoked = false) {
     }
   } catch {
     if (current === generation)
-      root.render(<p role="alert">连接不可用 / Offline</p>);
+      root.render(<StartupNotice retry={() => void check()} />);
   }
 }
 window.addEventListener("hashchange", () => {

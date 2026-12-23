@@ -44,6 +44,26 @@ exec '${cli}' --bare --strict-mcp-config --tools 'Bash,AskUserQuestion' --model 
     console.log('已提交创建');
     try { await page.getByText('已连接 Claude').waitFor({timeout:20000}); } catch (e) { console.log('当前页面:', await page.locator('body').innerText()); throw e; }
     console.log('对话已连接');
+    await page.getByLabel('消息').fill('@wknt');
+    await page.getByRole('option',{name:/workspace-note.txt/}).click();
+    assert.equal(await page.getByLabel('消息').inputValue(),`@${home}/workspace-note.txt `);
+    console.log('Claude 对话模糊引用通过');
+    if (process.env.JMUX_ARCHIVE_TEST) {
+      await button('返回').click();
+      await button('更多操作').click();
+      await button('归档').click();
+      await page.getByText('已归档 (1)').waitFor();
+      await page.reload();
+      await button('已归档 (1)').click();
+      await button('更多操作').click();
+      await button('取消归档').click();
+      await page.locator('.swipe').waitFor({state:'detached'});
+      await button('返回未归档').click();
+      await page.getByText('chatfixture',{exact:true}).click();
+      await page.getByText('已连接 Claude').waitFor();
+      console.log('Claude 归档、刷新保持、恢复和原终端重连通过');
+      return;
+    }
     await page.getByLabel('消息').fill('not-an-approval'); await page.waitForTimeout(1000);
     assert(await button('发送').isDisabled(), '初始化确认期间不得发送普通消息');
     await page.getByLabel('消息').fill('');
@@ -55,7 +75,10 @@ exec '${cli}' --bare --strict-mcp-config --tools 'Bash,AskUserQuestion' --model 
     await button('↑').click(); await button('确认').click();
     await page.waitForFunction(text => document.querySelector('.chat-terminal-screen')?.textContent.includes(text), 'Security notes', {timeout:20000});
     await button('确认').click();
-    await page.waitForFunction(text => document.querySelector('.chat-terminal-screen')?.textContent.includes(text), 'Accessing workspace', {timeout:20000});
+    await page.waitForFunction(dir => {
+      const text = document.querySelector('.chat-terminal-screen')?.textContent || '';
+      return text.includes(dir) && /Accessing workspace|Trust this folder\?/.test(text);
+    }, home, {timeout:20000});
     await button('↓').click(); await button('确认').click();
     await page.getByLabel('消息').fill('fixture-first');
     try { await button('发送').click({timeout:30000}); } catch(e) { console.log('无法发送，状态:',await page.locator('body').innerText(),'终端:', await page.locator('.chat-terminal-screen').innerText()); throw e; } console.log('已发送消息');
@@ -66,6 +89,11 @@ exec '${cli}' --bare --strict-mcp-config --tools 'Bash,AskUserQuestion' --model 
       console.log('终端:', await page.locator('.terminal-pane').innerText()); throw e;
     }
     assert(requests > 0);
+    const sessionId=await page.locator('[data-route=dedicated]').getAttribute('data-target');
+    const transcript=`${home}/.claude/projects/${home.replace(/[^a-z0-9]/gi,'-')}/${sessionId}.jsonl`;
+    const observed=fs.readFileSync(transcript,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant');
+    assert(observed.some(row=>row.message?.stop_reason==='end_turn'),'Claude 完成通知需要转录中的 end_turn 标记');
+    console.log('真实 Claude 转录包含完成通知标记');
     if (process.env.JMUX_REVIEW) await page.screenshot({path: process.env.JMUX_REVIEW + '/claude-chat.png'});
     await page.locator('input[type=file]').setInputFiles({name:'notes.txt', mimeType:'text/plain', buffer:Buffer.from('hello fixture')});
     await page.getByLabel('消息').fill('fixture-file');

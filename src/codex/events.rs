@@ -18,6 +18,7 @@ pub fn project(packet: &Value) -> Option<Value> {
         "item/started" => "task.item.started",
         "item/completed" => "task.item.completed",
         "item/agentMessage/delta" => "task.message.delta",
+        "item/reasoning/summaryTextDelta" => "task.summary.delta",
         _ => return None,
     };
     let mut msg = json!({"kind":kind});
@@ -27,7 +28,10 @@ pub fn project(packet: &Value) -> Option<Value> {
     if let Some(item) = params["itemId"].as_str().or(params["item"]["id"].as_str()) {
         msg["itemId"] = json!(item);
     }
-    if kind == "task.message.delta" {
+    if kind == "task.summary.delta" {
+        msg["summaryIndex"] = json!(params["summaryIndex"].as_u64().filter(|i| *i < 64)?);
+    }
+    if matches!(kind, "task.message.delta" | "task.summary.delta") {
         msg["delta"] = json!(params["delta"].as_str()?);
     }
     if msg.to_string().len() > 32768 {
@@ -95,4 +99,17 @@ impl Subscription {
         }
         json!({"kind":"task.resync_required","threadId":self.rt.thread})
     }
+}
+
+#[test]
+fn reasoning_events_allow_only_display_summary() {
+    let mut packet = json!({"method":"item/reasoning/summaryTextDelta","params":{
+        "turnId":"t","itemId":"r","delta":"检查配置","summaryIndex":1,"content":"private"}});
+    assert_eq!(
+        project(&packet).unwrap(),
+        json!({"kind":"task.summary.delta",
+        "turnId":"t","itemId":"r","delta":"检查配置","summaryIndex":1})
+    );
+    packet["method"] = json!("item/reasoning/textDelta");
+    assert!(project(&packet).is_none());
 }

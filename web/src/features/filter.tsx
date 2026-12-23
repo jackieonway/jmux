@@ -21,11 +21,13 @@ export function status(value?: string): Status {
     case "inProgress":
       return "run";
     case "READY":
+    case "notLoaded":
     case "idle":
     case "completed":
     case "ready":
       return "ready";
     case "ERROR":
+    case "systemError":
     case "error":
     case "failed":
       return "error";
@@ -59,6 +61,12 @@ export function useFilter<T extends Row>(
     ].some((v) => v?.toLowerCase().includes(q)),
   );
   const names = { all: t("全部", "All"), ...label(t) };
+  const keys: (keyof typeof names)[] = ["all", "wait", "run", "ready"];
+  if (task) {
+    for (const key of ["error", "unknown"] as const) {
+      if (filter === key || matched.some((row) => status(row.status) === key)) keys.push(key);
+    }
+  }
   const controls = (
     <div className="filters">
       <label>
@@ -76,9 +84,9 @@ export function useFilter<T extends Row>(
       </label>
       <div
         className="chips"
-        aria-label={t("仅统计已加载项", "Loaded results only")}
+        aria-label={task ? t("任务状态统计", "Task counts") : t("仅统计已加载项", "Loaded results only")}
       >
-        {(["all", "wait", "run", "ready"] as const).map((key) => (
+        {keys.map((key) => (
           <button
             key={key}
             aria-pressed={key === filter}

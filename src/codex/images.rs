@@ -233,6 +233,36 @@ fn in_attachments(path: &Path, codex_home: &Path) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
     })
 }
+// Codex 把会话生成的图片放在工作区外。只允许当前线程自己的日期目录，
+// 路径仍须来自服务端重读的消息，随后逐层以 O_NOFOLLOW 打开。
+fn in_visualizations(path: &Path, codex_home: &Path, thread_id: &str) -> bool {
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(codex_home.join("visualizations")) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    for len in [4, 2, 2] {
+        let Some(std::path::Component::Normal(part)) = parts.next() else {
+            return false;
+        };
+        if !part
+            .to_str()
+            .is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    if parts.next() != Some(std::path::Component::Normal(thread_id.as_ref())) {
+        return false;
+    }
+    !parts.as_path().as_os_str().is_empty()
+        && parts.all(|part| {
+            matches!(part,
+        std::path::Component::Normal(name) if name.to_str().is_some_and(workspace::allowed))
+        })
+}
 fn bytes(thread: &Value, kind: &str, value: &str) -> Option<(&'static str, Vec<u8>)> {
     let bytes = if let Some((mime, data)) = tool_image_from_data_url(value) {
         decode_tool_image(&mime, &data)?
@@ -242,17 +272,17 @@ fn bytes(thread: &Value, kind: &str, value: &str) -> Option<(&'static str, Vec<u
             return None;
         }
         let path = root.join(value);
-        let bucket = uploads::bucket(thread["id"].as_str()?);
+        let thread_id = thread["id"].as_str()?;
+        let bucket = uploads::bucket(thread_id);
+        let tasks = super::CodexTasks::new();
+        let codex_home = tasks.socket_path.parent()?.parent()?;
         let private = if kind == "user"
             && path.parent() == Some(&bucket)
             && uuid::Uuid::parse_str(path.file_stem()?.to_str()?).is_ok()
         {
             Some(".jmux")
-        } else if kind == "user"
-            && in_attachments(
-                &path,
-                super::CodexTasks::new().socket_path.parent()?.parent()?,
-            )
+        } else if (kind == "user" && in_attachments(&path, codex_home))
+            || (kind == "markdown" && in_visualizations(&path, codex_home, thread_id))
         {
             Some(".codex")
         } else if path.starts_with(root) {
@@ -412,4 +442,26 @@ fn image_sources() {
         vec![json!({"kind":"recorded","index":0})]
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn visualizations_are_scoped_to_the_thread() {
+    let home = Path::new("/tmp/demo/.codex");
+    let id = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let root = home.join("visualizations/2026/12/23").join(&id);
+    assert!(in_visualizations(&root.join("pair.png"), home, &id));
+    assert!(in_visualizations(&root.join("nested/image.png"), home, &id));
+    assert!(!in_visualizations(&root.join("pair.png"), home, &other));
+    for path in [
+        root.clone(),
+        root.join("../foreign.png"),
+        root.join(".codex/secret.png"),
+        home.join("attachments").join(&id).join("a.png"),
+        home.join("visualizations/2026/xx/23")
+            .join(&id)
+            .join("a.png"),
+    ] {
+        assert!(!in_visualizations(&path, home, &id));
+    }
 }

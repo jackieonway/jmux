@@ -4,14 +4,18 @@ export type Tab = (typeof tabs)[number];
 export const isTab = (name: string): name is Tab =>
   tabs.some((t) => t === name);
 function read() {
-  const [name, id] = location.hash.slice(2).split("/");
+  const [name, id, mode] = location.hash.slice(2).split("/");
   const panel = history.state?.jmuxPanel as string | undefined;
+  if (name === "new" && id === "codex-terminal") {
+    const cwd = history.state?.terminalCwd;
+    return { name, id, panel, terminalCwd: typeof cwd === "string" ? cwd : "~" };
+  }
   if (isTab(name) || name === "new") return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
     try {
       const value = decodeURIComponent(id);
       if (value !== "." && value !== ".." && !/[\x00-\x1f]/.test(value))
-        return { name, id: value, panel };
+        return { name, id: value, panel, terminal: name === "dedicated" && mode === "terminal" };
     } catch {}
   }
   return { name: "list", id: "", panel };
@@ -27,10 +31,11 @@ export function useNavigation() {
       window.removeEventListener("hashchange", sync);
     };
   }, []);
-  function go(path: string, replace = false) {
+  function go(path: string, replace = false, terminalCwd?: string) {
     if ("#/" + path === location.hash) return;
-    history[replace ? "replaceState" : "pushState"](
-      { from: !replace },
+    // 从弹层选中目标时替换弹层，返回键直接回到原页面。
+    history[replace || route.panel ? "replaceState" : "pushState"](
+      { from: !replace || !!history.state?.from, terminalCwd },
       "",
       "#/" + path,
     );

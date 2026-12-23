@@ -45,12 +45,29 @@ await run(
     assert(!frames.some((f) => ["rename", "close"].includes(f)));
     await p.goto(base + "/#/new");
     await p.getByLabel("名称").fill("test");
-    await p.getByLabel("工作目录").fill("~/p");
-    await p
-      .locator('datalist option[value="~/project"]')
+    const cwd = p.getByLabel("工作目录");
+    const parent = btn("上一级");
+    const option = (path) => p.locator(`datalist option[value="${path}"]`)
       .waitFor({ state: "attached" });
+    await option("/home/demo/project");
+    assert.equal(await cwd.inputValue(), "/home/demo");
+    await parent.click();
+    assert.equal(await cwd.inputValue(), "/home");
+    await parent.click();
+    assert.equal(await cwd.inputValue(), "/");
+    assert(await parent.isDisabled());
+    await option("/srv");
+    await btn("srv/").click();
+    assert.equal(await cwd.inputValue(), "/srv");
+    await btn("主目录").click();
+    assert.equal(await cwd.inputValue(), "/home/demo");
+    await cwd.fill("~/p");
+    await option("/home/demo/project");
+    await cwd.fill("/srv/手动 目录");
     await btn("创建专用会话").click();
+    const request = p.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/dedicated"));
     await btn("确认创建").click();
+    assert.equal((await request).postDataJSON().cwd, "/srv/手动 目录");
     await btn("查看终端列表").waitFor();
     assert(await btn("创建专用会话").isDisabled());
     await btn("查看终端列表").click();
@@ -69,8 +86,16 @@ await run(
         protocolVersion: 2,
         capabilities: { terminalWrite: enabled },
       };
-    if (path.endsWith("/dir-suggestions"))
-      return { data: { suggestions: ["project"] } };
+    if (path.endsWith("/dir-suggestions")) {
+      const prefix = new URL(req.url, "http://localhost").searchParams.get("prefix");
+      const suggestions = {
+        "~": ["/home/demo/project"],
+        "~/p": ["/home/demo/project"],
+        "/home": ["/home/demo"],
+        "/": ["/home", "/srv"],
+      }[prefix] ?? [];
+      return { data: { home: "/home/demo", suggestions } };
+    }
     if (path.endsWith("/detail"))
       return {
         session: {

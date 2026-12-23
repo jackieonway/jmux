@@ -1,7 +1,9 @@
+import { ReloadButton } from "./StartupNotice";
+import { KeyboardAssist } from "../features/KeyboardAssist";
 import { Prompts } from "../features/Prompts";
 import { Suggestions } from "../features/Suggestions";
 import { prepare, Rejected, type Extras } from "../features/input";
-import { Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
+import { AttachmentPicker, Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
 import { TaskHistory } from "../features/Timeline";
 import { useEffect, useRef, useState } from "react";
 import type { Server } from "../transport/read";
@@ -13,28 +15,9 @@ import {
   type Phase,
   type View,
 } from "../transport/task";
-import { Icon, Panel } from "../design/kit";
+import { Icon } from "../design/kit";
 import type { Translate } from "../app/shell";
 export type Draft = Extras & { text: string; target: string; unknown: boolean };
-function TerminalChoices({ view, t, go, close }: { view?: View; t: Translate; go: (path:string) => void; close: () => void }) {
-  const [rows, setRows] = useState<{id:string; title?:string; projectPath?:string; provider?:string}[]>();
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch("/api/jmux/sessions", {signal:controller.signal, cache:"no-store"}).then(r => {if (!r.ok) throw Error(); return r.json();}).then(data => {
-      if (!Array.isArray(data.sessions)) throw Error();
-      setRows(Array.isArray(data.sessions) ? data.sessions : []);
-    }).catch(() => {if (!controller.signal.aborted) setError(true);});
-    return () => controller.abort();
-  }, []);
-  const sorted = [...(rows || [])].sort((a,b) => Number(b.projectPath === view?.cwd) - Number(a.projectPath === view?.cwd));
-  return <Panel label={t("选择终端镜像", "Choose terminal mirror")} close={close} sheet>
-    <h2>{t("选择终端镜像", "Choose terminal mirror")}</h2>
-    <p>{t("请选择对应的终端；终端镜像为只读。", "Choose the corresponding terminal; the mirror is read-only.")}</p>
-    {error ? <p role="alert">{t("终端列表不可用", "Terminals unavailable")}</p> : !rows ? <p>{t("加载中", "Loading")}</p> : !sorted.length ? <p>{t("没有可用的终端", "No terminals available")}</p> : sorted.map(row => <button type="button" className="file" key={row.id} onClick={() => go("terminal/" + encodeURIComponent(row.id))}><strong>{row.title || row.id}</strong><small>{row.provider || "terminal"} · {row.projectPath}</small></button>)}
-    <button type="button" onClick={close}>{t("关闭", "Close")}</button>
-  </Panel>;
-}
 export function Conversation({
   id,
   t,
@@ -49,7 +32,7 @@ export function Conversation({
   server: Server;
   back: () => void;
   menu: Overlay;
-  go: (path: string) => void;
+  go: (path: string, replace?: boolean, terminalCwd?: string) => void;
   drafts: Map<string, Draft>;
 }) {
   const [view, show] = useState<View>(),
@@ -74,14 +57,14 @@ export function Conversation({
   const goalEditor = useRef<HTMLTextAreaElement>(null);
   const [cursor, setCursor] = useState(0);
   useEffect(() => {
-    if (!view || phase !== "live") return;
+    if (!view || phase !== "live" || view.status === "notLoaded") return;
     const controller = new AbortController();
     const refresh = () => resource("goal", view, controller.signal).then(r => setGoal(r.goal ?? null)).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 5000);
     window.addEventListener("jmux:goal-changed", refresh);
     return () => { controller.abort(); clearInterval(timer); window.removeEventListener("jmux:goal-changed", refresh); };
-  }, [view?.attachment, phase]);
+  }, [view?.attachment, view?.status, phase]);
   async function changeGoal(command:string, objective?:string) {
     if (!view || goalBusy) return;
     setGoalBusy(true); setGoalError("");
@@ -123,7 +106,9 @@ export function Conversation({
       let enabled = false;
       try { enabled = localStorage.getItem("jmux.ui.local-notifications") === "1"; } catch {}
       if (enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
-        void navigator.serviceWorker.ready.then(reg => reg.showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`})).catch(() => {});
+        void fetch("/api/settings/notification-preferences", {cache:"no-store"}).then(r => r.ok ? r.json() : null).then(async data => {
+          if (data?.preferences?.events?.stop) await (await navigator.serviceWorker.ready).showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`});
+        }).catch(() => {});
       }
       previousTurn.current = null;
     }
@@ -166,6 +151,7 @@ export function Conversation({
     server.capabilities.taskWrite === true &&
     view.actions?.includes("send") &&
     !view.prompts?.length &&
+    !view.activeFlags?.length &&
     view.interruption !== "requested" &&
     !draft.unknown &&
     result !== "pending" &&
@@ -255,12 +241,34 @@ export function Conversation({
       flight.current = null;
     }
   }
+  const [opening, setOpening] = useState(false);
+  const [terminalError, setTerminalError] = useState("");
+  const terminalRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => terminalRequest.current?.abort(), [id]);
+  async function openTerminal() {
+    if (!view || terminalRequest.current) return;
+    if (!server.capabilities.terminalWrite) {
+      setTerminalError(t("未启用终端控制", "Terminal control disabled")); return;
+    }
+    const c = new AbortController(); terminalRequest.current = c;
+    setOpening(true); setTerminalError("");
+    try {
+      const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/terminal`, {
+        method:"POST",headers:headers(server),signal:AbortSignal.any([c.signal,AbortSignal.timeout(20000)]),
+        body:JSON.stringify({attachment:view.attachment,expectedRoot:view.cwd,operationId:crypto.randomUUID()})
+      });
+      if (!response.ok) throw Error();
+      const target = await response.json();
+      if (!target.id || target.threadId !== id) throw Error();
+      if (!c.signal.aborted) go(`dedicated/${encodeURIComponent(target.id)}/terminal`);
+    } catch { if (!c.signal.aborted) setTerminalError(t("无法连接当前会话的终端，请刷新后重试。", "Could not attach to this thread. Refresh and retry.")); }
+    finally { terminalRequest.current = null; if (!c.signal.aborted) setOpening(false); }
+  }
   const connection = {
     sync: t("同步中", "Syncing"),
-    live: t("已同步", "Live"),
+    live: view?.status === "notLoaded" ? t("已保存", "Saved") : t("已同步", "Live"),
     lost: t("断线重取", "Reconnecting"),
     changed: t("请刷新页面", "Refresh required"),
-    saved: t("已保存，未订阅", "Saved · not subscribed"),
   }[phase];
   return (
     <section className="detail conversation" data-phase={phase}>
@@ -271,10 +279,15 @@ export function Conversation({
         <span className="logo">
           <Icon name="code" size={16} />
         </span>
-        <h1 className="truncate">{view?.title || id}</h1>
-        <button type="button" aria-label={t("打开终端", "Open terminal")} onClick={() => menu.open("terminal-choice")}><Icon name="terminal" size={18} /></button>
+        <h1 className="truncate flex-1">{view?.title || id}</h1>
+        <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>
       </header>
-      {menu.panel === "terminal-choice" && <TerminalChoices view={view} t={t} go={go} close={menu.back} />}
+      {opening && <small role="status">{t("正在连接当前会话的终端…", "Connecting to this thread…")}</small>}
+      {terminalError && <small role="alert">{terminalError}</small>}
+      {phase === "changed" && <div className="task-reload">
+        <strong role="status">{t("会话连接已失效", "Session connection expired")}</strong>
+        <ReloadButton t={t} warnDraft={hasInput || !!draft.model || draft.unknown} />
+      </div>}
       {view ? (
         <TaskHistory
           key={view.attachment}
@@ -288,6 +301,7 @@ export function Conversation({
       ) : (
         <main />
       )}
+      <KeyboardAssist t={t} />
       <footer>
         {view && (
           <Prompts
@@ -391,14 +405,6 @@ export function Conversation({
             onCompositionEnd={() => (composing.current = false)}
             ref={editor}
             aria-label={t("消息", "Message")}
-            onFocus={(e) => {
-              const input = e.currentTarget;
-              const keepVisible = () => {
-                if (document.activeElement === input) input.scrollIntoView({ block: "nearest" });
-              };
-              window.setTimeout(keepVisible, 300);
-              window.setTimeout(keepVisible, 700);
-            }}
             onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
             onChange={(e) => { setCursor(e.target.selectionStart); change({ text: e.target.value }); }}
             onKeyDown={(e) => {
@@ -416,6 +422,9 @@ export function Conversation({
           />
           <div>
             <div className="toolrow">
+              {view && server.capabilities.taskWrite && server.capabilities.upload && (
+                <AttachmentPicker t={t} extra={draft} change={change} disabled={frozen} />
+              )}
               {view && server.capabilities.taskWrite && (
                 <Tools
                   key={view.attachment}
@@ -425,7 +434,6 @@ export function Conversation({
                   menu={menu}
                   change={change}
                   disabled={frozen || !live}
-                  upload={!!server.capabilities.upload}
                   server={server}
                   insert={(value) => {
                     const el = editor.current!;
@@ -441,6 +449,7 @@ export function Conversation({
                 />
               )}
               <button
+                onPointerDown={e => { if (e.pointerType === "touch") e.preventDefault(); }}
                 aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")}
                 aria-pressed={expanded}
                 onClick={() => expand(!expanded)}
