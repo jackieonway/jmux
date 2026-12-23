@@ -1,0 +1,623 @@
+use super::*;
+use crate::auth::Session;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, OnceCell};
+
+pub fn stale() -> AppError {
+    AppError::new(
+        409,
+        "CODEX_STALE",
+        "Task changed. Refresh before continuing.",
+    )
+}
+pub fn busy() -> AppError {
+    AppError::new(503, "CODEX_BUSY", "Task capacity reached.")
+}
+fn timeout() -> AppError {
+    AppError::new(
+        502,
+        "CODEX_TIMEOUT",
+        "Request outcome unknown. Refresh before continuing.",
+    )
+}
+const TTL: Duration = Duration::from_secs(300);
+const WAIT: Duration = Duration::from_secs(15);
+type Slot = Arc<OnceCell<Arc<Runtime>>>;
+#[derive(Default)]
+pub struct Registry(Mutex<HashMap<(i64, String), Slot>>);
+#[derive(Default)]
+pub struct Snapshot {
+    pub control: u64,
+    pub sequence: u64,
+    pub interrupt: Option<String>,
+    pub content: u64,
+    pub prompts: HashMap<String, Value>,
+    views: HashMap<String, (Option<String>, i64, Instant)>,
+}
+struct Call {
+    staged: crate::uploads::Staged,
+    permit: Option<actions::Permit>,
+    method: String,
+    params: Value,
+    result: oneshot::Sender<Result<Value, AppError>>,
+}
+pub struct Runtime {
+    pub thread: String,
+    pub events: tokio::sync::broadcast::Sender<Value>,
+    pub subscribed: OnceCell<()>,
+    pub writes: crate::operations::Operations,
+    pub snapshot: Mutex<Snapshot>,
+    tx: mpsc::Sender<Call>,
+    disconnected: AtomicBool,
+}
+pub struct StartTask<'a> {
+    pub cwd: &'a str,
+    pub prompt: &'a str,
+    pub name: &'a str,
+    pub permission: &'a str,
+    pub model: &'a str,
+    pub effort: &'a str,
+}
+impl Registry {
+    pub async fn open(
+        &self,
+        path: &std::path::Path,
+        session: &Session,
+        id: &str,
+    ) -> Result<Arc<Runtime>, AppError> {
+        validate_thread_id(id)?;
+        let cell = {
+            let mut tasks = self.0.lock().unwrap();
+            tasks.retain(|_, v| match v.get() {
+                Some(t) => t.live(),
+                None => Arc::strong_count(v) > 1,
+            });
+            let key = (session.user.id, id.to_string());
+            if tasks.len() >= 32 && !tasks.contains_key(&key) {
+                return Err(busy());
+            }
+            tasks.entry(key).or_default().clone()
+        };
+        let rt = cell.get_or_try_init(|| Runtime::connect(path, id)).await?;
+        if !rt.live() {
+            return Err(stale());
+        }
+        Ok(rt.clone())
+    }
+    #[cfg(unix)]
+    pub async fn start_task(
+        &self,
+        state: &Arc<crate::state::AppState>,
+        session: &Session,
+        request: StartTask<'_>,
+    ) -> Result<Value, AppError> {
+        let StartTask {
+            cwd,
+            prompt,
+            name,
+            permission,
+            model,
+            effort,
+        } = request;
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        if !crate::capabilities::Capability::Task.enabled()
+            || !crate::capabilities::Capability::Terminal.enabled()
+        {
+            return Err(stale());
+        }
+        let mut ws = Runtime::handshake(&state.codex.socket_path).await?;
+        if state
+            .db
+            .session_version(session.user.id, session.credential_id.as_deref())
+            != Some(session.version)
+        {
+            return Err(stale());
+        }
+        let mut params = json!({"cwd":cwd});
+        if permission == "restricted" {
+            params["sandbox"] = json!("read-only");
+        }
+        if permission == "full" {
+            params["sandbox"] = json!("danger-full-access");
+            params["approvalPolicy"] = json!("never");
+        }
+        if !model.is_empty() {
+            params["model"] = json!(model);
+        }
+        if !effort.is_empty() {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
+        {
+            use futures_util::Sink;
+            use std::pin::Pin;
+            tokio::time::timeout(
+                WAIT,
+                std::future::poll_fn(|cx| Pin::new(&mut ws).poll_ready(cx)),
+            )
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|_| codex_offline())?;
+            {
+                let _guard = state.connections.admission.read().unwrap();
+                if !crate::capabilities::Capability::Task.enabled()
+                    || !crate::capabilities::Capability::Terminal.enabled()
+                    || session.expires_at_seconds <= crate::util::now_ms() / 1000
+                    || state
+                        .db
+                        .session_version(session.user.id, session.credential_id.as_deref())
+                        != Some(session.version)
+                {
+                    return Err(stale());
+                }
+                Pin::new(&mut ws)
+                    .start_send(Message::text(
+                        json!({"id":2,"method":"thread/start","params":params}).to_string(),
+                    ))
+                    .map_err(|_| codex_offline())?;
+            }
+            tokio::time::timeout(WAIT, ws.flush())
+                .await
+                .map_err(|_| timeout())?
+                .map_err(|_| codex_offline())?;
+        }
+        let result = tokio::time::timeout(WAIT, read_response(&mut ws, 2))
+            .await
+            .map_err(|_| timeout())??;
+        let id = result["thread"]["id"]
+            .as_str()
+            .ok_or_else(stale)?
+            .to_string();
+        validate_thread_id(&id)?;
+        let rt = Runtime::attach(ws, &id);
+        let _ = rt.subscribed.set(());
+        {
+            let mut slots = self.0.lock().unwrap();
+            let key = (session.user.id, id.clone());
+            if slots.contains_key(&key) || slots.len() >= 32 {
+                return Err(AppError::new(
+                    502,
+                    "OUTCOME_UNKNOWN",
+                    "Task created; check the Codex task list before retrying.",
+                ));
+            }
+            slots.insert(key, Arc::new(OnceCell::new_with(Some(rt.clone()))));
+        }
+        let view = rt.bind(session)?;
+        let permit = actions::Permit {
+            state: state.clone(),
+            session: session.clone(),
+            view: view.clone(),
+            revision: rt.revision(),
+            cap: crate::capabilities::Capability::Task,
+        };
+        let _ = rt
+            .dispatch(
+                "thread/name/set",
+                json!({"threadId":id,"name":name}),
+                Some(permit.clone()),
+            )
+            .await;
+        let body = json!({"text":prompt,"expectedTurnId":null,"lastStoredTurnId":null});
+        if rt.send_message(&body, permit).await.is_err() {
+            rt.release(&view);
+            return Err(AppError::new(
+                502,
+                "OUTCOME_UNKNOWN",
+                "Task created; check the Codex task list before retrying.",
+            ));
+        }
+        rt.release(&view);
+        Ok(json!({"id":id,"kind":"codex"}))
+    }
+    #[cfg(not(unix))]
+    pub async fn start_task(
+        &self,
+        _: &Arc<crate::state::AppState>,
+        _: &Session,
+        _: StartTask<'_>,
+    ) -> Result<Value, AppError> {
+        Err(codex_offline())
+    }
+
+    pub fn bound(&self, session: &Session, id: &str, view: &str) -> Result<Arc<Runtime>, AppError> {
+        let tasks = self.0.lock().unwrap();
+        let rt = tasks
+            .get(&(session.user.id, id.to_string()))
+            .and_then(|v| v.get())
+            .ok_or_else(stale)?;
+        rt.verify(session, view)?;
+        Ok(rt.clone())
+    }
+}
+impl Runtime {
+    pub fn live(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+    pub fn bind(&self, session: &Session) -> Result<String, AppError> {
+        if !self.live() {
+            return Err(stale());
+        }
+        let mut s = self.snapshot.lock().unwrap();
+        s.views.retain(|_, (_, _, at)| at.elapsed() < TTL);
+        if s.views.len() >= 128 {
+            return Err(busy());
+        }
+        let view = uuid::Uuid::new_v4().to_string();
+        s.views.insert(
+            view.clone(),
+            (
+                session.credential_id.clone(),
+                session.version,
+                Instant::now(),
+            ),
+        );
+        Ok(view)
+    }
+    pub fn verify(&self, session: &Session, view: &str) -> Result<(), AppError> {
+        if !self.live() {
+            return Err(stale());
+        }
+        let mut s = self.snapshot.lock().unwrap();
+        let (credential, version, at) = s.views.get_mut(view).ok_or_else(stale)?;
+        if *credential != session.credential_id
+            || *version != session.version
+            || at.elapsed() >= TTL
+        {
+            return Err(stale());
+        }
+        *at = Instant::now();
+        Ok(())
+    }
+    pub fn revision(&self) -> u64 {
+        self.snapshot.lock().unwrap().control
+    }
+    pub fn check(&self, expected: u64) -> Result<(), AppError> {
+        if self.live() && self.revision() == expected {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+    pub fn release(&self, view: &str) {
+        self.snapshot.lock().unwrap().views.remove(view);
+    }
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, AppError> {
+        self.dispatch(method, params, None).await
+    }
+    pub(super) async fn dispatch(
+        &self,
+        method: &str,
+        params: Value,
+        permit: Option<actions::Permit>,
+    ) -> Result<Value, AppError> {
+        self.dispatch_staged(method, params, permit, Default::default())
+            .await
+    }
+    pub(super) async fn dispatch_staged(
+        &self,
+        method: &str,
+        params: Value,
+        permit: Option<actions::Permit>,
+        staged: crate::uploads::Staged,
+    ) -> Result<Value, AppError> {
+        if !self.live() {
+            return Err(stale());
+        }
+        let (result, rx) = oneshot::channel();
+        self.tx
+            .try_send(Call {
+                staged,
+                permit,
+                method: method.into(),
+                params,
+                result,
+            })
+            .map_err(|_| busy())?;
+        tokio::time::timeout(WAIT, rx)
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|_| codex_offline())?
+    }
+    #[cfg(not(unix))]
+    async fn connect(_: &std::path::Path, _: &str) -> Result<Arc<Self>, AppError> {
+        Err(codex_offline())
+    }
+    #[cfg(unix)]
+    async fn connect(path: &std::path::Path, id: &str) -> Result<Arc<Self>, AppError> {
+        Ok(Self::attach(Self::handshake(path).await?, id))
+    }
+    #[cfg(unix)]
+    async fn handshake(
+        path: &std::path::Path,
+    ) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, AppError> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        tokio::time::timeout(WAIT,async{
+            let socket=tokio::net::UnixStream::connect(path).await.map_err(|_|codex_offline())?;
+            let (mut ws,_)=tokio_tungstenite::client_async("ws://localhost/",socket).await.map_err(|_|codex_offline())?;
+            let init=json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"jmux","version":RUNNING_VERSION},"capabilities":{"experimentalApi":true}}});
+            ws.send(Message::text(init.to_string())).await.map_err(|_|codex_offline())?;
+            read_response(&mut ws,1).await?;
+            ws.send(Message::text(r#"{"method":"initialized"}"#)).await.map_err(|_|codex_offline())?;
+            Ok::<_,AppError>(ws)
+        }).await.map_err(|_|timeout())?
+    }
+    #[cfg(unix)]
+    pub(super) async fn fresh(
+        &self,
+        cwd: &str,
+        permit: actions::Permit,
+    ) -> Result<Value, AppError> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let tasks = &permit.state.codex;
+        let mut ws = Self::handshake(&tasks.socket_path).await?;
+        permit.verify(self)?;
+        let request = json!({"id":2,"method":"thread/start","params":{"cwd":cwd}});
+        let result = tokio::time::timeout(WAIT, async {
+            ws.send(Message::text(request.to_string()))
+                .await
+                .map_err(|_| codex_offline())?;
+            read_response(&mut ws, 2).await
+        })
+        .await
+        .map_err(|_| timeout())??;
+        let id = result["thread"]["id"].as_str().ok_or_else(stale)?;
+        validate_thread_id(id)?;
+        let mut slots = tasks.registry.0.lock().unwrap();
+        let key = (permit.session.user.id, id.to_string());
+        if id == self.thread || slots.contains_key(&key) || slots.len() >= 32 {
+            return Err(AppError::new(409, "OUTCOME_UNKNOWN", "Refresh task list."));
+        }
+        let rt = Self::attach(ws, id);
+        let _ = rt.subscribed.set(());
+        slots.insert(key, Arc::new(OnceCell::new_with(Some(rt))));
+        Ok(json!({"threadId":id}))
+    }
+    #[cfg(not(unix))]
+    pub(super) async fn fresh(&self, _: &str, _: actions::Permit) -> Result<Value, AppError> {
+        Err(codex_offline())
+    }
+    #[cfg(unix)]
+    fn attach(
+        mut ws: tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        id: &str,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel(32);
+        let rt = Arc::new(Self {
+            thread: id.to_owned(),
+            events: tokio::sync::broadcast::channel(64).0,
+            tx,
+            subscribed: OnceCell::new(),
+            writes: Default::default(),
+            snapshot: Mutex::default(),
+            disconnected: AtomicBool::new(false),
+        });
+        let handle = Arc::downgrade(&rt);
+        tokio::spawn(async move {
+            Self::drive(&handle, &mut ws, rx).await;
+            if let Some(rt) = handle.upgrade() {
+                rt.disconnected.store(true, Ordering::Release);
+                let mut s = rt.snapshot.lock().unwrap();
+                s.prompts.clear();
+                s.views.clear();
+                rt.publish(&mut s, json!({"kind":"task.invalidated"}));
+            }
+        });
+        rt
+    }
+    fn publish(&self, s: &mut Snapshot, mut msg: Value) {
+        s.sequence += 1;
+        msg["threadId"] = json!(self.thread);
+        msg["revision"] = json!(s.sequence);
+        let _ = self.events.send(msg);
+    }
+    fn observe(&self, packet: Value) -> bool {
+        let method = packet["method"].as_str().unwrap_or_default();
+        let p = &packet["params"];
+        if p["threadId"] != self.thread || method == "item/tool/call" {
+            return true;
+        }
+        let mut s = self.snapshot.lock().unwrap();
+        let frame = events::project(&packet);
+        if let Some(request) = packet.get("id") {
+            if s.prompts.len() >= 32 {
+                return false;
+            }
+            let key = request.to_string();
+            if s.prompts.contains_key(&key) {
+                return true;
+            }
+            let mut packet = packet;
+            packet["viewToken"] = json!(uuid::Uuid::new_v4().to_string());
+            s.prompts.insert(key, packet);
+        } else if method == "serverRequest/resolved" {
+            s.prompts.remove(&p["requestId"].to_string());
+        } else if matches!(method, "turn/started" | "turn/completed") {
+            let turn = p["turn"]["id"].as_str();
+            s.prompts.retain(|_, q| {
+                let owner = q["params"]["turnId"].as_str();
+                method == "turn/started" && turn.is_some() && owner == turn
+            });
+        } else if matches!(method, "thread/closed" | "thread/archived") {
+            return false;
+        } else if !matches!(
+            method,
+            "turn/started" | "turn/completed" | "thread/status/changed"
+        ) {
+            s.content += 1;
+            if let Some(msg) = frame {
+                self.publish(&mut s, msg);
+            }
+            return true;
+        }
+        s.control += 1;
+        if let Some(msg) = frame {
+            self.publish(&mut s, msg);
+        }
+        true
+    }
+    #[cfg(unix)]
+    async fn drive(
+        handle: &std::sync::Weak<Self>,
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        mut rx: mpsc::Receiver<Call>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let mut next = 2u64;
+        let mut pending: HashMap<u64, oneshot::Sender<Result<Value, AppError>>> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut idle = Instant::now();
+        loop {
+            tokio::select! {
+                _=tick.tick()=>{
+                    pending.retain(|_,c|!c.is_closed());
+                    let Some(rt)=handle.upgrade() else {break};
+                    let mut s=rt.snapshot.lock().unwrap();s.views.retain(|_,(_,_,at)|at.elapsed()<TTL);
+                    if pending.is_empty() && s.views.is_empty() && s.prompts.is_empty() && idle.elapsed()>Duration::from_secs(60){break;}
+                }
+                call=rx.recv()=>{
+                    let Some(mut call)=call else{break};if call.result.is_closed(){continue;}
+                    if pending.len()>=32{let _=call.result.send(Err(busy()));continue;}
+                    idle=Instant::now();next+=1;
+                    let answer=call.method=="@answer";
+                    let data=if answer{call.params}else{json!({"id":next,"method":call.method,"params":call.params})};
+                    use futures_util::Sink;
+                    use std::pin::Pin;
+                    let ready=std::future::poll_fn(|cx|Pin::new(&mut *ws).poll_ready(cx));
+                    if !matches!(tokio::time::timeout(Duration::from_secs(3),ready).await,Ok(Ok(()))){break;}
+                    {
+                        let _guard=call.permit.as_ref().map(|p|p.state.connections.admission.read().unwrap());
+                        if let Some(p)=&call.permit {
+                            let Some(rt)=handle.upgrade() else {break};
+                            if let Err(e)=p.verify(&rt){let _=call.result.send(Err(e));continue;}
+                            let mut snapshot=rt.snapshot.lock().unwrap();
+                            if answer {
+                                if snapshot.prompts.remove(&data["id"].to_string()).is_none(){let _=call.result.send(Err(stale()));continue;}
+                                snapshot.control+=1;
+                                rt.publish(&mut snapshot,json!({"kind":"task.prompt.submitted"}));
+                            }else if call.method=="turn/interrupt"{
+                                snapshot.interrupt=data["params"]["turnId"].as_str().map(str::to_owned);
+                            }
+                        }
+                        if call.result.is_closed(){continue;}
+                        call.staged.dispatched();
+                        if Pin::new(&mut *ws).start_send(Message::text(data.to_string())).is_err(){break;}
+                    }
+                    if !matches!(tokio::time::timeout(Duration::from_secs(3),ws.flush()).await,Ok(Ok(()))){break;}
+                    if answer {let _=call.result.send(Ok(Value::Null));}else{pending.insert(next,call.result);}
+                }
+                frame=ws.next()=>{
+                    match frame {
+                        Some(Ok(Message::Text(raw)))=>{
+                            let Ok(packet)=serde_json::from_str::<Value>(&raw) else{break};
+                            if packet.get("method").is_some(){
+                                if !handle.upgrade().is_some_and(|rt|rt.observe(packet)){break;}
+                            }else if let Some(reply)=packet["id"].as_u64().and_then(|id|pending.remove(&id)){
+                                let result=match packet.get("error"){Some(e)=>Err(map_rpc_error(e)),None=>Ok(packet["result"].clone())};
+                                let _=reply.send(result);
+                            }
+                        }
+                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                        _=>{}
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    fn session(id: &str) -> Session {
+        Session {
+            user: crate::db::User {
+                id: 1,
+                username: "test".into(),
+            },
+            credential_id: Some(id.into()),
+            expires_at_seconds: 0,
+            version: 0,
+        }
+    }
+    #[tokio::test]
+    async fn views_and_late_replies() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let server = tokio::net::UnixListener::bind(&path).unwrap();
+        let mock = tokio::spawn(async move {
+            loop {
+                let (socket, _) = server.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&raw).unwrap();
+                        match v["method"].as_str().unwrap() {
+                            "initialized" => continue,
+                            "delay" => tokio::time::sleep(Duration::from_millis(80)).await,
+                            "disconnect" => break,
+                            "prompt" => {
+                                let q = json!({"method":"request","id":v["id"],"params":{"threadId":v["params"]}});
+                                ws.send(Message::text(q.to_string())).await.unwrap();
+                            }
+                            _ => {}
+                        }
+                        ws.send(Message::text(
+                            json!({"id":v["id"],"result":v["params"]}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let registry = Registry::default();
+        let a = session("a");
+        let b = session("b");
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let (first, second) = tokio::join!(
+            registry.open(&path, &a, &id),
+            registry.open(&path, &b, &other)
+        );
+        let rt = first.unwrap();
+        let second = second.unwrap();
+        let shared = registry.open(&path, &b, &id).await.unwrap();
+        assert!(Arc::ptr_eq(&rt, &shared));
+        let before = rt.revision();
+        rt.observe(json!({"method":"item/agentMessage/delta","params":{"threadId":id}}));
+        assert!(rt.check(before).is_ok());
+        rt.observe(json!({"method":"turn/started","params":{"threadId":id}}));
+        assert!(rt.check(before).is_err());
+        let v1 = rt.bind(&a).unwrap();
+        let v2 = shared.bind(&b).unwrap();
+        assert!(rt.verify(&b, &v1).is_err());
+        rt.release(&v1);
+        assert!(rt.verify(&a, &v1).is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), rt.call("delay", json!(0)))
+                .await
+                .is_err()
+        );
+        assert_eq!(rt.call("prompt", json!(id)).await.unwrap(), id);
+        assert_eq!(rt.snapshot.lock().unwrap().prompts.len(), 1);
+        assert!(second.snapshot.lock().unwrap().prompts.is_empty());
+        assert!(registry.bound(&b, &id, &v2).is_ok());
+        assert!(rt.call("disconnect", Value::Null).await.is_err());
+        assert!(registry.bound(&b, &id, &v2).is_err());
+        let next = registry.open(&path, &b, &id).await.unwrap();
+        assert!(next.verify(&b, &v2).is_err());
+        mock.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+}

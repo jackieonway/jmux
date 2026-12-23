@@ -1,0 +1,480 @@
+import { Prompts } from "../features/Prompts";
+import { Suggestions } from "../features/Suggestions";
+import { prepare, Rejected, type Extras } from "../features/input";
+import { Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
+import { TaskHistory } from "../features/Timeline";
+import { useEffect, useRef, useState } from "react";
+import type { Server } from "../transport/read";
+import {
+  binding,
+  headers,
+  follow,
+  mutate,
+  type Phase,
+  type View,
+} from "../transport/task";
+import { Icon, Panel } from "../design/kit";
+import type { Translate } from "../app/shell";
+export type Draft = Extras & { text: string; target: string; unknown: boolean };
+function TerminalChoices({ view, t, go, close }: { view?: View; t: Translate; go: (path:string) => void; close: () => void }) {
+  const [rows, setRows] = useState<{id:string; title?:string; projectPath?:string; provider?:string}[]>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/jmux/sessions", {signal:controller.signal, cache:"no-store"}).then(r => {if (!r.ok) throw Error(); return r.json();}).then(data => {
+      if (!Array.isArray(data.sessions)) throw Error();
+      setRows(Array.isArray(data.sessions) ? data.sessions : []);
+    }).catch(() => {if (!controller.signal.aborted) setError(true);});
+    return () => controller.abort();
+  }, []);
+  const sorted = [...(rows || [])].sort((a,b) => Number(b.projectPath === view?.cwd) - Number(a.projectPath === view?.cwd));
+  return <Panel label={t("选择终端镜像", "Choose terminal mirror")} close={close} sheet>
+    <h2>{t("选择终端镜像", "Choose terminal mirror")}</h2>
+    <p>{t("请选择对应的终端；终端镜像为只读。", "Choose the corresponding terminal; the mirror is read-only.")}</p>
+    {error ? <p role="alert">{t("终端列表不可用", "Terminals unavailable")}</p> : !rows ? <p>{t("加载中", "Loading")}</p> : !sorted.length ? <p>{t("没有可用的终端", "No terminals available")}</p> : sorted.map(row => <button type="button" className="file" key={row.id} onClick={() => go("terminal/" + encodeURIComponent(row.id))}><strong>{row.title || row.id}</strong><small>{row.provider || "terminal"} · {row.projectPath}</small></button>)}
+    <button type="button" onClick={close}>{t("关闭", "Close")}</button>
+  </Panel>;
+}
+export function Conversation({
+  id,
+  t,
+  server,
+  back,
+  drafts,
+  menu,
+  go,
+}: {
+  id: string;
+  t: Translate;
+  server: Server;
+  back: () => void;
+  menu: Overlay;
+  go: (path: string) => void;
+  drafts: Map<string, Draft>;
+}) {
+  const [view, show] = useState<View>(),
+    [phase, set] = useState<Phase>("sync"),
+    [draft, edit] = useState<Draft>(
+      () => drafts.get(id) ?? { text: "", target: "", unknown: false },
+    );
+  const [acked, setAcked] = useState("");
+  const [modelOptions, setModelOptions] = useState<ModelOptions>();
+  const [modelNotice, setModelNotice] = useState("");
+  useEffect(() => {
+    if (!view) return;
+    const c = new AbortController();
+    resource("models", view, c.signal).then(setModelOptions).catch(() => { if (!c.signal.aborted) setModelOptions(undefined); });
+    return () => c.abort();
+  }, [view?.attachment]);
+  const [goal, setGoal] = useState<{objective:string; status:string; timeUsedSeconds:number} | null>(null);
+  const [goalError, setGoalError] = useState("");
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [goalDraft, setGoalDraft] = useState<string | null>(null);
+  const [goalCursor, setGoalCursor] = useState(0);
+  const goalEditor = useRef<HTMLTextAreaElement>(null);
+  const [cursor, setCursor] = useState(0);
+  useEffect(() => {
+    if (!view || phase !== "live") return;
+    const controller = new AbortController();
+    const refresh = () => resource("goal", view, controller.signal).then(r => setGoal(r.goal ?? null)).catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 5000);
+    window.addEventListener("jmux:goal-changed", refresh);
+    return () => { controller.abort(); clearInterval(timer); window.removeEventListener("jmux:goal-changed", refresh); };
+  }, [view?.attachment, phase]);
+  async function changeGoal(command:string, objective?:string) {
+    if (!view || goalBusy) return;
+    setGoalBusy(true); setGoalError("");
+    try {
+      const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, objective, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+      if (!response.ok) throw Error();
+      window.dispatchEvent(new Event("jmux:goal-changed"));
+      return true;
+    } catch { setGoalError(t("目标操作未确认，请重试。", "Goal operation was not confirmed.")); return false; }
+    finally { setGoalBusy(false); }
+  }
+  const defaultModel = modelOptions?.models.find(m => m.default);
+  const currentModel = modelOptions?.currentModel || defaultModel?.model;
+  const shownModel = draft.model || currentModel;
+  const shownEffort = draft.effort || modelOptions?.currentEffort || modelOptions?.models.find(m => m.model === shownModel)?.defaultEffort;
+  const [result, report] = useState<"pending" | "accepted" | "stopping" | "">(
+    "",
+  );
+  const composing = useRef(false),
+    lock = useRef(true),
+    flight = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const stop = follow(server, id, (next, v) => {
+      lock.current = next !== "live";
+      set(next);
+      if (v) show(v);
+    });
+    return () => {
+      stop();
+      flight.current?.abort();
+    };
+  }, [server, id]);
+  const previousTurn = useRef<{attachment:string; turn:string} | null>(null);
+  useEffect(() => {
+    if (phase !== "live" || !view) return;
+    const previous = previousTurn.current;
+    if (previous && previous.attachment === view.attachment && !view.activeTurnId && view.lastStoredTurnId === previous.turn) {
+      let enabled = false;
+      try { enabled = localStorage.getItem("jmux.ui.local-notifications") === "1"; } catch {}
+      if (enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
+        void navigator.serviceWorker.ready.then(reg => reg.showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`})).catch(() => {});
+      }
+      previousTurn.current = null;
+    }
+    if (view.activeTurnId) previousTurn.current = {attachment:view.attachment, turn:view.activeTurnId};
+  }, [phase, view?.attachment, view?.activeTurnId, view?.lastStoredTurnId]);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const [expanded, expand] = useState(false);
+  const [warning, warn] = useState(false);
+  const current = useRef(view);
+  current.current = view;
+  useEffect(() => {
+    const el = editor.current;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height =
+        Math.max(
+          expanded ? Math.min(180, (window.visualViewport?.height || window.innerHeight) * 0.35) : 44,
+          Math.min(
+            el.scrollHeight,
+            (window.visualViewport?.height || window.innerHeight) * (expanded ? 0.44 : 0.18),
+          ),
+        ) + "px";
+    }
+  }, [draft.text, expanded]);
+  const live = phase === "live" && !!view;
+  const running = !!view?.activeTurnId;
+  const hasInput = !!(
+    draft.text.trim() ||
+    draft.files?.length ||
+    draft.skills?.length
+  );
+  const currentBinding = view ? binding(view) : "";
+  const stale =
+    !!(hasInput || draft.model) &&
+    !!view &&
+    draft.target !== currentBinding &&
+    acked !== currentBinding;
+  const allowed =
+    live &&
+    server.capabilities.taskWrite === true &&
+    view.actions?.includes("send") &&
+    !view.prompts?.length &&
+    view.interruption !== "requested" &&
+    !draft.unknown &&
+    result !== "pending" &&
+    !(result === "stopping" && running) &&
+    ((["idle", "completed", "notLoaded"].includes(view.status) && !running) ||
+      (["active", "inProgress"].includes(view.status) &&
+        running &&
+        view.activeTurnId === view.lastStoredTurnId));
+  function save(value: Draft) {
+    drafts.set(id, value);
+    edit(value);
+  }
+  const frozen = result === "pending" || draft.unknown;
+  function change(part: Partial<Draft>) {
+    if (frozen) return;
+    setAcked("");
+    warn(false);
+    report("");
+    save({
+      ...draft,
+      ...part,
+      target:
+        draft.text || draft.files?.length || draft.skills?.length || draft.model
+          ? draft.target
+          : view && live
+            ? binding(view)
+            : "",
+    });
+  }
+  async function act(stop: boolean) {
+    if (
+      !view ||
+      !allowed ||
+      flight.current ||
+      lock.current ||
+      composing.current ||
+      document.hidden
+    )
+      return;
+    if (stop) {
+      if (
+        !running ||
+        !confirm(
+          t("中断指定轮次？", "Interrupt turn?") +
+            " " +
+            id +
+            " / " +
+            view.activeTurnId,
+        )
+      )
+        return;
+    } else if (!hasInput || stale || (running && !!draft.model)) return;
+    const c = new AbortController();
+    flight.current = c;
+    report("pending");
+    drafts.set(id, { ...draft, unknown: true });
+    try {
+      const extra = stop ? {} : await prepare(draft);
+      if (
+        lock.current ||
+        !current.current ||
+        binding(current.current) !== binding(view) ||
+        document.hidden ||
+        c.signal.aborted
+      )
+        throw new Rejected();
+      await mutate(server, view, stop, draft.text, c.signal, extra);
+      if (c.signal.aborted) return;
+      if (!stop && draft.model) {
+        setModelNotice(t("模型切换请求已受理", "Model change accepted") + `: ${currentModel || t("未知", "unknown")} → ${draft.model}`);
+        setModelOptions(previous => previous ? {...previous, currentModel: draft.model, currentEffort: draft.effort || previous.models.find(m => m.model === draft.model)?.defaultEffort} : previous);
+      }
+      save(stop ? draft : { text: "", target: "", unknown: false });
+      report(stop ? "stopping" : "accepted");
+    } catch (err) {
+      if (!c.signal.aborted) {
+        if (err instanceof Rejected) {
+          save(draft);
+          report("");
+          warn(true);
+          return;
+        }
+        save({ ...draft, unknown: true });
+        report("");
+      }
+    } finally {
+      flight.current = null;
+    }
+  }
+  const connection = {
+    sync: t("同步中", "Syncing"),
+    live: t("已同步", "Live"),
+    lost: t("断线重取", "Reconnecting"),
+    changed: t("请刷新页面", "Refresh required"),
+    saved: t("已保存，未订阅", "Saved · not subscribed"),
+  }[phase];
+  return (
+    <section className="detail conversation" data-phase={phase}>
+      <header className="top compact">
+        <button aria-label={t("返回", "Back")} onClick={back}>
+          <Icon name="back" size={18} />
+        </button>
+        <span className="logo">
+          <Icon name="code" size={16} />
+        </span>
+        <h1 className="truncate">{view?.title || id}</h1>
+        <button type="button" aria-label={t("打开终端", "Open terminal")} onClick={() => menu.open("terminal-choice")}><Icon name="terminal" size={18} /></button>
+      </header>
+      {menu.panel === "terminal-choice" && <TerminalChoices view={view} t={t} go={go} close={menu.back} />}
+      {view ? (
+        <TaskHistory
+          key={view.attachment}
+          messages={view.messages}
+          attachment={view.attachment}
+          id={id}
+          cwd={view.cwd}
+          next={view.nextCursor}
+          t={t}
+        />
+      ) : (
+        <main />
+      )}
+      <footer>
+        {view && (
+          <Prompts
+            t={t}
+            view={view}
+            live={live}
+            menu={menu}
+            server={server}
+            canAnswer={() => !lock.current && current.current === view}
+          />
+        )}
+        {view?.activeFlags?.some(f => f === "waitingOnUserInput" || f === "waitingOnApproval") && !view.prompts?.length && <p role="status">{t("原客户端有待处理的提问或审批，请在原客户端处理。", "A question or approval is pending on the original client. Please respond there.")}</p>}
+        {draft.unknown ? (
+          <div role="alert">
+            {t(
+              "结果未知。请先核对原线程，不会自动重发。",
+              "Unknown result. Check the thread. No automatic retry.",
+            )}
+            <button
+              id="discard-draft"
+              disabled={!view}
+              onClick={() => { setAcked(currentBinding); save({ text: "", target: "", unknown: false }); }}
+            >
+              {t("已核对，丢弃旧稿", "Checked · discard draft")}
+            </button>
+          </div>
+        ) : acked && acked === currentBinding ? (
+          <div className="review" role="status">
+            {t("已核对旧稿，可发送", "Draft reviewed. Ready to send.")}
+          </div>
+        ) : stale && view ? (
+          <div className="review">
+            {t("轮次或视图变化，请核对旧稿", "Context changed. Review draft.")}
+            <button
+              id="keep-draft"
+              disabled={!view}
+              onClick={() => { setAcked(currentBinding); save({ ...draft, target: currentBinding }); }}
+            >
+              {t("确认沿用", "Keep draft")}
+            </button>
+          </div>
+        ) : null}
+        {running && (
+          <div className="running">
+            {t("正在运行…", "Running…")}
+            <button
+              id="interrupt"
+              disabled={!allowed}
+              onClick={() => act(true)}
+            >
+              {t("停止", "Stop")}
+            </button>
+          </div>
+        )}
+        {warning && (
+          <small role="alert">
+            {t(
+              "未发送。请检查文件、技能与大小限制，草稿已保留。",
+              "Not sent. Check files, skills and size. Draft kept.",
+            )}
+          </small>
+        )}
+        {modelNotice && <p className="model-notice" role="status">{modelNotice}</p>}
+        {view && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} onClick={() => menu.open("options")}>
+          <span>{t("模型", "Model")} · {shownModel || t("未知", "Unknown")}{!modelOptions?.currentModel && !draft.model && currentModel ? t("（默认）", " (default)") : ""}</span>
+          <span>{t("思考强度", "Reasoning")} · {shownEffort || t("未知", "Unknown")}</span>
+          {draft.model && <small>{t("发送后生效", "Applies on send")}</small>}
+        </button>}
+        {goal && <div className="goal-bar" role="status">
+          <span className="goal-text" title={goal.objective}>{({active:t("进行中的目标", "Active goal"), paused:t("已暂停的目标", "Paused goal"), blocked:t("受阻的目标", "Blocked goal"), usageLimited:t("额度受限的目标", "Usage-limited goal"), budgetLimited:t("预算受限的目标", "Budget-limited goal"), complete:t("已完成的目标", "Completed goal")} as Record<string,string>)[goal.status] || goal.status} · {goal.objective}</span>
+          <small>{Math.floor(goal.timeUsedSeconds / 3600)}h {Math.floor(goal.timeUsedSeconds % 3600 / 60)}m {goal.timeUsedSeconds % 60}s</small>
+          <button type="button" disabled={goalBusy} onClick={() => void changeGoal(goal.status === "paused" ? "goal_resume" : "goal_pause")}>{goal.status === "paused" ? t("继续", "Resume") : t("暂停", "Pause")}</button>
+          <button type="button" disabled={goalBusy} onClick={() => { setGoalDraft(goal.objective); setGoalCursor(goal.objective.length); }}>{t("修改", "Edit")}</button>
+          <button type="button" disabled={goalBusy} onClick={() => { if (confirm(t("删除当前目标？", "Delete this goal?"))) void changeGoal("goal_delete"); }}>{t("删除", "Delete")}</button>
+        </div>}
+        {goalDraft !== null && view && <div className="goal-editor">
+          <label>{t("修改目标", "Edit goal")}<textarea ref={goalEditor} value={goalDraft} onSelect={e => setGoalCursor(e.currentTarget.selectionStart)} onChange={e => {setGoalDraft(e.target.value); setGoalCursor(e.target.selectionStart);}} /></label>
+          <Suggestions view={view} t={t} value={goalDraft} cursor={goalCursor} pick={(start,end,item) => {setGoalDraft(goalDraft.slice(0,start) + item.value + goalDraft.slice(end)); const pos=start+item.value.length; setGoalCursor(pos); requestAnimationFrame(() => {goalEditor.current?.focus(); goalEditor.current?.setSelectionRange(pos,pos);});}} />
+          <button type="button" disabled={goalBusy || !goalDraft.trim()} onClick={async () => { if (await changeGoal("goal", goalDraft)) setGoalDraft(null); }}>{t("保存目标", "Save goal")}</button>
+          <button type="button" disabled={goalBusy} onClick={() => setGoalDraft(null)}>{t("取消", "Cancel")}</button>
+        </div>}
+        {goalError && <small role="alert">{goalError}</small>}
+        <Selection t={t} extra={draft} change={change} disabled={frozen} />
+        {view && !frozen && <Suggestions view={view} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
+          if (item.command) { change({text:draft.text.slice(0,start) + draft.text.slice(end)}); menu.open("commands:" + item.command); return; }
+          const skills = draft.skills ?? [];
+          if (item.skill && !skills.some(s => s.id === item.skill!.id) && skills.length >= 8) { warn(true); return; }
+          const text = draft.text.slice(0,start) + item.value + draft.text.slice(end);
+          change({text, ...(item.skill && !skills.some(s => s.id === item.skill!.id) ? {skills:[...skills,{id:item.skill.id,name:item.skill.name}]} : {})});
+          const pos = start + item.value.length; setCursor(pos); requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
+        }} />}
+        <div className="composer">
+          <textarea
+            id="msg"
+            rows={1}
+            maxLength={12000}
+            placeholder={t("发消息给 Codex…", "Message Codex…")}
+            value={draft.text}
+            readOnly={result === "pending" || draft.unknown}
+            onCompositionStart={() => (composing.current = true)}
+            onCompositionEnd={() => (composing.current = false)}
+            ref={editor}
+            aria-label={t("消息", "Message")}
+            onFocus={(e) => {
+              const input = e.currentTarget;
+              const keepVisible = () => {
+                if (document.activeElement === input) input.scrollIntoView({ block: "nearest" });
+              };
+              window.setTimeout(keepVisible, 300);
+              window.setTimeout(keepVisible, 700);
+            }}
+            onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
+            onChange={(e) => { setCursor(e.target.selectionStart); change({ text: e.target.value }); }}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing &&
+                !composing.current &&
+                !matchMedia("(pointer:coarse)").matches
+              ) {
+                e.preventDefault();
+                void act(false);
+              }
+            }}
+          />
+          <div>
+            <div className="toolrow">
+              {view && server.capabilities.taskWrite && (
+                <Tools
+                  key={view.attachment}
+                  t={t}
+                  view={view}
+                  extra={draft}
+                  menu={menu}
+                  change={change}
+                  disabled={frozen || !live}
+                  upload={!!server.capabilities.upload}
+                  server={server}
+                  insert={(value) => {
+                    const el = editor.current!;
+                    change({
+                      text:
+                        draft.text.slice(0, el.selectionStart) +
+                        value +
+                        draft.text.slice(el.selectionEnd),
+                    });
+                    menu.back();
+                    requestAnimationFrame(() => el.focus());
+                  }}
+                />
+              )}
+              <button
+                aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")}
+                aria-pressed={expanded}
+                onClick={() => expand(!expanded)}
+              >
+                {expanded ? t("收起", "Collapse") : t("展开", "Expand")}
+              </button>
+            </div>
+            <small role="status">
+              {connection} ·{" "}
+              {view?.interruption === "interrupted"
+                ? t("已停止", "Stopped")
+                : result === "pending"
+                  ? t("提交中", "Submitting")
+                  : result === "accepted"
+                    ? t("已受理", "Accepted")
+                    : result === "stopping"
+                      ? t("请求停止", "Stop requested")
+                      : server.capabilities.taskWrite
+                        ? t("文本", "Text")
+                        : t("只读", "Read only")}
+            </small>
+            <button
+              id="send"
+              className="primary"
+              disabled={
+                !allowed || stale || !hasInput || (running && !!draft.model)
+              }
+              onClick={() => act(false)}
+            >
+              {t("发送", "Send")}
+            </button>
+          </div>
+        </div>
+      </footer>
+    </section>
+  );
+}

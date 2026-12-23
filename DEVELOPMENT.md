@@ -1,0 +1,183 @@
+# JMux 开发文档
+
+本文面向开发者和维护者，覆盖本地构建、测试、CI、发布流程与仓库约定。部署、反向代理、安装和运维请见 [DEPLOYMENT.md](DEPLOYMENT.md)；系统结构请见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 1. 开发环境
+
+必需：
+
+- Rust 1.85+
+- Node 22+
+- npm
+- tmux
+- Python 3（部分恢复、PTY 与准入测试）
+- Linux / WSL2
+
+前端是唯一的 React/TypeScript/Vite/Tailwind 实现。Rust 服务通过 `build.rs` 内嵌 `web/dist`，所以构建 Rust 二进制前必须先构建 Web。
+
+## 2. 仓库结构
+
+```text
+.github/workflows/
+  ci.yml              日常 CI：Web、fmt、clippy、test、release build、资源校验
+  build-release.yml   tag/手动触发：Linux 多架构制品与 GitHub Release
+scripts/install.sh    用户侧一键安装脚本
+src/                  Rust 服务与 CLI
+tests/                服务端/CLI/恢复/隔离测试
+web/                  React/TypeScript/Vite/Tailwind 前端与前端测试
+web/public/           PWA 图标、manifest、xterm.js 与许可证
+```
+
+`target/`、`web/node_modules/`、`web/dist/` 均为构建产物，不提交。
+
+## 3. 本地构建
+
+```bash
+cd web
+npm ci --no-audit --no-fund
+npm run build
+cd ..
+
+cargo build --release --locked
+sudo install -m 0755 target/release/jmux /usr/local/bin/jmux
+jmux version
+```
+
+离线构建在依赖缓存完整时可使用：
+
+```bash
+cd web
+npm ci --offline --no-audit --no-fund
+npm run build
+cd ..
+cargo build --release --locked --offline
+```
+
+## 4. 本地检查
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --bin jmux
+python3 web/tests/binary.py target/release/jmux candidate
+```
+
+前端单独检查：
+
+```bash
+cd web
+npx tsc --noEmit
+npm run build
+```
+
+隔离或端到端测试按目标选择：
+
+```bash
+python3 tests/recovery.py target/release/jmux
+python3 tests/terminal_admission.py
+node tests/claude-probe.cjs
+JMUX_TEST_BIN=target/release/jmux JMUX_STRESS=1 node tests/shared.cjs
+```
+
+`web/tests/` 包含界面、实时、CLI、PTY、回滚、PWA、设置与截图矩阵测试；部分脚本需要 Playwright、Chromium、中文字体、`unshare` 或本地模型桩。
+
+## 5. CI
+
+### 5.1 `ci.yml`
+
+触发：
+
+- 普通 push
+- pull request
+- 手动触发
+
+检查内容：
+
+- `scripts/install.sh` 语法
+- `npm ci`
+- `tsc --noEmit`
+- `npm run build`
+- `cargo fmt --check`
+- `cargo clippy --locked --all-targets -- -D warnings`
+- `cargo test --locked --bin jmux`
+- `cargo build --release --locked`
+- `python3 web/tests/binary.py target/release/jmux candidate`
+
+日常改动必须让该工作流通过。
+
+### 5.2 `build-release.yml`
+
+触发：
+
+- `v*` tag
+- 手动触发
+
+流程：
+
+1. 构建 Web 资源并上传为 workflow artifact。
+2. 并行构建 4 个 Linux 架构：
+
+   - `x86_64-unknown-linux-musl`
+   - `aarch64-unknown-linux-musl`
+   - `armv7-unknown-linux-musleabihf`
+   - `riscv64gc-unknown-linux-musl`
+
+3. 每个架构生成：
+
+   - `jmux-linux-<arch>.tar.gz`
+   - `jmux-linux-<arch>.sha256`
+
+4. 汇总 `SHA256SUMS`。
+5. 推送 tag 时创建 GitHub Release。
+
+交叉编译使用 `cross`，由 GitHub Ubuntu runner 的 Docker 提供工具链。x86_64 目标会额外运行 Rust 测试；其他架构仅交叉构建，不在 CI 内模拟执行。
+
+## 6. 发布流程
+
+维护者需要已登录 GitHub CLI：
+
+```bash
+gh auth status
+```
+
+发布步骤：
+
+1. 确认 `ci` 通过。
+2. 在本地验证要发布的修改，确认锁定依赖可重建 Web 资源。
+3. 提交并推送到远端。
+4. 打 tag 并推送：
+
+```bash
+git tag -a v1.0.0 -m 'JMux v1.0.0'
+git push origin v1.0.0
+```
+
+5. 确认 `build-release` 完成。
+6. 在 Release 页面核对四个架构包与 `SHA256SUMS`。
+
+手动运行 `build-release` 可只生成 workflow artifacts，不创建 Release，适合发布前验证。
+
+## 7. 发布包内容
+
+每个架构压缩包包含：
+
+```text
+jmux
+README.md
+DEPLOYMENT.md
+ARCHITECTURE.md
+DEVELOPMENT.md
+LICENSE
+VERSION
+install.sh
+```
+
+`install.sh` 与仓库根目录 `scripts/install.sh` 相同，供用户从 Release 包内或 raw URL 使用。
+
+## 8. 开发边界
+
+- 不提交数据库、配置、密钥、证书、配对码或私有验证图。
+- 不在 CI 中连接在线模型、真实用户服务或生产代理。
+- 浏览器和 CLI 测试使用隔离 HOME、临时端口、本地模型桩与虚拟 Passkey。
+- 发布前运行 `cargo fmt --check`、`clippy -D warnings`、测试和静态资源校验。
+- 修改前端后必须重新构建 `web/dist`，因为 Rust 二进制依赖其中的摘要清单。

@@ -1,0 +1,267 @@
+import { useEffect, useState } from "react";
+import type { Translate } from "../app/shell";
+import { read } from "../transport/read";
+type Usage = { usedBytes?: number; totalBytes?: number; usedPercent?: number };
+type Quota = {
+  state: string;
+  capturedAt?: number;
+  windows?: {
+    id: string;
+    windowMinutes?: number;
+    period?: string;
+    usedPercent?: number;
+    expired?: boolean;
+    exhausted?: boolean;
+    resetsAt?: number;
+  }[];
+};
+type Sample = {
+  generatedAt?: number;
+  quotas?: { codex?: Quota; claude?: Quota };
+  system?: {
+    cpu?: { usagePercent?: number };
+    memory?: Usage;
+    disks?: (Usage & { id: string })[];
+    network?: { rxBytesPerSecond?: number; txBytesPerSecond?: number };
+    uptimeSeconds?: number;
+    environment?: string;
+  };
+};
+const valid = (n?: number): n is number =>
+  typeof n === "number" && Number.isFinite(n) && n >= 0;
+const stamp = (n?: number): n is number => valid(n) && n >= 1e11 && n < 1e14;
+export function Status({ t, active }: { t: Translate; active: boolean }) {
+  const [data, save] = useState<Sample>(),
+    [now, tick] = useState(Date.now),
+    [revision, reload] = useState(0),
+    [error, fail] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const c = new AbortController();
+    let busy = false;
+    async function load() {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const sample = await read<Sample>("/api/jmux/status", c.signal);
+        save(sample);
+        fail(false);
+        tick(Date.now());
+      } catch {
+        if (!c.signal.aborted) fail(true);
+      } finally {
+        busy = false;
+      }
+    }
+    void load();
+    const clock = setInterval(() => tick(Date.now()), 1000),
+      refresh = setInterval(load, 30000);
+    document.addEventListener("visibilitychange", load, { signal: c.signal });
+    return () => {
+      clearInterval(clock);
+      clearInterval(refresh);
+      c.abort();
+    };
+  }, [active, revision]);
+  const unknown = t("未知", "Unknown"),
+    expired = t("已过期", "Expired");
+  const date = (n?: number) =>
+    stamp(n)
+      ? new Date(n).toLocaleString(document.documentElement.lang, {
+          hour12: false,
+        })
+      : unknown;
+  const bytes = (n?: number) => {
+    if (!valid(n)) return unknown;
+    const i = Math.min(4, Math.floor(Math.log2(Math.max(1, n)) / 10));
+    return (
+      (n / 1024 ** i).toFixed(1) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][i]
+    );
+  };
+  const duration = (seconds: number) => {
+    const n = Math.floor(seconds);
+    const parts = [[Math.floor(n / 86400), t("天", "d")], [Math.floor(n % 86400 / 3600), t("小时", "h")], [Math.floor(n % 3600 / 60), t("分", "m")], [n % 60, t("秒", "s")]] as const;
+    return parts.filter(([value]) => value > 0).map(([value, unit]) => `${value}${unit}`).join(" ") || `0${t("秒", "s")}`;
+  };
+  const quotaDuration = (minutes: number) => {
+    const n = Math.max(0, Math.ceil(minutes));
+    return `${Math.floor(n / 1440)}${t("天", "d")} ${Math.floor(n % 1440 / 60)}${t("小时", "h")} ${n % 60}${t("分", "m")}`;
+  };
+  const stale = (n: number | undefined, age: number) =>
+    !stamp(n) || now - n > age || n - now > 60000;
+  const old = stale(data?.generatedAt, 60000),
+    sys = data?.system;
+  const alerts: { rank: number; id: string; message: string }[] = [];
+  function meter(
+    id: string,
+    name: string,
+    value?: number,
+    outdated = old,
+    exhausted = false,
+    detail = "",
+  ) {
+    const rank =
+      outdated || !valid(value)
+        ? 0
+        : exhausted || value >= 100
+          ? 3
+          : value >= 90
+            ? 2
+            : 0;
+    const text = outdated
+      ? expired
+      : !valid(value)
+        ? unknown
+        : rank === 3
+          ? t("已用尽", "Exhausted")
+          : rank
+            ? t("临界", "Critical")
+            : t("正常", "Normal");
+    if (rank) alerts.push({ rank, id, message: name + " · " + text });
+    return (
+      <article className="card" key={id} id={id} tabIndex={-1}>
+        <h2>{name}</h2>
+        <strong
+          data-state={
+            rank
+              ? "error"
+              : text === expired
+                ? "wait"
+                : !valid(value)
+                  ? "unknown"
+                  : "run"
+          }
+        >
+          {text}
+        </strong>
+        {!outdated && valid(value) && (
+          <>
+            <span className="float-right">{value.toFixed(1)}%</span>
+            <progress
+              aria-label={name}
+              max={100}
+              value={Math.min(100, value)}
+            />
+          </>
+        )}
+        {detail && <p>{detail}</p>}
+      </article>
+    );
+  }
+  const quota = ["claude", "codex"].map((key) => {
+    const q = data?.quotas?.[key as "codex" | "claude"];
+    const name = key === "codex" ? "Codex" : "Claude";
+    if (q?.state !== "ok" || !Array.isArray(q.windows) || !q.windows.length)
+      return (
+        <article key={key} className="card">
+          {name} · {q?.state === "disabled" ? t("未启用", "Disabled") : unknown}
+        </article>
+      );
+    return (
+      <div key={key} className="fields">
+        <small>
+          {name} · {date(q.capturedAt)}
+        </small>
+        {q.windows.map((w, i) =>
+          meter(
+            key + i,
+            name +
+              " · " +
+              (valid(w.resetsAt)
+                ? quotaDuration((w.resetsAt - now) / 60000)
+                : valid(w.windowMinutes) ? quotaDuration(w.windowMinutes) : w.period || w.id),
+            w.usedPercent,
+            stale(q.capturedAt, 900000) ||
+              w.expired ||
+              (valid(w.resetsAt) && w.resetsAt <= now),
+            w.exhausted,
+            t("重置", "Resets") + " · " + date(w.resetsAt),
+          ),
+        )}
+      </div>
+    );
+  });
+  const usage = (u?: Usage) =>
+    old ? "" : bytes(u?.usedBytes) + " / " + bytes(u?.totalBytes);
+  const disks = Array.isArray(sys?.disks) ? sys.disks : [];
+  const resources = [
+    meter("cpu", "CPU", sys?.cpu?.usagePercent),
+    meter(
+      "memory",
+      t("内存", "Memory"),
+      sys?.memory?.usedPercent,
+      old,
+      false,
+      usage(sys?.memory),
+    ),
+    ...(disks.length
+      ? disks.map((d, i) =>
+          meter(
+            "disk" + i,
+            t("磁盘", "Disk") + " · " + d.id,
+            d.usedPercent,
+            old,
+            false,
+            usage(d),
+          ),
+        )
+      : [meter("disk", t("磁盘", "Disk"))]),
+  ];
+  const alert = alerts.sort((a, b) => b.rank - a.rank)[0];
+  const rate = (v?: number) => (valid(v) ? bytes(v) + "/s" : unknown);
+  return (
+    <main className="fields metrics p-4">
+      <div className="sample">
+        {t("采样", "Sample")} · {date(data?.generatedAt)}{" "}
+        <button onClick={() => reload(revision + 1)}>
+          {t("刷新", "Refresh")}
+        </button>
+      </div>
+      {error && <p role="alert">{t("无法刷新", "Refresh failed")}</p>}
+      {alert && (
+        <button
+          className="card"
+          data-state="error"
+          onClick={() => {
+            const el = document.getElementById(alert.id);
+            el?.focus();
+            el?.scrollIntoView({ block: "center" });
+          }}
+        >
+          {alert.message} →
+        </button>
+      )}
+      {!data ? (
+        <p>{unknown}</p>
+      ) : (
+        <>
+          <h2>{t("配额窗口", "Quota windows")}</h2>
+          {quota}
+          <h2>
+            {t("系统", "System")} · {sys?.environment || unknown}
+          </h2>
+          <small>
+            {t("运行时间", "Uptime")} ·{" "}
+            {old
+              ? expired
+              : valid(sys?.uptimeSeconds)
+                ? duration(sys.uptimeSeconds)
+                : unknown}
+          </small>
+          <div className="resources">{resources}</div>
+          <article className="card">
+            <h2>{t("网络", "Network")}</h2>
+            {old ? (
+              expired
+            ) : (
+              <p>
+                ↓ {rate(sys?.network?.rxBytesPerSecond)} · ↑{" "}
+                {rate(sys?.network?.txBytesPerSecond)}
+              </p>
+            )}
+          </article>
+        </>
+      )}
+    </main>
+  );
+}

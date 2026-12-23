@@ -1,0 +1,187 @@
+//! Control operations are denied unless both this build and the operator permit them.
+use crate::{auth, errors::AppError, state::AppState};
+use axum::{
+    extract::{MatchedPath, Request, State},
+    http::{HeaderMap, Method},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    Task,
+    Pending,
+    Approval,
+    Terminal,
+    Session,
+    Upload,
+    Preferences,
+}
+use Capability::*;
+
+impl Capability {
+    pub fn enabled(self) -> bool {
+        let flag = match self {
+            Pending => "",
+            Task => "JMUX_TASK_WRITE",
+            Approval => "JMUX_APPROVAL",
+            Terminal => "JMUX_TERMINAL_WRITE",
+            Session => "JMUX_SESSION_WRITE",
+            Upload => "JMUX_UPLOAD",
+            Preferences => "JMUX_PREFERENCES",
+        };
+        if self == Pending {
+            return false;
+        }
+        let global = std::env::var_os("JMUX_READ_ONLY");
+        let setting = std::env::var_os(flag);
+        self.allowed(global.as_deref(), setting.as_deref())
+    }
+    fn allowed(self, global: Option<&std::ffi::OsStr>, setting: Option<&std::ffi::OsStr>) -> bool {
+        if global.is_some_and(|v| v != "0") {
+            return false;
+        }
+        // An operator flag must not activate an unfinished dispatch path.
+        match self {
+            Terminal => cfg!(target_os = "linux") && setting.is_some_and(|v| v == "1"),
+            Task | Approval | Upload => setting.is_some_and(|v| v == "1"),
+            Preferences => setting.is_none_or(|v| v == "1"),
+            _ => false,
+        }
+    }
+}
+
+pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = auth::require_auth(&state, &headers) {
+        return r;
+    }
+    Json(json!({"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
+        "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
+        "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
+        "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
+    }})).into_response()
+}
+
+fn required(path: &str) -> Option<Capability> {
+    let path = path.strip_prefix("/api/jmux").unwrap_or(path);
+    if path.starts_with("/api/settings/") || path == "/status/claude-quota" {
+        return Some(Preferences);
+    }
+    if path == "/diagnostics" || path == "/codex-tasks/{id}/release" {
+        return None;
+    }
+    if matches!(
+        path,
+        "/sessions/{id}/files" | "/codex-tasks/{id}/files" | "/codex-tasks/{id}/file"
+    ) {
+        return None;
+    }
+    if path.starts_with("/sessions/") {
+        return Some(Pending);
+    }
+    if path.contains("/prompts/") {
+        return Some(Approval);
+    }
+    if path == "/api/providers/dedicated/{id}/attachments" {
+        return Some(Upload);
+    }
+    if path == "/api/providers/dedicated/{id}/files" {
+        return None;
+    }
+    if path == "/api/providers/dedicated" {
+        return Some(Terminal);
+    }
+    if path.starts_with("/codex-tasks/") {
+        return Some(
+            if path.ends_with("/messages")
+                || path.ends_with("/interrupt")
+                || path.ends_with("/commands")
+            {
+                Task
+            } else {
+                Pending
+            },
+        );
+    }
+    Some(Session)
+}
+
+pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        if let Some(route) = req.extensions().get::<MatchedPath>() {
+            let path = route.as_str();
+            if path.starts_with("/api/jmux/")
+                || path.starts_with("/api/providers/")
+                || path.starts_with("/api/settings/")
+            {
+                if let Some(cap) = required(path) {
+                    if let Err(r) = auth::require_auth(&state, req.headers()) {
+                        return r;
+                    }
+                    if !cap.enabled() {
+                        return AppError::new(
+                            403,
+                            "CONTROL_DISABLED",
+                            "Control disabled. Refresh to check capabilities.",
+                        )
+                        .into_response();
+                    }
+                    let matches = |key: &str, expected: &str| {
+                        req.headers().get(key).is_some_and(|v| v == expected)
+                    };
+                    if !matches("x-jmux-boot", &state.boot_id)
+                        || !matches("x-jmux-assets", crate::asset_revision())
+                        || !matches(
+                            "x-jmux-protocol",
+                            &crate::config::PROTOCOL_VERSION.to_string(),
+                        )
+                    {
+                        return AppError::new(
+                            409,
+                            "CLIENT_STALE",
+                            "Refresh this page before submitting.",
+                        )
+                        .into_response();
+                    }
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_is_always_read_only() {
+        for suffix in [
+            "prompt",
+            "prompt/custom",
+            "model",
+            "close",
+            "alias",
+            "send",
+            "input",
+        ] {
+            assert_eq!(
+                required(&format!("/api/jmux/sessions/{{id}}/{suffix}")),
+                Some(Pending)
+            );
+        }
+        assert_eq!(
+            required("/api/jmux/codex-tasks/{id}/prompts/{prompt}"),
+            Some(Approval)
+        );
+    }
+    #[test]
+    fn disabled_at_dispatch() {
+        for cap in [Task, Approval, Terminal, Session, Upload, Preferences] {
+            assert!(!cap.allowed(Some("1".as_ref()), Some("1".as_ref())));
+            assert!(!cap.allowed(None, Some("0".as_ref())));
+        }
+    }
+}

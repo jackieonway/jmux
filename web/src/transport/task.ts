@@ -1,0 +1,278 @@
+import { payload, Rejected } from "../features/input";
+import type { Server } from "./read";
+import { compatible } from "./version";
+export type Message = {
+  type: string;
+  id: string;
+  turnId: string;
+  text?: string;
+  content?: { text: string }[];
+  name?: string;
+  command?: string | null;
+  output?: string | null;
+  commandStatus?: string | null;
+  exitCode?: number | null;
+  changes?: {path: string; kind: unknown; diff?: string}[] | null;
+  agentTool?: string; receiverThreadIds?: string[]; agentsStates?: Record<string, {status?: string; message?: string}>; agentThreadId?: string; agentPath?: string; agentKind?: string;
+  images?: { kind: string; index: number }[];
+};
+export type View = {
+  id: string;
+  title?: string;
+  cwd?: string;
+  attachment: string;
+  revision: number;
+  messages: Message[];
+  nextCursor?: string | null;
+  status: string;
+  activeFlags?: string[] | null;
+  activeTurnId: string | null;
+  lastStoredTurnId: string | null;
+  prompts: unknown[];
+  interruption: string | null;
+  actions: string[];
+};
+export type Phase = "sync" | "live" | "lost" | "saved" | "changed";
+export const binding = (v: View) =>
+  JSON.stringify([
+    v.id,
+    v.attachment,
+    v.activeTurnId,
+    v.lastStoredTurnId,
+    v.cwd,
+  ]);
+const endpoint = (id: string) =>
+  "/api/jmux/codex-tasks/" + encodeURIComponent(id);
+export const headers = (server: Server) => ({
+  "Content-Type": "application/json",
+  "X-JMux-Protocol": "2",
+  "X-JMux-Assets": server.assetRevision,
+  "X-JMux-Boot": server.bootId,
+});
+export async function mutate(
+  server: Server,
+  v: View,
+  stop: boolean,
+  text: string,
+  signal: AbortSignal,
+  extra: object = {},
+) {
+  const response = await fetch(
+    endpoint(v.id) + (stop ? "/interrupt" : "/messages"),
+    {
+      method: "POST",
+      headers: headers(server),
+      signal,
+      redirect: "error",
+      body: payload({
+        attachment: v.attachment,
+        expectedTurnId: v.activeTurnId,
+        operationId: crypto.randomUUID(),
+        ...(stop
+          ? {}
+          : { ...extra, text, lastStoredTurnId: v.lastStoredTurnId }),
+      }),
+    },
+  );
+  if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
+  if ([400, 413, 422].includes(response.status)) throw new Rejected();
+  if (response.status !== 204) throw Error();
+}
+// 每次重连取得新视图。只有本代的 HTTP 快照和 WS 确认一致时才开放写入。
+export function follow(
+  server: Server,
+  id: string,
+  publish: (phase: Phase, view?: View) => void,
+) {
+  let disposed = false,
+    attempt = 0,
+    timer: number | undefined,
+    close = () => {};
+  function start() {
+    close();
+    if (disposed || document.hidden) return;
+    const c = new AbortController();
+    const { signal } = c;
+    let ws: WebSocket | undefined,
+      view: View | undefined,
+      revision = 0,
+      subscribed = false,
+      hello = false,
+      pending = false;
+    let syncTimer: number | undefined;
+    let request = 0;
+    const timeout = window.setTimeout(restart, 10000);
+    publish("sync");
+    close = () => {
+      clearTimeout(timer);
+      clearTimeout(timeout);
+      clearTimeout(syncTimer);
+      if (signal.aborted) return;
+      c.abort();
+      ws?.close();
+      if (view)
+        void fetch(endpoint(id) + "/release", {
+          method: "POST",
+          redirect: "error",
+          keepalive: true,
+          headers: headers(server),
+          body: JSON.stringify({ attachment: view.attachment }),
+        }).catch(() => {});
+    };
+    function restart() {
+      if (signal.aborted) return;
+      close();
+      publish("lost");
+      timer = window.setTimeout(start, Math.min(8000, 500 * 2 ** attempt++));
+    }
+    async function snapshot() {
+      const res = await fetch(endpoint(id), {
+        signal,
+        cache: "no-store",
+        redirect: "error",
+        headers: view ? { "X-JMux-View": view.attachment } : {},
+      });
+      if (res.status === 401 && !signal.aborted)
+        window.dispatchEvent(new Event("jmux:revoked"));
+      if ([400, 403, 404].includes(res.status) && !signal.aborted) {
+        close();
+        publish("changed");
+        throw Error();
+      }
+      if (!res.ok) throw Error();
+      const v: View = await res.json();
+      signal.throwIfAborted();
+      if (
+        v.id !== id ||
+        !v.attachment ||
+        (view && v.attachment !== view.attachment) ||
+        !Number.isSafeInteger(v.revision) ||
+        !Array.isArray(v.messages) ||
+        !Array.isArray(v.actions) ||
+        !Array.isArray(v.prompts) ||
+        !(v.activeTurnId === null || typeof v.activeTurnId === "string") ||
+        !(v.lastStoredTurnId === null || typeof v.lastStoredTurnId === "string")
+      )
+        throw Error();
+      return v;
+    }
+    function sync() {
+      pending = true;
+      const token = ++request;
+      publish("sync", view);
+      clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(async () => {
+        try {
+          const v = await snapshot();
+          if (signal.aborted || !pending || token !== request) return;
+          if (v.revision !== revision) {
+            restart();
+            return;
+          }
+          pending = false;
+          view = v;
+          publish("live", v);
+        } catch {
+          restart();
+        }
+      }, 110);
+    }
+    snapshot()
+      .then((v) => {
+        if (signal.aborted) return;
+        view = v;
+        revision = v.revision;
+        if (v.status === "notLoaded") {
+          clearTimeout(timeout);
+          publish("saved", v);
+          return;
+        }
+        publish("sync", v);
+        const socket = new WebSocket("/ws");
+        ws = socket;
+        socket.onclose = restart;
+        socket.onmessage = (event) => {
+          if (signal.aborted || !view) return;
+          try {
+            const m = JSON.parse(event.data);
+            if (m.type === "server_hello") {
+              if (
+                hello ||
+                m.bootId !== server.bootId ||
+                m.protocolVersion !== 2 ||
+                !compatible(server)
+              ) {
+                close();
+                publish("changed");
+                return;
+              }
+              hello = true;
+              socket.send(
+                JSON.stringify({
+                  type: "task.subscribe",
+                  protocolVersion: 1,
+                  threadId: id,
+                  attachment: view.attachment,
+                  revision,
+                }),
+              );
+              return;
+            }
+            if (!m.kind?.startsWith("task.")) return;
+            if (
+              !hello ||
+              m.threadId !== id ||
+              !Number.isSafeInteger(m.revision) ||
+              ["task.invalidated", "task.resync_required"].includes(m.kind)
+            )
+              return restart();
+            if (!subscribed) {
+              if (m.kind !== "task.snapshot" || m.revision !== revision)
+                return restart();
+              clearTimeout(timeout);
+              attempt = 0;
+              subscribed = true;
+              publish("live", view);
+              return;
+            }
+            if (m.revision <= revision) return;
+            if (m.revision !== revision + 1) return restart();
+            revision = m.revision;
+            if (m.kind === "task.message.delta") {
+              if (typeof m.delta !== "string" || !m.turnId || !m.itemId)
+                return restart();
+              const messages = [...view.messages];
+              const i = messages.findIndex(
+                (row) => row.turnId === m.turnId && row.id === m.itemId,
+              );
+              messages[i < 0 ? messages.length : i] = {
+                type: "agentMessage",
+                id: m.itemId,
+                turnId: m.turnId,
+                text: (messages[i]?.text || "") + m.delta,
+              };
+              view = { ...view, messages, revision };
+              if (m.turnId !== view.activeTurnId && !pending) sync();
+              else publish(pending ? "sync" : "live", view);
+            } else sync();
+          } catch {
+            restart();
+          }
+        };
+      })
+      .catch(restart);
+  }
+  function visibility() {
+    if (document.hidden) {
+      close();
+      publish("lost");
+    } else start();
+  }
+  document.addEventListener("visibilitychange", visibility);
+  start();
+  return () => {
+    disposed = true;
+    document.removeEventListener("visibilitychange", visibility);
+    close();
+  };
+}

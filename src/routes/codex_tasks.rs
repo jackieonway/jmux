@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: MIT
+//! `/api/jmux/codex-tasks/*`: shared Codex task API.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::Response;
+use serde_json::{json, Value};
+
+use crate::auth::require_auth;
+use crate::errors::AppError;
+use crate::routes::{parse_json_body, query_params, query_string};
+use crate::state::AppState;
+use crate::util::{self, json_response, no_content};
+
+/// Cursor validation failures in the original answer with a bare `400` status
+/// (`res.sendStatus(400)`), not the JSON error envelope.
+fn bare_bad_request() -> Response {
+    util::text_response(
+        StatusCode::BAD_REQUEST,
+        "text/plain; charset=utf-8",
+        "Bad Request".into(),
+    )
+}
+
+fn validate_cursor(cursor: Option<&str>) -> Result<Option<String>, AppError> {
+    match cursor {
+        None => Ok(None),
+        Some(value) => {
+            if value.is_empty() || value.len() > 4096 {
+                Err(AppError::bare(400, "Bad Request"))
+            } else {
+                Ok(Some(value.to_string()))
+            }
+        }
+    }
+}
+
+/// Mirrors the original `router.param('id')` guard: a path that is not a
+/// Codex thread id never reaches the task handlers.
+fn require_thread_id(id: &str) -> Result<(), AppError> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(AppError::new(404, "TASK_NOT_FOUND", "Unknown task."));
+    }
+    Ok(())
+}
+
+pub async fn list_tasks(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let params = query_params(&uri);
+    let Ok(cursor) = validate_cursor(query_string(&params, "cursor").as_deref()) else {
+        return bare_bad_request();
+    };
+    match state.codex.list(cursor.as_deref(), 50).await {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn catalog(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let params = query_params(&uri);
+    let cursor = match validate_cursor(query_string(&params, "cursor").as_deref()) {
+        Ok(c) => c,
+        Err(_) => return bare_bad_request(),
+    };
+    match state.codex.catalog(cursor.as_deref()).await {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn task_detail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = require_thread_id(&id) {
+        return err.into_response();
+    }
+    let result = match headers.get("x-jmux-view") {
+        Some(view) => {
+            state
+                .codex
+                .snapshot_for(&session, &id, Some(view.to_str().unwrap_or_default()))
+                .await
+        }
+        None => state.codex.view(&session, &id).await,
+    };
+    match result {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn task_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = require_thread_id(&id) {
+        return err.into_response();
+    }
+    let params = query_params(&uri);
+    let cursor = match query_string(&params, "cursor") {
+        Some(cursor) if !cursor.is_empty() && cursor.len() <= 4096 => cursor,
+        _ => return bare_bad_request(),
+    };
+    let attachment = query_string(&params, "attachment");
+    match state
+        .codex
+        .history(
+            &session,
+            &id,
+            &cursor,
+            attachment.as_deref().unwrap_or_default(),
+        )
+        .await
+    {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn task_skills(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let view = headers
+        .get("X-JMux-View")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(e) => return e.into_response(),
+    };
+    match rt
+        .options("skills")
+        .await
+        .and_then(|v| rt.verify(&session, view).map(|_| v))
+    {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn task_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let view = headers
+        .get("X-JMux-View")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(e) => return e.into_response(),
+    };
+    match rt
+        .options("models")
+        .await
+        .and_then(|v| rt.verify(&session, view).map(|_| v))
+    {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn task_goal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let view = headers
+        .get("X-JMux-View")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(e) => return e.into_response(),
+    };
+    match rt
+        .goal()
+        .await
+        .and_then(|v| rt.verify(&session, view).map(|_| v))
+    {
+        Ok(v) => json_response(StatusCode::OK, &v),
+        Err(e) => e.into_response(),
+    }
+}
+
+const MAX_TASK_MESSAGE_CHARS: usize = 12_000;
+
+pub async fn task_item_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let view = headers
+        .get("X-JMux-View")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let params = query_params(&uri);
+    let kind = query_string(&params, "kind").unwrap_or_default();
+    let item = query_string(&params, "item").unwrap_or_default();
+    let index_raw = query_string(&params, "index").unwrap_or_default();
+    let index_valid = if kind == "markdown" {
+        index_raw.len() <= 5
+            && index_raw.chars().all(|c| c.is_ascii_digit())
+            && index_raw
+                .parse::<usize>()
+                .map(|v| v < MAX_TASK_MESSAGE_CHARS)
+                .unwrap_or(false)
+    } else {
+        index_raw.len() <= 3 && index_raw.chars().all(|c| c.is_ascii_digit())
+    };
+    let valid = matches!(
+        kind.as_str(),
+        "user" | "user-recorded" | "tool" | "recorded" | "markdown"
+    ) && !item.is_empty()
+        && item.len() <= 400
+        && index_valid;
+    if !valid || uuid::Uuid::parse_str(&id).is_err() {
+        return AppError::new(400, "INVALID_TASK_IMAGE", "Invalid image reference.")
+            .into_response();
+    }
+    if let (Ok(rt), Some((turn, key)), Ok(index)) = (
+        state.codex.registry.bound(&session, &id, view),
+        item.split_once('/'),
+        index_raw.parse::<usize>(),
+    ) {
+        if let Some((media, bytes)) = rt.image(turn, key, &kind, index).await {
+            if rt.verify(&session, view).is_ok() {
+                return super::phone::secure_image_response(media, bytes, "private, no-store");
+            }
+        }
+    }
+    AppError::new(404, "TASK_IMAGE_UNAVAILABLE", "Image not found.").into_response()
+}
+
+fn parse_body(body: &Bytes) -> Result<Value, AppError> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    parse_json_body(body)
+}
+
+pub async fn task_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match state.codex.file_text(&session, &id, &parsed).await {
+        Ok(v) => json_response(StatusCode::OK, &v),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn task_files(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match state.codex.files(&session, &id, &parsed).await {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn task_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let Some(view) = parsed["attachment"].as_str() else {
+        return bare_bad_request();
+    };
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let rev = rt.revision();
+    let result = rt
+        .writes
+        .run(
+            session.credential_id.as_deref().unwrap_or("legacy"),
+            "messages",
+            &parsed,
+            async {
+                rt.verify(&session, view)?;
+                rt.check(rev)?;
+                if !crate::capabilities::Capability::Task.enabled() {
+                    return Err(crate::codex::runtime::stale());
+                }
+                rt.send_message(
+                    &parsed,
+                    crate::codex::actions::Permit {
+                        state: state.clone(),
+                        session: session.clone(),
+                        view: view.into(),
+                        revision: rev,
+                        cap: crate::capabilities::Capability::Task,
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+    match result {
+        Ok(_) => no_content(),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn task_command(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let Some(view) = parsed["attachment"].as_str() else {
+        return bare_bad_request();
+    };
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(e) => return e.into_response(),
+    };
+    let permit = crate::codex::actions::Permit {
+        state: state.clone(),
+        session: session.clone(),
+        view: view.into(),
+        revision: rt.revision(),
+        cap: crate::capabilities::Capability::Task,
+    };
+    let result = rt
+        .writes
+        .run(
+            session.credential_id.as_deref().unwrap_or("legacy"),
+            "command",
+            &parsed,
+            rt.command(&parsed, permit),
+        )
+        .await;
+    match result {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub async fn task_interrupt(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    control(state, headers, id, None, body).await
+}
+pub async fn task_prompt(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, prompt)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    control(state, headers, id, Some(prompt), body).await
+}
+async fn control(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    id: String,
+    prompt: Option<String>,
+    body: Bytes,
+) -> Response {
+    use crate::{capabilities::Capability, codex::actions::Permit};
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let Some(view) = parsed["attachment"].as_str() else {
+        return bare_bad_request();
+    };
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(e) => return e.into_response(),
+    };
+    let cap = if prompt.is_some() {
+        Capability::Approval
+    } else {
+        Capability::Task
+    };
+    let permit = Permit {
+        state: state.clone(),
+        session: session.clone(),
+        view: view.into(),
+        revision: rt.revision(),
+        cap,
+    };
+    let kind = format!("control:{prompt:?}");
+    let result = rt
+        .writes
+        .run(
+            session.credential_id.as_deref().unwrap_or("legacy"),
+            &kind,
+            &parsed,
+            async {
+                match prompt {
+                    Some(key) => rt.answer(&key, &parsed["answer"], permit).await,
+                    None => rt.interrupt(&parsed, permit).await,
+                }
+            },
+        )
+        .await;
+    match result {
+        Ok(_) => no_content(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Release this page only. The task and other devices remain attached.
+pub async fn release_view(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return bare_bad_request();
+    };
+    let Some(view) = value["attachment"].as_str() else {
+        return bare_bad_request();
+    };
+    match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => {
+            rt.release(view);
+            no_content()
+        }
+        Err(e) => e.into_response(),
+    }
+}

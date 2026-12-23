@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT
+//! Shared Codex task client. Talks JSON-RPC over the local Codex
+//! `app-server-control` WebSocket socket (Unix domain), mapping transport and
+//! protocol failures onto the public error contract.
+
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+#[cfg(unix)]
+use crate::config::RUNNING_VERSION;
+use crate::errors::AppError;
+
+pub mod actions;
+pub mod events;
+mod history;
+mod images;
+mod options;
+mod prompts;
+pub mod runtime;
+use crate::auth::Session;
+
+pub struct CodexTasks {
+    pub registry: runtime::Registry,
+    // Read by the Unix control socket path; unused on non-Unix builds where
+    // rpc() degrades to CODEX_OFFLINE.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    socket_path: PathBuf,
+}
+
+impl CodexTasks {
+    pub fn new() -> Self {
+        let home = std::env::var("CODEX_HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
+        Self {
+            registry: Default::default(),
+            socket_path: home
+                .join("app-server-control")
+                .join("app-server-control.sock"),
+        }
+    }
+
+    /// Performs one JSON-RPC round trip on a dedicated control connection:
+    /// `initialize` -> `initialized` -> request -> close.
+    pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, AppError> {
+        #[cfg(not(unix))]
+        {
+            let _ = (method, params);
+            return Err(codex_offline());
+        }
+        #[cfg(unix)]
+        {
+            if !self.socket_path.exists() {
+                return Err(codex_offline());
+            }
+            let path = self.socket_path.clone();
+            let method = method.to_string();
+            let fut = async move {
+                use futures_util::SinkExt;
+                use tokio_tungstenite::tungstenite::Message;
+
+                let stream = tokio::net::UnixStream::connect(&path)
+                    .await
+                    .map_err(|_| codex_offline())?;
+                let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+                    .await
+                    .map_err(|_| codex_offline())?;
+
+                let initialize = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {
+                            "name": "jmux",
+                            "title": "JMux",
+                            "version": RUNNING_VERSION
+                        }
+                    }
+                });
+                ws.send(Message::Text(initialize.to_string().into()))
+                    .await
+                    .map_err(|_| codex_offline())?;
+                let _ = read_response(&mut ws, 1).await?;
+                let initialized =
+                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+                let _ = ws.send(Message::Text(initialized.to_string().into())).await;
+
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": method,
+                    "params": params
+                });
+                ws.send(Message::Text(request.to_string().into()))
+                    .await
+                    .map_err(|_| codex_offline())?;
+                let value = read_response(&mut ws, 2).await?;
+                let _ = ws.close(None).await;
+                Ok::<Value, AppError>(value)
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
+                Ok(result) => result,
+                Err(_) => Err(AppError::new(
+                    502,
+                    "CODEX_FAILED",
+                    "Codex request timed out.",
+                )),
+            }
+        }
+    }
+
+    pub async fn detail(&self, id: &str) -> Result<Value, AppError> {
+        validate_thread_id(id)?;
+        let value = self
+            .rpc(
+                "thread/read",
+                json!({ "threadId": id, "includeTurns": false }),
+            )
+            .await?;
+        Ok(value.get("thread").cloned().unwrap_or(value))
+    }
+
+    pub async fn file_text(
+        &self,
+        session: &Session,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, AppError> {
+        let view = body["attachment"].as_str().ok_or_else(runtime::stale)?;
+        let rt = self.registry.bound(session, id, view)?;
+        let detail = rt.current().await?;
+        let cwd = detail["cwd"].as_str().ok_or_else(runtime::stale)?;
+        let expected = body["expectedRoot"].as_str().ok_or_else(runtime::stale)?;
+        let path = body["path"].as_str().ok_or_else(actions::invalid)?;
+        if cwd != expected || !std::path::Path::new(path).is_absolute() {
+            return Err(runtime::stale());
+        }
+        let relative = path.strip_prefix('/').ok_or_else(actions::invalid)?;
+        let content = crate::workspace::read_text("/", "/", relative)?;
+        if rt.current().await?["cwd"] != detail["cwd"] {
+            return Err(runtime::stale());
+        }
+        rt.verify(session, view)?;
+        Ok(json!({"path": path, "content": content}))
+    }
+
+    /// Workspace file listing for a task's working directory. The daemon owns
+    /// the cwd, so the thread is read first, then the same guarded listing as
+    /// the tmux takeover API is reused.
+    pub async fn files(
+        &self,
+        session: &Session,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, AppError> {
+        let view = body["attachment"].as_str().ok_or_else(runtime::stale)?;
+        let rt = self.registry.bound(session, id, view)?;
+        let detail = rt.current().await?;
+        let expected = body["expectedRoot"].as_str();
+        let page = body["page"].as_i64().ok_or_else(actions::invalid)?;
+        let cwd = detail["cwd"].as_str().ok_or_else(runtime::stale)?;
+        if Some(cwd) != expected {
+            return Err(runtime::stale());
+        }
+        let directory = body["directory"].as_str().ok_or_else(actions::invalid)?;
+        let relative = directory.strip_prefix('/').ok_or_else(actions::invalid)?;
+        let items = crate::transcript::list_workspace_files(
+            Some("/"),
+            Some("/"),
+            Some(relative),
+            Some(page),
+        )?;
+        if rt.current().await?["cwd"] != detail["cwd"] {
+            return Err(runtime::stale());
+        }
+        rt.verify(session, view)?;
+        Ok(items)
+    }
+}
+
+fn validate_thread_id(id: &str) -> Result<(), AppError> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(AppError::new(404, "TASK_NOT_FOUND", "Unknown task."));
+    }
+    Ok(())
+}
+
+fn codex_offline() -> AppError {
+    AppError::new(503, "CODEX_OFFLINE", "Codex control socket is unavailable.")
+}
+
+#[cfg(unix)]
+async fn read_response<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    expected_id: i64,
+) -> Result<Value, AppError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    loop {
+        let Some(frame) = ws.next().await else {
+            return Err(codex_offline());
+        };
+        let message = frame.map_err(|_| codex_offline())?;
+        match message {
+            Message::Text(text) => {
+                let parsed: Value = match serde_json::from_str(text.as_str()) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
+                if parsed.get("id").and_then(|v| v.as_i64()) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(error) = parsed.get("error") {
+                    return Err(map_rpc_error(error));
+                }
+                return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+            }
+            Message::Ping(payload) => {
+                let _ = ws.send(Message::Pong(payload)).await;
+            }
+            Message::Close(_) => return Err(codex_offline()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn map_rpc_error(error: &Value) -> AppError {
+    let code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    let message = error
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Codex request failed.");
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("unmaterialized") || lower.contains("not materialized") {
+        AppError::new(409, "UNMATERIALIZED", "No stored turns yet.")
+    } else if lower.contains("unsupported") || code == -32601 {
+        AppError::new(502, "CODEX_UNSUPPORTED", message)
+    } else if lower.contains("stale") || lower.contains("cursor") {
+        AppError::new(409, "CODEX_STALE", message)
+    } else if lower.contains("active writer") || lower.contains("already attached") {
+        AppError::new(409, "CODEX_ACTIVE_WRITER", message)
+    } else if lower.contains("not found") {
+        AppError::new(404, "TASK_NOT_FOUND", message)
+    } else {
+        AppError::new(502, "CODEX_FAILED", message)
+    }
+}
+
+#[cfg(all(unix, test))]
+mod fixture;

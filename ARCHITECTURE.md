@@ -1,0 +1,269 @@
+# JMux 统一架构文档
+
+> 本文描述 JMux 的当前架构、边界与运行机制。实现细节以源码为准。
+
+## 1. 系统定位
+
+JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时间运行的 AI 编码会话。核心边界是：
+
+- 已存在的 tmux 窗格中的 Claude Code、Codex 只可观察，不向其注入按键、尺寸变化或审批答案。
+- Codex 通过同一 App Server 线程共享历史、实时消息和受约束控制；写操作必须绑定线程、轮次和视图。
+- 需要交互输入时，只使用 JMux 新建并独占的专用 PTY；不接管共享窗格，不把专用终端描述成原生共享。
+- 单二进制交付：Rust 服务内嵌前端资源、SQLite 与 CLI；运行时不依赖 Node 或独立前端服务。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
+- 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
+
+## 2. 仓库结构
+
+```text
+jmux/
+  src/                  Rust 服务、CLI、认证、数据库、实时、Codex、tmux、PTY、状态采集
+    routes/             HTTP 处理器，按 auth/jmux/settings/providers 等领域分组
+    codex/              App Server RPC、历史、动作、事件、图片、选项与提示协议
+    tmux/               窗格发现、进程代际校验、审批状态机
+  web/                  React/TypeScript/Vite/Tailwind 4 前端
+    src/app/            应用壳、导航、登录状态与路由
+    src/screens/        配对、终端、项目、会话、对话、专用会话、状态、设置
+    src/features/       时间线、输入器、审批、工具、终端、帮助器等
+    src/transport/      服务端读取、Passkey、任务请求、版本兼容
+    tests/              前端、真实 CLI、PTY、回滚和截图矩阵测试
+  web/public/           PWA 图标、manifest、xterm.js 与许可证
+  tests/                默认壳、共享会话、恢复、图标、准入与界面取证脚本
+  docs/                 文档目录
+```
+
+仓库根的其他代码与配置不属于 JMux 运行时；上游目录只用于隔离取证，不复制到产品中。
+
+## 3. 构建与运行形态
+
+### 3.1 Rust 服务
+
+- 包：`jmux` 1.0.0，Rust edition 2021，声明最低 Rust 1.85，MIT。
+- 主要依赖：Tokio、Axum、rusqlite（bundled SQLite）、serde、p256、sha2/hmac、tokio-tungstenite、chrono、pulldown-cmark、qrcode、image、libc。
+- 入口 `src/main.rs`：解析 CLI/环境 → 加载 env 文件 → 运行 CLI 或校验生产配置 → 打开数据库 → 构造 `AppState` → 构建 Axum 路由 → 监听 TCP → 启动后台清理任务 → 优雅退出。
+- 默认绑定 `127.0.0.1:3001`，生产要求 HTTPS `PUBLIC_ORIGIN` 和匹配 `RP_ID`；公网访问由反向代理、隧道或 systemd 之外的部署层提供。
+- 后台任务每小时清理过期上传、配对/challenge、审计与视口事件。
+
+### 3.2 前端与资源嵌入
+
+- 前端构建：`npm run build` 执行 `tsc --noEmit`、`vite build`、`node bundle.mjs`，生成 `web/dist` 与带 SHA256 的 `bundle.json`。
+- 构建：先执行 `npm run build`，再 `cargo build --release --locked`；`build.rs` 校验清单版本、资源摘要并生成 `ui.rs`，把所有静态文件 `include_bytes!` 进二进制。
+- 每条写请求必须携带 `x-jmux-boot`、`x-jmux-assets`、`x-jmux-protocol`，与当前进程、资源修订和协议版本一致；旧标签页不能写入新版本。
+
+### 3.3 CLI
+
+`jmux` 支持 `setup`、`start`、`pair`、`status|info`、`devices list|revoke`、`service install|uninstall|start|stop|restart|status|logs`、`doctor`、`diagnostics summary|list|inspect|clear`、`uninstall`、`update --check`、`help|version`。`pair` 生成 5 分钟、单次消费的配对码；`update --check` 只报告本机版本，不下载升级。
+
+## 4. 配置与安全边界
+
+### 4.1 配置
+
+配置保存在 `~/.jmux/jmux.env`（可由 `JMUX_ENV_FILE` 覆盖），数据库默认 `~/.jmux/jmux.db`。关键变量：
+
+|变量|作用|
+|---|---|
+|`PUBLIC_ORIGIN`|手机访问的 HTTPS origin，仅 scheme + host[:port]，必须为域名|
+|`RP_ID`|WebAuthn relying party，等于 origin 主机或其父域|
+|`HOST` / `SERVER_PORT`|本地监听地址与端口|
+|`TRUSTED_PROXIES`|可信代理 IP/CIDR；非 loopback 监听时必填|
+|`CLIENT_IP_HEADER`|`none`、`x-real-ip`、`x-forwarded-for`、`cf-connecting-ip`|
+|`TRUSTED_PROXY_HOPS`|代理追加 XFF 的跳数，1..8|
+|`DATABASE_PATH`|SQLite 路径|
+|`JMUX_TMUX_SOCKETS`|显式 tmux socket 清单，最多 8 项|
+|`JMUX_SESSION_DAYS`|会话天数，1..365，默认 30|
+|`JMUX_WORKSPACE_HOME`|工作目录根和专用 CLI HOME|
+|`JMUX_SESSION_WATCH_POLLING`|强制轮询转录变化|
+|`JMUX_LIVE_NOTIFY`|关闭窗格输入提醒|
+|`JMUX_CUSTOM_TERMINAL_AGENTS`|自定义终端 agent 定义|
+
+### 4.2 能力开关
+
+`GET /api/jmux/capabilities` 返回实际能力。写能力遵循“构建与操作员双重许可”：
+
+|能力|开关|默认|说明|
+|---|---|---|---|
+|任务写|`JMUX_TASK_WRITE=1`|关|Codex 发送、追问、中断与内置命令|
+|审批|`JMUX_APPROVAL=1`|关|Codex 原请求答复|
+|终端控制|`JMUX_TERMINAL_WRITE=1`|关|仅 Linux，且只针对专用 PTY|
+|会话写|`JMUX_SESSION_WRITE=1`|关|移动会话写路径当前保持禁用|
+|上传|`JMUX_UPLOAD=1`|关|Codex 还需任务写；专用 Claude 还需终端控制|
+|偏好|`JMUX_PREFERENCES=0` 关闭|开|设置与语言偏好|
+|全局只读|`JMUX_READ_ONLY=1`|关|覆盖并停用所有修改能力，登录/注销/设备撤销仍可用|
+
+`JMUX_SESSION_WRITE` 不会重新开启旧写路径；共享 tmux 即使在写开关打开时也不能写入。
+
+### 4.3 边缘防护
+
+Axum 中间件顺序为 `client_meta → no_store → origin_guard → transport_guard → session_slide → capabilities.guard`。职责：
+
+- 解析直连客户端 IP，按可信代理配置归因；不可归因流量共享限流。
+- 所有响应 `Cache-Control: no-store`；HTTPS origin 配置后返回 HSTS。
+- 校验 Host、Origin、转发协议；拒绝跨站和明文转发请求。
+- 登录 Cookie 为 `HttpOnly; Secure; SameSite=Strict; Path=/`，活动会话过半滑动续期；设备撤销立即失效。
+- 写请求验证登录、能力、进程 boot/资源/协议版本；缺项返回 403 `CONTROL_DISABLED`。
+- WebSocket 升级前校验 Origin 与 Passkey 会话；连接期间每 5 秒复查会话和设备有效性。
+
+## 5. 数据与持久化
+
+SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
+
+|表|用途|
+|---|---|
+|`users`、`user_notification_preferences`|用户、语言与通知偏好；数据库触发器强制关闭不可用的 live-stop|
+|`passkey_credentials`、`pairing_tokens`、`auth_challenges`|Passkey 设备、配对码与一次性挑战|
+|`vapid_keys`、`push_subscriptions`|Web Push 材料与订阅；当前没有真实派发网关|
+|`projects`、`sessions`、`scan_state`|项目/会话缓存与扫描状态|
+|`app_config`|JWT secret、设备版本、专用终端归属等键值|
+|`viewport_events`|诊断与布局事件，保留 7 天|
+|`completion_notification_policy`、`completion_notification_targets`、`completion_notification_outbox`|完成通知策略与本地 outbox|
+|`fleet_installations`、`fleet_ssh_tunnels`|安装与隧道记录|
+
+发布前必须用 SQLite 在线备份 API 导出，不能复制在线 WAL 单文件；恢复时隔离故障库、保留撤销记录，未知操作不重放。
+
+## 6. HTTP 与 WebSocket 接口
+
+### 6.1 路由分组
+
+- 公共：`/health`、`/health/probe`。
+- `/api/auth`：状态、配对验证、Passkey 注册/登录选项与验证、设备列表/撤销、当前用户、注销；旧 `/login`、`/register` 永久移除。
+- `/api/jmux`：能力、诊断、Codex 任务列表/目录/详情/历史/技能/模型/目标/图片/文件/消息/命令/中断/提示答复、状态与配额、Claude 会话详情/图片/文件/技能/发送/模型/提示/输入/别名/关闭。
+- `/api/settings`：访问信息、语言、通知偏好、完成通知策略、Push VAPID/订阅/测试。
+- `/api/providers`：模型、专用会话列表/创建/历史/技能/文件/附件/图片、目录建议。
+- 实时：`/ws` 事件流；`/shell` 专用终端桥。
+
+### 6.2 `/ws` 事件流
+
+- 连接后发送 `server_hello`，包含协议版本、boot ID 和服务时间。
+- 客户端消息：`task.subscribe`、`task.unsubscribe`、`discovery.subscribe`、`pane.subscribe` 及对应取消；`chat.*` 返回 `PROTOCOL_UNSUPPORTED`。
+- 服务端事件：任务快照/增量/失效、发现快照/增量/心跳、窗格 attached/output/invalidated、`jmux_event`。
+- 广播超过 64 KiB 时改为 `resync`，客户端必须重新取状态。
+- 订阅只在内存中存在；重连后按 HTTP 快照重建，不把增量当完整状态。
+
+### 6.3 `/shell` 专用终端
+
+- 握手使用 `shellProtocolVersion=2`，并核对 boot ID、资源修订和终端能力。
+- 共享窗格只提供只读快照；`input`、`resize` 只作用于 JMux 独占创建的新会话。
+- 单活动连接，第二连接看到忙碌；断开保留 CLI 工作。尺寸租约在最后连接释放后保留 5 秒，外部尺寸变化不覆盖本地租约。
+- 输入单条最多 16 KiB，resize 限制 `cols 10..500`、`rows 3..200`；发送超时 3 秒，写缓冲 512 KiB。
+
+### 6.4 连接预算
+
+`connections.rs` 全局最多 64 条 WS，每设备最多 8 条；帧和消息 256 KiB。授权和入队由读写锁串行化，设备撤销时立即失效。
+
+## 7. 核心子系统
+
+### 7.1 认证与会话
+
+- `jmux pair` 生成 256-bit 配对码，5 分钟、单次消费；注册挑战绑定配对码哈希。
+- `webauthn.rs` 实现 P-256 ES256 验证所需的最小 CBOR/WebAuthn 流程，校验 challenge、origin、RP ID、签名和 counter。
+- `jwt.rs` 使用内置 HS256 紧凑 token，不引入 JWT crate；token 绑定用户、设备与会话版本。
+- 登录、注册、挑战、配对与限流状态存于 SQLite；撤销设备时删除对应会话并清理 Cookie。
+
+### 7.2 Codex 原生共享
+
+- 连接同用户 `${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock`，不是所有 CLI 进程都连接该实例。
+- `runtime.rs` 维护线程运行时、视图绑定、轮次与修订；陈旧视图、busy 状态和 URL 错误分别返回明确错误。
+- `history.rs` 合并线程历史与目录分页，按游标去重；保存任务不触发 resume。
+- `actions.rs` 按线程、轮次、视图和请求 ID 校验发送/追问/中断/命令；拒绝过期目标，不猜审批赢家。
+- `prompts.rs` 只按服务端 questions 投影卡片，使用原请求 ID 答复；缺省单值，显式 multiSelect 且白名单选项才允许多选。
+- `events.rs` 不转发原始 daemon packet，不发布原始事件到全局总线；只投影可消费的 Task 事件，失效时要求重新订阅。
+- `images.rs` 从同一个可信 item 派生并解析图片引用；`X-JMux-View` 授权路径不能越权读取任意文件。
+- `options.rs` 提交前重查模型和技能，最多 8 个技能；选项失效时保留草稿。
+
+### 7.3 tmux 观察与专用 PTY
+
+- `tmux.rs` 发现窗格、校验 socket、进程代际、PID 启动时间和祖先链；每次动作前重新验证，目标换代即拒绝。
+- `realtime.rs` 仅在订阅时采集；watch channel 只保存完整状态，不拼接部分增量。
+- `tmux/approval.rs` 把屏幕视为证据而非请求 ID，必须同时匹配活动工具记录；当前不向共享窗格发送审批答案。
+- `dedicated.rs` 在 Linux 用 `openpty` 创建新终端，master 只由独立 broker 持有，slave 连接受限选项启动的指定 CLI；工作进程结束即关闭通道。
+- 专用终端只接受本机私有目录中的 UUID Unix socket；服务端复核数据库归属、握手、登录、版本和开关。
+- 已验证的“终端能力”包括隔离 PTY、控制字符、中文、断开/重连、独占和尺寸回收；不等于手机键盘、在线模型或完整交互 TUI 验收。
+
+### 7.4 Claude 观察边界
+
+- 按进程证据读取 Claude 转录；无绑定显示不可用，不按目录猜测会话。
+- 已验证独立 CLI 进程退出后 `--resume` 返回同一会话 ID；没有证据证明任意既有 CLI 具备原生双端订阅或结构化多写协议。
+- 已有 tmux 会话保持只读；提示卡不发送按键，不通过转录恢复或屏幕哈希绕过。
+- 只有 JMux 新建并独占的 PTY 可交互；专用 PTY 的单行适配器测试不等于原生双端写入或交互式 Claude TUI。
+
+### 7.5 上传、工作区与操作去重
+
+- `JMUX_UPLOAD=1` 时每次最多 4 个文件、每个 10 MiB、完整 JSON 25 MiB；暂存目录限 256 MiB。
+- PNG/JPEG/GIF/WebP 解码并限制尺寸与并发行；其他文件保存在私有目录，通过路径交给 Codex 按需读取。
+- 未派发上传立即清除；已派发或结果未知保留至 24 小时过期，启动和每小时清理。
+- `workspace.rs` 在打开前固定路径组件，禁止“验证后再按名重开”的竞态；`JMUX_WORKSPACE_HOME` 限定根目录。
+- `operations.rs` 对同一目标串行化写操作，内存保留最多 600 秒、每组 512 条去重记录；重启不保留，未知结果不自动重放。
+
+### 7.6 状态与通知
+
+- 状态页显示采样值：系统资源、会话/任务、Codex 配额、Claude 配额和本地告警；过期显示未知，不把缺项显示为 0。
+- 资源 90% 为本地占用提示阈值，未接入推送；保存通知偏好不等于告警已投递。
+- Claude 配额通过安装 status-line 脚本采集；脚本安装失败只降级采集，不阻塞服务启动。
+- Push 订阅与 VAPID 材料可配置，但没有外部派发网关；完成通知 outbox 是本地能力，不代表移动端送达。
+
+## 8. 前端架构
+
+- 技术栈：React 19、TypeScript 5.9、Vite 8、Tailwind CSS 4、react-markdown/remark-gfm；生产二进制不携带 Node。
+- `app/shell.tsx` 负责四个底部导航入口、认证、主题、语言、深链和全局浮层；路由使用 hash 形式。
+- `screens/` 包含配对、终端列表、Codex 项目列表、共享会话、Codex 对话、新建、专用会话、状态、设置。
+- `features/` 包含时间线、Markdown、代码复制、草稿与附件、技能/模型选择、审批卡、工具面板、终端与安装提示。
+- `transport/` 封装服务端读取、Passkey、任务请求与版本兼容；写请求统一携带 boot/asset/protocol 头。
+- 主题、语言、字体和图标均为独立实现；保留 JMux 品牌，不复制上游品牌、文案、图标、字体或测试夹具。
+- 界面证据覆盖 U01–U14；生产部署前应完成目标设备与浏览器验收。
+
+## 9. 验收体系
+
+### 9.1 分层原则
+
+1. 纯逻辑与 Rust 单元测试；
+2. Axum 全中间件与 in-process HTTP 契约；
+3. 隔离 HOME、tmux、Unix socket、回环 HTTPS/WSS、真实 CLI 与本地模型桩；
+4. Chromium 虚拟 Passkey、真实 Service Worker、截图矩阵与端到端流程。
+
+本地桩、合成响应、虚拟认证器和隔离 CLI 不能替代在线模型、真实设备或生产部署验收。
+
+### 9.2 常用命令
+
+从 `jmux/` 运行：
+
+```bash
+cargo check --locked --offline
+cargo test --locked --offline
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo build --release --locked --offline
+python3 tests/recovery.py target/release/jmux
+python3 tests/terminal_admission.py
+node tests/claude-probe.cjs
+JMUX_TEST_BIN=target/release/jmux JMUX_STRESS=1 node tests/shared.cjs
+```
+
+前端构建：
+
+```bash
+cd web
+npm ci --offline --no-audit --no-fund
+npm run build
+cd ..
+cargo test --locked --offline --bin jmux
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo build --release --locked --offline
+```
+
+浏览器脚本按目标使用 `tests/gate.cjs`、`tests/dual.sh` 及 `web/tests/` 的界面、实时、CLI、PTY 与回滚测试。
+
+## 10. 发布与回退
+
+1. 记录版本、协议/资源修订、二进制与锁文件摘要，保存匹配的安全二进制与配置。
+2. 停止接收写操作，确认无未知结果动作；列出专用终端，不停止整个进程组。
+3. 用 SQLite 在线备份 API 导出数据库，目标目录权限 `umask 077`，配置单独保管。
+4. 在独立目录用候选版本验证表结构、索引、登录和设备归属；不把在线 WAL 当单文件复制。
+5. 切换时先只读启动，确认 HTTPS、代理头、WSS、健康探测、未认证 401、跨站 403、登录/撤销，再逐项开放能力。
+6. 回退保留同源同库，等待 Service Worker `controllerchange` 并核对唯一缓存修订后再刷新、重认账号。
+7. 故障库及 WAL/SHM 隔离；不可确认撤销记录时不开放旧版写入；未知操作不重放。
+
+## 11. 运维边界
+
+- 浏览器脚本使用隔离测试目录、虚拟 Passkey、本地模型桩和临时 HTTPS/WSS；不得连接用户日常服务或凭据。
+- 日志去掉查询串、Cookie、请求和响应正文；配对码、二维码和挑战不得写入日志或报告。
+- `doctor` 只读检查目录、数据库和部署配置；`uninstall` 默认保留数据，`--purge --yes` 才删除 `~/.jmux/`。
+- 终止流程只停止 JMux HTTP 实例；不要停止整个进程组、复制存活 socket 或复活已撤销设备。
+- 任何真实写能力开放前，先确认动作去重、目标隔离、撤销断流、资源回收和回滚路径。

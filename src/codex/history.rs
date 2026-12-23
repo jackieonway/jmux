@@ -1,0 +1,303 @@
+use super::{
+    runtime::{stale, Runtime},
+    *,
+};
+use serde_json::json;
+use std::collections::HashSet;
+
+fn scope(cursor: Option<&str>) -> Value {
+    json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
+           "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
+}
+fn summary(thread: &Value) -> Value {
+    json!({"id":thread["id"],"title":thread["name"].as_str().or(thread["preview"].as_str()),
+        "cwd":thread["cwd"],"status":thread["status"]["type"].as_str().or(thread["status"].as_str()),"activeFlags":thread["status"]["activeFlags"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"parentThreadId":thread["parentThreadId"],"agentNickname":thread["agentNickname"],"agentRole":thread["agentRole"]})
+}
+fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    for row in page["data"].as_array().ok_or_else(stale)?.iter().rev() {
+        let (turn, items) = if legacy {
+            (
+                &row["id"],
+                row["items"].as_array().ok_or_else(stale)?.as_slice(),
+            )
+        } else {
+            (&row["turnId"], std::slice::from_ref(&row["item"]))
+        };
+        for item in items {
+            let id = item["id"].as_str().ok_or_else(stale)?;
+            if !seen.insert((turn.as_str().ok_or_else(stale)?, id)) {
+                continue;
+            }
+            list.push(json!({"turnId":turn,"id":id,"type":item["type"],"images":super::images::references(item),"content":item["content"].as_array().map(|parts|parts.iter().filter(|p|p["type"]=="text").map(|p|json!({"text":p["text"]})).collect::<Vec<_>>()),"text":item["text"],"name":item["name"],"command":item["command"].as_str().map(|s|s.chars().take(16384).collect::<String>()),"output":item["aggregatedOutput"].as_str().map(|s|s.chars().take(32768).collect::<String>()),"commandStatus":item["status"],"exitCode":item["exitCode"],"changes":item["changes"].as_array().map(|changes| changes.iter().take(50).map(|c| json!({"path":c["path"],"kind":c["kind"],"diff":c["diff"].as_str().map(|v|v.chars().take(32768).collect::<String>())})).collect::<Vec<_>>()),"agentTool":item["tool"],"receiverThreadIds":item["receiverThreadIds"],"agentsStates":item["agentsStates"],"agentThreadId":item["agentThreadId"],"agentPath":item["agentPath"],"agentKind":item["kind"]}));
+        }
+    }
+    Ok(list)
+}
+impl Runtime {
+    pub async fn current(&self) -> Result<Value, AppError> {
+        let mut params = scope(None);
+        params["includedThreadIds"] = json!([self.thread]);
+        params["useStateDbOnly"] = json!(true);
+        params["limit"] = json!(1);
+        let catalog = self.call("thread/list", params).await?;
+        let row = &catalog["data"][0];
+        if row["id"] == self.thread && row["status"]["type"] == "notLoaded" {
+            return Ok(row.clone());
+        }
+        let mut cursor = Value::Null;
+        for _ in 0..64 {
+            let page = self
+                .call("thread/loaded/list", json!({"cursor":cursor,"limit":50}))
+                .await?;
+            if page["data"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|v| v == &self.thread))
+            {
+                let result = self
+                    .call("thread/read", json!({"threadId":self.thread}))
+                    .await?;
+                let thread = &result["thread"];
+                if thread["id"] == self.thread && thread["status"]["type"] != "notLoaded" {
+                    return Ok(thread.clone());
+                }
+                break;
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        Err(stale())
+    }
+    pub async fn latest(&self) -> Result<Value, AppError> {
+        let result=self.call("thread/turns/list",json!({"threadId":self.thread,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})).await;
+        match result {
+            Ok(page) if page["data"].is_array() => Ok(page["data"][0].clone()),
+            Ok(_) => Err(stale()),
+            Err(e) if e.code.as_deref() == Some("UNMATERIALIZED") => Ok(Value::Null),
+            Err(e) => Err(e),
+        }
+    }
+    pub async fn page(&self, legacy: bool, cursor: Option<&str>) -> Result<Value, AppError> {
+        let mut params =
+            json!({"threadId":self.thread,"cursor":cursor,"limit":40,"sortDirection":"desc"});
+        let method = if legacy {
+            params["itemsView"] = json!("full");
+            params["limit"] = json!(5);
+            "thread/turns/list"
+        } else {
+            "thread/items/list"
+        };
+        let page = self.call(method, params).await?;
+        Ok(json!({"messages":entries(&page,legacy)?,"nextCursor":page["nextCursor"]}))
+    }
+}
+impl CodexTasks {
+    pub async fn list(&self, cursor: Option<&str>, limit: usize) -> Result<Value, AppError> {
+        let value = self
+            .rpc("thread/loaded/list", json!({"limit":limit,"cursor":cursor}))
+            .await?;
+        let mut tasks = vec![];
+        for id in value["data"]
+            .as_array()
+            .ok_or_else(stale)?
+            .iter()
+            .filter_map(Value::as_str)
+            .take(limit)
+        {
+            let row = self.detail(id).await?;
+            if row["id"] == id {
+                tasks.push(summary(&row));
+            }
+        }
+        Ok(json!({"tasks":tasks,"nextCursor":value["nextCursor"]}))
+    }
+    pub async fn catalog(&self, cursor: Option<&str>) -> Result<Value, AppError> {
+        let page = self.rpc("thread/list", scope(cursor)).await?;
+        let tasks: Vec<_> = page["data"]
+            .as_array()
+            .ok_or_else(stale)?
+            .iter()
+            .map(summary)
+            .collect();
+        Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
+    }
+    pub async fn view(&self, session: &Session, id: &str) -> Result<Value, AppError> {
+        self.snapshot_for(session, id, None).await
+    }
+    pub async fn snapshot_for(
+        &self,
+        session: &Session,
+        id: &str,
+        existing: Option<&str>,
+    ) -> Result<Value, AppError> {
+        let rt = match existing {
+            Some(view) => self.registry.bound(session, id, view)?,
+            None => self.registry.open(&self.socket_path, session, id).await?,
+        };
+        let mut thread = rt.current().await?;
+        if thread["status"]["type"] != "notLoaded" && rt.subscribed.get().is_none() {
+            rt.subscribed
+                .get_or_try_init(|| async {
+                    match rt
+                        .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+                        .await
+                    {
+                        Ok(res) if res["thread"]["id"] == id => Ok(()),
+                        Ok(_) => Err(stale()),
+                        Err(e) if e.code.as_deref() == Some("UNMATERIALIZED") => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await?;
+            thread = rt.current().await?;
+        }
+        let (rev, sequence) = {
+            let s = rt.snapshot.lock().unwrap();
+            (s.control, s.sequence)
+        };
+        let latest = rt.latest().await?;
+        let mut result = summary(&thread);
+        let page = if latest.is_null() {
+            json!({"messages":[],"nextCursor":null})
+        } else {
+            rt.page(thread["historyMode"] == "legacy", None).await?
+        };
+        if rev != rt.snapshot.lock().unwrap().control {
+            return Err(stale());
+        }
+        result["revision"] = json!(sequence);
+        result["messages"] = page["messages"].clone();
+        result["nextCursor"] = page["nextCursor"].clone();
+        result["attachment"] = match existing {
+            Some(view) => {
+                rt.verify(session, view)?;
+                json!(view)
+            }
+            None => json!(rt.bind(session)?),
+        };
+        result["lastStoredTurnId"] = latest["id"].clone();
+        result["activeTurnId"] = if latest["status"] == "inProgress" && result["status"] == "active"
+        {
+            latest["id"].clone()
+        } else {
+            Value::Null
+        };
+        let snap = rt.snapshot.lock().unwrap();
+        result["prompts"] = json!(snap.prompts.values().map(prompts::card).collect::<Vec<_>>());
+        result["interruption"] = if latest["status"] == "interrupted" {
+            json!("interrupted")
+        } else if latest["status"] == "inProgress"
+            && snap.interrupt.as_deref() == latest["id"].as_str()
+        {
+            json!("requested")
+        } else {
+            Value::Null
+        };
+        result["actions"] = if crate::capabilities::Capability::Task.enabled() {
+            json!(["send"])
+        } else {
+            json!([])
+        };
+        Ok(result)
+    }
+    pub async fn history(
+        &self,
+        session: &Session,
+        id: &str,
+        cursor: &str,
+        view: &str,
+    ) -> Result<Value, AppError> {
+        let rt = self.registry.bound(session, id, view)?;
+        let thread = rt.current().await?;
+        let page = rt
+            .page(thread["historyMode"] == "legacy", Some(cursor))
+            .await?;
+        rt.verify(session, view)?;
+        Ok(page)
+    }
+}
+#[test]
+fn command_history_includes_visible_execution_details() {
+    let page = json!({"data":[{"turnId":"turn","item":{"id":"cmd","type":"commandExecution","command":"printf hello","aggregatedOutput":"hello","status":"completed","exitCode":0}}]});
+    let rows = entries(&page, false).unwrap();
+    assert_eq!(rows[0]["command"], "printf hello");
+    assert_eq!(rows[0]["output"], "hello");
+    assert_eq!(rows[0]["exitCode"], 0);
+}
+#[test]
+fn legacy_order_and_duplicates() {
+    let page = json!({"data":[{"id":"b","items":[{"id":"3"}]},{"id":"a","items":[{"id":"1"},{"id":"1"},{"id":"2"}]}]});
+    let ids: Vec<_> = entries(&page, true)
+        .unwrap()
+        .into_iter()
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(ids, ["1", "2", "3"]);
+}
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn saved_history_never_resumes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let socket_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let thread = id.clone();
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let mock = tokio::spawn(async move {
+        let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut pages = 0;
+        while let Some(Ok(Message::Text(raw))) = ws.next().await {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let result = match v["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "initialized" => continue,
+                "thread/list" => json!({"data":[{"id":thread,"status":{"type":"notLoaded"}}]}),
+                "thread/turns/list" => json!({"data":[{"id":"last","status":"completed"}]}),
+                "thread/items/list" => {
+                    pages += 1;
+                    assert_eq!(v["params"]["cursor"].is_null(), pages == 1);
+                    json!({"data":[{"turnId":"last","item":{"id":"item","text":"hello"}}],"nextCursor":"more"})
+                }
+                _ => panic!("unexpected RPC"),
+            };
+            ws.send(Message::text(
+                json!({"id":v["id"],"result":result}).to_string(),
+            ))
+            .await
+            .unwrap();
+            if pages == 2 {
+                break;
+            }
+        }
+        assert_eq!(pages, 2);
+        let _ = wait.await;
+    });
+    let tasks = CodexTasks {
+        registry: Default::default(),
+        socket_path: socket_path.clone(),
+    };
+    let session = Session {
+        user: crate::db::User {
+            id: 1,
+            username: "test".into(),
+        },
+        credential_id: None,
+        version: 0,
+        expires_at_seconds: 0,
+    };
+    let page = tasks.view(&session, &id).await.unwrap();
+    assert_eq!(page["messages"][0]["text"], "hello");
+    let next = tasks
+        .history(&session, &id, "more", page["attachment"].as_str().unwrap())
+        .await;
+    done.send(()).unwrap();
+    mock.await.unwrap();
+    std::fs::remove_file(socket_path).unwrap();
+    assert_eq!(next.unwrap()["messages"][0]["id"], "item");
+}

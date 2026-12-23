@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+//! Shared application state.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use axum::http::HeaderMap;
+use tokio::sync::broadcast;
+
+use crate::codex::CodexTasks;
+use crate::config::DeploymentConfig;
+use crate::db::Db;
+use crate::security::{is_forwarded_https, ProxyTrust};
+use crate::status::StatusSampler;
+
+pub struct AppState {
+    pub approvals: crate::tmux::approval::Approvals,
+    pub launches: crate::operations::Operations,
+    pub hub: crate::realtime::Hub,
+    pub connections: crate::connections::Registry,
+    pub db: Db,
+    pub jwt_secret: Vec<u8>,
+    pub boot_id: String,
+    pub auth_limiter: crate::security::PublicIpRateLimiter,
+    pub events: broadcast::Sender<String>,
+    pub metrics: StatusSampler,
+    pub claude_models: Mutex<crate::tmux::ClaudeModelCache>,
+    pub switched_models: Mutex<HashMap<String, (String, i64)>>,
+    pub push_last_test: Mutex<HashMap<i64, i64>>,
+    pub codex: CodexTasks,
+    pub boot_config: DeploymentConfig,
+}
+
+impl AppState {
+    pub fn new(db: Db, boot_config: DeploymentConfig) -> Self {
+        let jwt_secret = db.ensure_jwt_secret();
+        let (events, _) = broadcast::channel::<String>(64);
+        Self {
+            approvals: Default::default(),
+            launches: Default::default(),
+            hub: Default::default(),
+            connections: Default::default(),
+            db,
+            jwt_secret,
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            auth_limiter: crate::security::PublicIpRateLimiter::auth_default(),
+            events,
+            metrics: StatusSampler::default(),
+            claude_models: Mutex::new(crate::tmux::ClaudeModelCache::default()),
+            switched_models: Mutex::new(HashMap::new()),
+            push_last_test: Mutex::new(HashMap::new()),
+            codex: CodexTasks::new(),
+            boot_config,
+        }
+    }
+
+    pub fn broadcast_event(&self, payload: serde_json::Value) {
+        let message = payload.to_string();
+        let _ = self.events.send(if message.len() > 64 * 1024 {
+            r#"{"type":"resync"}"#.to_owned()
+        } else {
+            message
+        });
+    }
+
+    pub fn public_origin_for_guard(&self) -> Option<String> {
+        std::env::var("PUBLIC_ORIGIN")
+            .ok()
+            .or_else(|| self.boot_config.public_origin.clone())
+    }
+
+    pub fn proxy_trust(&self) -> ProxyTrust {
+        ProxyTrust::from_config(&self.boot_config)
+    }
+
+    pub fn session_max_age_seconds(&self) -> i64 {
+        let days = crate::jwt::resolve_session_days(
+            crate::config::read_product_env("SESSION_DAYS").as_deref(),
+        );
+        days * 24 * 60 * 60
+    }
+}
+
+pub fn build_auth_cookie(
+    token: &str,
+    max_age_seconds: i64,
+    remote_address: Option<&str>,
+    headers: &HeaderMap,
+    trust: &ProxyTrust,
+) -> String {
+    let secure = is_forwarded_https(remote_address, headers, trust);
+    let mut cookie = format!(
+        "{}={}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict",
+        crate::config::AUTH_COOKIE_NAME,
+        token,
+        max_age_seconds
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+pub fn clear_auth_cookie(
+    remote_address: Option<&str>,
+    headers: &HeaderMap,
+    trust: &ProxyTrust,
+) -> String {
+    let secure = is_forwarded_https(remote_address, headers, trust);
+    let mut cookie = format!(
+        "{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+        crate::config::AUTH_COOKIE_NAME
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}

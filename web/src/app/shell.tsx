@@ -1,0 +1,199 @@
+import { Settings } from "../screens/Settings";
+import { Status } from "../screens/Status";
+import { NewSession } from "../screens/New";
+import { DedicatedSession, type ClaudeDraft } from "../screens/DedicatedSession";
+import { Session } from "../screens/Session";
+import { Conversation, type Draft } from "../screens/Conversation";
+import { Projects } from "../screens/Projects";
+import { Terminals } from "../screens/Terminals";
+import type { Server } from "../transport/read";
+import { useEffect, useState } from "react";
+import { Icon, Panel } from "../design/kit";
+import { appearance, type Theme } from "../design/theme";
+import { tabs, isTab, useNavigation } from "./navigation";
+const icons = ["terminal", "code", "pulse", "settings"] as const;
+export type Translate = (zh: string, en: string) => string;
+export function Shell({ server }: { server: Server }) {
+  const [drafts] = useState(() => new Map<string, Draft>());
+  const [claudeDrafts] = useState(() => new Map<string, ClaudeDraft>());
+  const { route, go, back, panel } = useNavigation();
+  const [zh, setZh] = useState(() => {
+    try {
+      return (
+        localStorage.getItem("jmux.ui.locale") ?? navigator.language
+      ).startsWith("zh");
+    } catch {
+      return true;
+    }
+  });
+  const t: Translate = (cn, en) => (zh ? cn : en);
+  useEffect(() => {
+    document.documentElement.lang = zh ? "zh-CN" : "en";
+    try {
+      localStorage.setItem("jmux.ui.locale", zh ? "zh" : "en");
+    } catch {}
+  }, [zh]);
+  const labels: Record<string, string> = {
+    list: t("终端", "Terminals"),
+    codex: "Codex",
+    status: t("状态", "Status"),
+    settings: t("设置", "Settings"),
+    new: t("新建", "New"),
+    terminal: t("镜像", "Mirror"),
+    session: t("会话", "Session"),
+    dedicated: t("专用终端", "Dedicated"),
+    "codex-task": "Codex",
+  };
+  const primary = isTab(route.name);
+  const [visited, setVisited] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (isTab(route.name)) setVisited((prev) => new Set(prev).add(route.name));
+  }, [route.name]);
+  const [theme, setTheme] = useState(
+    document.documentElement.dataset.theme || "system",
+  );
+  return (
+    <div className="frame" data-route={route.name} data-target={route.id}>
+      {tabs.map(
+        (tab) =>
+          (visited.has(tab) || route.name === tab) && (
+            <section
+              key={tab}
+              className={"screen " + tab}
+              hidden={route.name !== tab}
+            >
+              {tab !== "codex" && tab !== "list" && (
+                <header className="top">
+                  <span className="logo">
+                    <Icon name={tab === "status" ? "pulse" : "settings"} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h1 className="truncate">{labels[tab]}</h1>
+                  </div>
+                </header>
+              )}
+              {tab === "settings" ? (
+                <Settings
+                  t={t}
+                  server={server}
+                  active={route.name === tab}
+                  menu={{ open: panel, back, panel: route.panel }}
+                >
+                  <button onClick={() => setZh(!zh)}>中文 / EN</button>
+                  <select
+                    aria-label={t("主题", "Theme")}
+                    value={theme}
+                    onChange={(e) => {
+                      setTheme(e.target.value);
+                      appearance(e.target.value as Theme);
+                    }}
+                  >
+                    {["system", "light", "dark"].map((x, i) => (
+                      <option key={x} value={x}>
+                        {t(["系统", "浅色", "深色"][i], x)}
+                      </option>
+                    ))}
+                  </select>
+                </Settings>
+              ) : tab === "status" ? (
+                <Status t={t} active={route.name === tab} />
+              ) : tab === "list" ? (
+                <Terminals
+                  active={route.name === tab}
+                  owned={!!server.capabilities.terminalWrite}
+                  t={t}
+                  go={go}
+                />
+              ) : (
+                <Projects
+                  isActive={route.name === "codex"}
+                  catalog={route.name === "codex" && route.id === "catalog"}
+                  go={go}
+                  t={t}
+                  server={server}
+                />
+              )}
+            </section>
+          ),
+      )}
+      {primary ? (
+        <nav>
+          {tabs.map((tab, i) => (
+            <button
+              key={tab}
+              aria-current={route.name === tab ? "page" : undefined}
+              onClick={() => go(tab)}
+            >
+              <Icon name={icons[i]} />
+              {labels[tab]}
+            </button>
+          ))}
+        </nav>
+      ) : route.name === "session" || route.name === "terminal" ? (
+        <Session
+          id={route.id}
+          key={route.name + route.id}
+          t={t}
+          back={back}
+          terminal={route.name === "terminal"}
+        />
+      ) : route.name === "codex-task" ? (
+        <Conversation
+          drafts={drafts}
+          menu={{ open: panel, back, panel: route.panel }}
+          key={route.id}
+          id={route.id}
+          server={server}
+          go={go}
+          t={t}
+          back={back}
+        />
+      ) : (
+        <section className="detail">
+          {route.name !== "dedicated" && <header className="top compact">
+            <button aria-label={t("返回", "Back")} onClick={back}>
+              <Icon name="back" />
+            </button>
+            <h1 className="truncate flex-1">{labels[route.name]}</h1>
+            <button
+              aria-label={t("详情", "Details")}
+              onClick={() => panel("info")}
+            >
+              •••
+            </button>
+          </header>}
+          {route.name === "dedicated" ? (
+            <DedicatedSession
+              back={back}
+              drafts={claudeDrafts}
+              menu={{ open: panel, back, panel: route.panel }}
+              key={route.id}
+              id={route.id}
+              server={server}
+              t={t}
+            />
+          ) : (
+            <NewSession
+              t={t}
+              go={go}
+              server={server}
+              menu={{ open: panel, back, panel: route.panel }}
+            />
+          )}
+        </section>
+      )}
+      {route.panel === "info" && (
+        <Panel sheet label={labels[route.name]} close={back}>
+          <h2>{labels[route.name]}</h2>
+          <p>
+            {t(
+              "只管理专用进程，共享终端保持只读。断开连接不会结束进程。",
+              "Only dedicated processes can be managed. Shared terminals stay read-only. Disconnecting leaves processes running.",
+            )}
+          </p>
+          <button onClick={back}>{t("关闭", "Close")}</button>
+        </Panel>
+      )}
+    </div>
+  );
+}
