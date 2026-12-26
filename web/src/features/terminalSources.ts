@@ -22,7 +22,10 @@ export type TerminalRow = Awaited<ReturnType<typeof terminalSource>>["sessions"]
 
 export function terminalPath(row: TerminalRow, forceTerminal = false) {
   const id = encodeURIComponent(row.id);
-  if (row.kind === "dedicated") return `dedicated/${id}${forceTerminal ? "/terminal" : ""}`;
+  if (row.kind === "dedicated") {
+    const standalone = row.provider === "codex" && !row.codexThreadId;
+    return `dedicated/${id}${forceTerminal || standalone ? "/terminal" : ""}`;
+  }
   return `${forceTerminal || row.provider === "codex" ? "terminal" : "session"}/${id}`;
 }
 

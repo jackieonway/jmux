@@ -65,7 +65,7 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
       | undefined
     >(undefined);
   const [attempt, start] = useState(mirror || autoConnect ? 1 : 0),
-    [status, set] = useState<"idle" | "connecting" | "ready" | "lost">("idle"),
+    [status, set] = useState<"idle" | "connecting" | "ready" | "lost" | "unavailable">("idle"),
     [copied, notify] = useState<boolean>();
   const target = JSON.stringify(
     mirror
@@ -197,6 +197,11 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
           }
           try {
             const m = JSON.parse(e.data);
+            if (id && !ready && m.type === "error" && m.code === "SESSION_BUSY_OR_GONE") {
+              end();
+              set("unavailable");
+              return;
+            }
             if (
               !ready &&
               m.type === "ready" &&
@@ -266,6 +271,17 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
       notify(false);
     }
   }
+  function connectionLabel() {
+    switch (status) {
+      case "ready": return t("已连接", "Connected");
+      case "connecting": return t("连接中", "Connecting");
+      case "unavailable": return t("已断开或占用，请检查其他设备", "Disconnected or busy");
+      case "lost": return attempt && id
+        ? t("已断开，请在列表检查终端是否仍在运行", "Disconnected. Check the terminal list.")
+        : t("已断开", "Disconnected");
+      default: return t("未连接", "Offline");
+    }
+  }
   const live = status === "ready";
   return (
     <main className="terminal-pane">
@@ -275,15 +291,7 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
         </small>
       )}
       <div role="status">
-        {!allowed
-          ? t("未启用终端控制", "Terminal control disabled")
-          : live
-            ? t("已连接", "Connected")
-            : status === "lost"
-              ? t("已断开或占用", "Disconnected or busy")
-              : status === "connecting"
-                ? t("连接中", "Connecting")
-                : t("未连接", "Offline")}
+        {allowed ? connectionLabel() : t("未启用终端控制", "Terminal control disabled")}
         {allowed &&
           (live || status === "connecting" ? (
             <button onClick={() => start(0)}>{t("断开", "Disconnect")}</button>

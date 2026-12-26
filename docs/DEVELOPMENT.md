@@ -101,6 +101,8 @@ python3 tests/terminal_admission.py
 
 ### 4.2 浏览器与终端回归
 
+Windows、Linux 和 WSL2 的独立 Codex 终端卡片与「更多操作 → 打开终端」都直接进入专用终端并尝试一次连接。手动断开后需点击连接，返回列表释放当前连接。若终端被占用或进程已退出，先检查其他设备和列表状态。Claude 卡片沿用转录绑定判断，镜像始终只读，任务绑定终端从相应任务进入。
+
 浏览器测试依赖 Playwright、Chromium 和中文字体。端到端用例使用隔离的 HOME、临时数据库、虚拟 Passkey 和本地模型桩。下列命令按需选择，使用调试版时先运行 `cargo build --locked` 并省略 `JMUX_TEST_BIN`。
 
 ```bash
@@ -113,6 +115,8 @@ node web/tests/codex-archive.mjs
 node web/tests/activity.mjs
 node web/tests/keyboard.mjs
 node web/tests/terminal-entry.mjs
+# 三端模拟，独立 Codex 卡片与操作菜单自动连接、返回释放、独占冲突和撤销
+node web/tests/standalone-entry.mjs
 node web/tests/notifications.mjs
 node web/tests/prompts.mjs
 node web/tests/presentation.mjs

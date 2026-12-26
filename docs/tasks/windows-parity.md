@@ -85,10 +85,10 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P13 | 统一资源、连接与容量展示 | COMPLETED | P01 | 63aa531 | 统一状态响应、展示与采样测试 |
 | P14 | 接入服务配额与采集设置 | NOT_STARTED | P03、P13 | - | 配额采样、设置页及配置恢复测试 |
 | P15 | 恢复通知偏好和完成推送 | NOT_STARTED | P05、P08 | - | 完成监听、偏好接口与推送生命周期测试 |
-| P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | - | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
+| P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | cbe1511 | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
 | P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
 | P18 | 明确接入只读镜像 | NOT_STARTED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
-| P19 | 统一独立 Codex 卡片自动连接 | IN_PROGRESS | P01 | - | 统一入口与三端浏览器回归 |
+| P19 | 统一独立 Codex 卡片自动连接 | COMPLETED | P01 | - | 统一入口与三端浏览器回归 |
 | P20 | 建立逐页与逐操作对照回归 | NOT_STARTED | P06、P11、P12、P14、P15、P17、P18、P19 | - | 可重复运行的自动化矩阵、脱敏对照索引及差异清单 |
 | P21 | 验收同一候选四环境实机矩阵 | NOT_STARTED | P20 | - | 拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据 |
 
@@ -678,7 +678,7 @@ P01。
 #### 备注
 P17 完成接回前保留首版默认策略。
 
-2026-12-26 · 见[宿主验证](../validation/windows-host.md)。Windows 11 26300 普通账号，cargo test --offline --locked --bin jmux windows_sessions::agent 及 JM​​UX_TEST_AGENT_BINARY 指向非测试 debug exe 均 4/4，含独立 HTTP 进程退出、双树回放、缩放、中文及异常回收。跨用户防护使用受限 Guests SID 令牌与不同 JMux 账号，未使用第二个 Windows 交互登录。
+2026-12-26 · 见[宿主验证](../validation/windows-host.md)。Windows 11 26300 普通账号，cargo test --offline --locked --bin jmux windows_sessions::agent 及 JMUX_TEST_AGENT_BINARY 指向非测试 debug exe 均 4/4，含独立 HTTP 进程退出、双树回放、缩放、中文及异常回收。跨用户防护使用受限 Guests SID 令牌与不同 JMux 账号，未使用第二个 Windows 交互登录。
 
 ### P17 · 服务重启接回与安装回退
 
@@ -755,7 +755,7 @@ P08、P16。
 ### P19 · 统一独立 Codex 卡片自动连接
 
 #### 状态
-IN_PROGRESS
+COMPLETED
 
 #### 目标
 在三端从列表点独立 Codex 卡片直接接入。
@@ -776,8 +776,8 @@ IN_PROGRESS
 统一入口与三端浏览器回归。
 
 #### 验收标准
-- [ ] 三端点击独立 Codex 卡片均只初始化一次并显示已连接，无需再点连接。手动断开后不立即抢回，返回列表无残留写连接。
-- [ ] 第二设备遇占用显示冲突，不接收终端字节或抢占。缺权限、CLI 退出、设备撤销均有反馈，Claude 与镜像入口回归通过。
+- [x] 三端点击独立 Codex 卡片均只初始化一次并显示已连接，无需再点连接。手动断开后不立即抢回，返回列表无残留写连接。
+- [x] 第二设备遇占用显示冲突，不接收终端字节或抢占。缺权限、CLI 退出、设备撤销均有反馈，Claude 与镜像入口回归通过。
 
 #### 风险
 误用 provider 条件可能把镜像变成专用连接。
@@ -787,6 +787,8 @@ P01。
 
 #### 备注
 这是用户确认的 Linux / WSL2 交互变化，可在 P01 后独立开展。
+
+2026-12-26 · 基于 63aa531，npm ci、npm run build，Web b47a7875…，cargo build --locked --offline 与 python3 web/tests/binary.py target/debug/jmux candidate 通过 19 项。分别执行 node web/tests/{standalone-entry,terminal-entry,windows-terminal,terminals,claude-catalog}.mjs 通过，三端模拟双设备、权限、断开、搜索、刷新、菜单和退出。附加 gate.cjs --pty 在配对页第 312 行遮掩图比较中止，定位到输入框外单像素差异，保留原断言，单列复测。
 
 ### P20 · 建立逐页与逐操作对照回归
 
@@ -902,7 +904,8 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 | `/tmp/jmux-parity-01a2b136`、Windows `%LOCALAPPDATA%\Temp\jmux-parity-01a2b136` | P01 | 台账辅助脚本、日志、原生构建与隔离测试 | 结束进程后移除两个新建目录 | ACTIVE |
 | 临时目录 jmux-p02-01a2b136、jmux-parity-p13-01a2b136（/tmp 与 Windows %LOCALAPPDATA%\Temp 下） | P02、P13 | 并行测试 | 各自清除后复核 | CLEANED |
 | Windows %LOCALAPPDATA%\Temp\jmux-p16-01a2b136 | P16 | 并行验证 | 无存活进程，已删除副本 | CLEANED |
-| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p08-01a2b136、/tmp/jmux-parity-p19-01a2b136 | P08、P19 | 并行隔离测试 | 复核清理 | ACTIVE |
+| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p08-01a2b136 | P08 | 并行隔离测试 | 复核清理 | ACTIVE |
+| `/tmp/jmux-parity-p19-01a2b136` | P19 | 并行隔离测试 | 已确认删除 | CLEANED |
 
 仅用 `ACTIVE`、`CLEANED`。登记一次性脚本、测试账号目录、数据库、临时代理、IPC、证书、浏览器资料、截图和安装副本。写明归属、清理方法及复查结果，禁止记录凭据。长期单测、可复用合成夹具、脱敏报告随对应单元交付。首版产物仍由 W 台账管理，不删除既有用户材料。
 
@@ -957,6 +960,8 @@ PENDING
 
 - P16 · 新增同一 exe 内部代理及私有管道。P17 前保留进程内默认策略，无配置或数据迁移。
 
+- P19 · 独立 Codex 专用卡片直接尝试一次独占连接，手动断开不抢回。回退匹配 Web 即可。
+
 ### 发布后检查与回退计划
 
 - [ ] 获准上线后核对健康响应、版本、配对、旧连接失效、控制通道、任务归属、下载、配额、推送与原进程接回。发现越权、错误目标、重复写入或孤儿进程时立即停用相关能力并记录影响范围。
@@ -972,3 +977,4 @@ PENDING
 | v0.4 | 2026-12-26 | P02 COMPLETED，Q1 采用 JMUX_WORKSPACE_ROOTS JSON 数组与 --workspace-roots，移除或 [] 后重启回到单根。无迁移。 |
 | v0.5 | 2026-12-26 | P13 COMPLETED，增加 Windows 网络、Linux 容量与 CLI 检测，未知及过期按字段展示。无新增配置与迁移。 |
 | v0.6 | 2026-12-26 | P16 COMPLETED，新增同一 exe 内部代理及私有管道。P17 前保留进程内默认策略，无配置或数据迁移。 |
+| v0.7 | 2026-12-26 | P19 COMPLETED，独立 Codex 专用卡片直接尝试一次独占连接，手动断开不抢回。回退匹配 Web 即可。 |
