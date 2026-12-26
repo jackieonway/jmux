@@ -119,8 +119,25 @@ impl Runtime {
         model_catalog(|params| self.call("model/list", params)).await
     }
     pub async fn goal(&self) -> Result<Value, AppError> {
-        self.dispatch("thread/goal/get", json!({"threadId":self.thread}), None)
-            .await
+        #[cfg(windows)]
+        self.current().await?;
+        let result = self
+            .dispatch("thread/goal/get", json!({"threadId":self.thread}), None)
+            .await?;
+        #[cfg(windows)]
+        if result.get("goal").is_none()
+            || (!result["goal"].is_null() && result["goal"]["threadId"] != self.thread)
+        {
+            return Err(stale());
+        }
+        #[cfg(not(windows))]
+        if result["goal"]
+            .get("threadId")
+            .is_some_and(|id| id != &self.thread)
+        {
+            return Err(stale());
+        }
+        Ok(result)
     }
     pub async fn options(&self, key: &str) -> Result<Value, AppError> {
         let thread = self.current().await?;

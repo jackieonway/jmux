@@ -69,7 +69,7 @@ fn async_questions(item: &Value) -> Option<Value> {
     Some(json!(result))
 }
 
-fn pending_questions(messages: &Value, latest: &Value) -> Option<Value> {
+pub(super) fn pending_questions(messages: &Value, latest: &Value) -> Option<Value> {
     if !latest.is_string() {
         return None;
     }
@@ -79,7 +79,7 @@ fn pending_questions(messages: &Value, latest: &Value) -> Option<Value> {
         }
         if row["questions"].is_array() {
             return Some(
-                json!({"kind":"questions","token":format!("async:{}:{}",latest,row["id"]),"questions":row["questions"],"description":row["text"]}),
+                json!({"kind":"questions","token":format!("async:{}:{}",latest.as_str()?,row["id"].as_str()?),"questions":row["questions"],"description":row["text"]}),
             );
         }
     }
@@ -414,7 +414,8 @@ impl CodexTasks {
         let snap = rt.snapshot.lock().unwrap();
         result["prompts"] = json!(snap.prompts.values().map(prompts::card).collect::<Vec<_>>());
         if snap.prompts.is_empty() && latest["status"] != "interrupted" {
-            result["asyncQuestion"] = json!(pending_questions(&result["messages"], &latest["id"]));
+            result["asyncQuestion"] = json!(pending_questions(&result["messages"], &latest["id"])
+                .filter(|q| q["token"].as_str() != snap.answered_question.as_deref()));
         }
         result["interruption"] = if latest["status"] == "interrupted" {
             json!("interrupted")

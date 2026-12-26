@@ -311,7 +311,7 @@ function Options({
             const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:references.expanded.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
             if (!response.ok) throw Error();
             const result = await response.json();
-            if (!result.result?.goal) throw Error();
+            if (result.result?.goal?.objective !== objective.trim()) throw Error();
             setGoalSaved(true);
             setCommandState(t("目标已设置：", "Goal set: ") + result.result.goal.objective);
             window.dispatchEvent(new Event("jmux:goal-changed"));
@@ -325,7 +325,7 @@ function Options({
             try { await view.execute!(key); setCommandState(t("已提交，请查看会话或终端。", "Submitted. Check the conversation or terminal.")); }
             catch { setCommandState(t("命令未确认，请检查终端。", "Check terminal for command status.")); setCommandLocked(false); }
           }}><strong>/{key}</strong><small>{description}</small></button>)}
-        {!view.claudeBase && ([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked} onClick={async () => {
+        {!view.claudeBase && ([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked || (command === "clear" && server.platform === "windows" && !server.capabilities.terminalWrite)} onClick={async () => {
           if (!confirm(label + "？\n" + description)) return;
           setCommandLocked(true); setCreatedThread("");
           setCommandState(t("提交中", "Submitting"));

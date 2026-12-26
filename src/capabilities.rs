@@ -42,7 +42,7 @@ impl Capability {
     }
     fn allowed(self, global: Option<&std::ffi::OsStr>, setting: Option<&std::ffi::OsStr>) -> bool {
         if global.is_some_and(|v| v != "0")
-            || (cfg!(windows) && !matches!(self, Terminal | Preferences | Task))
+            || (cfg!(windows) && !matches!(self, Terminal | Preferences | Task | Approval))
         {
             return false;
         }
@@ -111,6 +111,9 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/{id}/skills"
             | "/api/jmux/codex-tasks/{id}/messages"
             | "/api/jmux/codex-tasks/{id}/interrupt"
+            | "/api/jmux/codex-tasks/{id}/commands"
+            | "/api/jmux/codex-tasks/{id}/goal"
+            | "/api/jmux/codex-tasks/{id}/prompts/{prompt}"
             | "/api/providers/models"
             | "/api/providers/initial/{kind}"
     )
@@ -149,11 +152,11 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,
-        "taskTerminal":linux,"taskModels":read,"taskGoal":linux,"taskArchive":linux,
+        "taskTerminal":linux,"taskModels":read,"taskGoal":read,"taskArchive":linux,
         "fileRead":files,"download":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
-        "taskWrite":read && Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
+        "taskWrite":read && Task.enabled(),"approval":read && Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
     }})).into_response()
 }

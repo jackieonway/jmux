@@ -686,15 +686,6 @@ pub async fn spawn_external(
     {
         return AppError::new(403, "CONTROL_DISABLED", "未启用任务写入。").into_response();
     }
-    #[cfg(windows)]
-    if task
-        && matches!(
-            prompt.as_deref().and_then(|s| s.split_whitespace().next()),
-            Some("/goal" | "/review")
-        )
-    {
-        return AppError::new(403, "CONTROL_DISABLED", "任务命令未开启。").into_response();
-    }
     if task && prompt.as_deref() == Some("/goal") {
         return AppError::bare(400, "Goal requires an objective").into_response();
     }

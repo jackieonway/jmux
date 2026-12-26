@@ -13,6 +13,10 @@ await run(async ({browser,base}) => {
   await p.getByRole("button",{name:"编辑",exact:true}).click();
   const goal = p.locator(".goal-editor textarea"); assert.equal(await goal.inputValue(),"原始目标\n第二行");
   await goal.fill("目标 @"); await p.getByRole("option",{name:/dir\//}).click(); assert.match(await goal.inputValue(), /@\/demo\/dir/);
+  await goal.fill("故意使回执不符");
+  await p.getByRole("button",{name:"保存目标"}).click();
+  await p.getByText(/目标操作未确认/).waitFor();
+  assert.equal(await goal.inputValue(),"故意使回执不符");
   await p.getByRole("button",{name:"取消",exact:true}).click();
   await p.fill("#msg","@deep");
   await p.getByRole("option",{name:"dir/nested/deep.txt"}).waitFor();
@@ -65,6 +69,8 @@ await run(async ({browser,base}) => {
     let raw = ""; req.on("data", chunk => raw += chunk); req.on("end", () => {
       const body = JSON.parse(raw);
       if (body.command === "goal") {
+        if (body.objective === "故意使回执不符")
+          return void res.end(JSON.stringify({result:{goal:{objective:"不一致"}}}));
         assert.equal(body.objective, "验证键盘弹出与收起");
         assert.equal(body.attachment,"v");
         res.end(JSON.stringify({result:{goal:{objective:body.objective}}}));

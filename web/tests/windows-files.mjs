@@ -401,7 +401,9 @@ await run(
         const body = JSON.parse(raw);
         if (url === taskPath + "/commands") {
           writes.push(body);
-          res.writeHead(200, { "content-type": "application/json" }).end("{}");
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            result: { goal: { threadId: "one", objective: body.objective.trim(), status: "active" } },
+          }));
           return;
         }
         if (

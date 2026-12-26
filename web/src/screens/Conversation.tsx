@@ -75,6 +75,14 @@ export function Conversation({
     try {
       const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, objective, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
       if (!response.ok) throw Error();
+      const { result } = await response.json();
+      const saved = result?.goal;
+      if (command === "goal_delete"
+        ? !(result?.cleared === true || saved === null)
+        : !saved || (saved.threadId && saved.threadId !== view.id)
+          || (command === "goal" && saved.objective !== objective?.trim())
+          || (command === "goal_pause" && saved.status !== "paused")
+          || (command === "goal_resume" && saved.status !== "active")) throw Error();
       window.dispatchEvent(new Event("jmux:goal-changed"));
       return true;
     } catch { setGoalError(t("目标操作未确认，请重试。", "Goal operation was not confirmed.")); return false; }
@@ -318,7 +326,7 @@ export function Conversation({
       )}
       <KeyboardAssist t={t} />
       <footer>
-        {view && (approval || (taskWrite && taskGoal)) && (
+        {view && (approval || taskGoal) && (
           <Prompts
             t={t}
             view={view}

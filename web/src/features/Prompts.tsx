@@ -228,7 +228,7 @@ export function Prompts({
         const text = `<send_user_message_question_reply>
 ${JSON.stringify(replies)}
 </send_user_message_question_reply>`;
-        await mutate(server, view, false, text, controller.signal);
+        await mutate(server, view, false, text, controller.signal, {questionToken: p.token});
         report(t("已受理，等待同步", "Accepted · awaiting sync"));
         return;
       }
@@ -242,6 +242,8 @@ ${JSON.stringify(replies)}
           signal: controller.signal,
           body: JSON.stringify({
             answer,
+            expectedTurnId: view.activeTurnId,
+            lastStoredTurnId: view.lastStoredTurnId,
             attachment: view.attachment,
             operationId: crypto.randomUUID(),
           }),
@@ -276,6 +278,7 @@ ${JSON.stringify(replies)}
         >
           <button onClick={menu.back}>{t("关闭", "Close")}</button>
           <p role="status">{notice}</p>
+          {prompts.some(p => !permitted(p)) && <p>{t("当前权限无法回答部分请求，请在原客户端处理。", "Some requests require a reply on the original client.")}</p>}
           {prompts.map((p) => (
             <Card
               key={p.token}

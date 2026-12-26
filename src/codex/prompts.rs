@@ -89,8 +89,20 @@ fn reply(q: &Value, answer: &Value) -> Result<Value, AppError> {
         return Ok(json!({"decision":answer}));
     }
     let mut answers = json!({});
-    for question in prompt["questions"].as_array().ok_or_else(invalid)? {
+    let questions = prompt["questions"].as_array().ok_or_else(invalid)?;
+    if questions.is_empty()
+        || questions.len() > 16
+        || answer
+            .as_object()
+            .is_none_or(|map| map.len() != questions.len())
+    {
+        return Err(invalid());
+    }
+    for question in questions {
         let key = question["id"].as_str().ok_or_else(invalid)?;
+        if key.is_empty() || answers.get(key).is_some() {
+            return Err(invalid());
+        }
         // A list of options is not permission to submit multiple choices.
         let selected = match &answer[key] {
             Value::String(value) => vec![value.as_str()],
@@ -123,6 +135,77 @@ fn reply(q: &Value, answer: &Value) -> Result<Value, AppError> {
     Ok(json!({"answers":answers}))
 }
 impl Runtime {
+    /// 助手提问通过消息续写。重读最近问题，避免用已失效的卡片回答同轮另一题。
+    pub(super) async fn check_question_reply(
+        &self,
+        body: &Value,
+        text: &str,
+    ) -> Result<Option<(String, u64)>, AppError> {
+        let tag = "<send_user_message_question_reply>";
+        if body.get("questionToken").is_none() && !text.trim_start().starts_with(tag) {
+            return Ok(None);
+        }
+        let token = body["questionToken"].as_str().ok_or_else(invalid)?;
+        let raw = text
+            .trim()
+            .strip_prefix(tag)
+            .and_then(|v| v.strip_suffix("</send_user_message_question_reply>"))
+            .ok_or_else(invalid)?;
+        let answers: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let replies = answers.as_array().ok_or_else(invalid)?;
+        let thread = self.current().await?;
+        let latest = self.latest().await?;
+        if latest["id"] != body["lastStoredTurnId"] || latest["status"] == "interrupted" {
+            return Err(stale());
+        }
+        let content = self.snapshot.lock().unwrap().content;
+        let page = self.page(thread["historyMode"] == "legacy", None).await?;
+        let prompt =
+            history::pending_questions(&page["messages"], &latest["id"]).ok_or_else(stale)?;
+        if prompt["token"] != token {
+            return Err(stale());
+        }
+        let questions = prompt["questions"].as_array().ok_or_else(stale)?;
+        if questions.len() != replies.len() {
+            return Err(invalid());
+        }
+        for (question, reply) in questions.iter().zip(replies) {
+            if reply["question"] != question["question"]
+                || reply["answer"].as_str().is_none_or(|a| a.trim().is_empty())
+                || reply.as_object().is_none_or(|v| v.len() != 2)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Some((token.to_owned(), content)))
+    }
+    pub async fn answer_for(
+        &self,
+        token: &str,
+        body: &Value,
+        permit: Permit,
+    ) -> Result<Value, AppError> {
+        let expected = body.get("expectedTurnId");
+        if cfg!(windows) || expected.is_some() {
+            let packet = self
+                .snapshot
+                .lock()
+                .unwrap()
+                .prompts
+                .values()
+                .find(|p| p["viewToken"] == token)
+                .cloned()
+                .ok_or_else(stale)?;
+            if !packet["params"]["turnId"].is_string()
+                || expected != Some(&packet["params"]["turnId"])
+                || body.get("lastStoredTurnId") != expected
+            {
+                return Err(stale());
+            }
+        }
+        self.answer(token, &body["answer"], permit).await
+    }
+
     pub async fn answer(
         &self,
         token: &str,
@@ -138,6 +221,8 @@ impl Runtime {
             .find(|p| p["viewToken"] == token)
             .cloned()
             .ok_or_else(stale)?;
+        #[cfg(windows)]
+        self.current().await?;
         if let Some(turn) = packet["params"]["turnId"].as_str() {
             let latest = self.latest().await?;
             if latest["id"] != turn || latest["status"] != "inProgress" {

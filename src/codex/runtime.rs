@@ -67,12 +67,14 @@ pub struct Snapshot {
     pub sequence: u64,
     pub interrupt: Option<String>,
     pub content: u64,
+    pub(super) answered_question: Option<String>,
     pub prompts: HashMap<String, Value>,
     active_since: Option<Instant>,
     last_notification: Option<String>,
     views: HashMap<String, (Option<String>, i64, Instant)>,
 }
 struct Call {
+    question: Option<(String, u64)>,
     staged: crate::uploads::Staged,
     permit: Option<actions::Permit>,
     method: String,
@@ -473,7 +475,7 @@ impl Runtime {
         params: Value,
         permit: Option<actions::Permit>,
     ) -> Result<Value, AppError> {
-        self.dispatch_staged(method, params, permit, Default::default())
+        self.dispatch_staged(method, params, permit, Default::default(), None)
             .await
     }
     pub(super) async fn dispatch_staged(
@@ -482,6 +484,7 @@ impl Runtime {
         params: Value,
         permit: Option<actions::Permit>,
         staged: crate::uploads::Staged,
+        question: Option<(String, u64)>,
     ) -> Result<Value, AppError> {
         if !self.live() {
             return Err(stale());
@@ -489,6 +492,7 @@ impl Runtime {
         let (result, rx) = oneshot::channel();
         self.tx
             .try_send(Call {
+                question,
                 staged,
                 permit,
                 method: method.into(),
@@ -553,9 +557,29 @@ impl Runtime {
         slots.insert(key, Arc::new(OnceCell::new_with(Some(rt))));
         Ok(json!({"threadId":id}))
     }
-    #[cfg(not(unix))]
-    pub(super) async fn fresh(&self, _: &str, _: actions::Permit) -> Result<Value, AppError> {
-        Err(codex_offline())
+    #[cfg(windows)]
+    pub(super) async fn fresh(
+        &self,
+        cwd: &str,
+        permit: actions::Permit,
+    ) -> Result<Value, AppError> {
+        let _pin = self.pin_workspace(cwd)?;
+        permit.verify(self)?;
+        let data = Box::pin(permit.state.codex.registry.start_task(
+            &permit.state,
+            &permit.session,
+            StartTask {
+                cwd,
+                prompt: "",
+                skill_ids: &[],
+                name: "codex",
+                permission: "default",
+                model: "",
+                effort: "",
+            },
+        ))
+        .await?;
+        Ok(json!({"threadId":data["id"]}))
     }
     fn attach(
         mut ws: tokio_tungstenite::WebSocketStream<ControlStream>,
@@ -707,6 +731,13 @@ impl Runtime {
                             let Some(rt)=handle.upgrade() else {break};
                             if let Err(e)=p.verify(&rt){let _=call.result.send(Err(e));continue;}
                             let mut snapshot=rt.snapshot.lock().unwrap();
+                            if let Some((token,content))=call.question {
+                                if content!=snapshot.content || snapshot.answered_question.as_ref()==Some(&token) {
+                                    let _=call.result.send(Err(stale()));continue;
+                                }
+                                snapshot.answered_question=Some(token);
+                                snapshot.control+=1;
+                            }
                             if answer {
                                 if snapshot.prompts.remove(&data["id"].to_string()).is_none(){let _=call.result.send(Err(stale()));continue;}
                                 snapshot.control+=1;
@@ -838,7 +869,10 @@ mod isolation {
         WebSocketStream,
     };
 
-    async fn pair(id: &str, user: Option<i64>) -> (Arc<Runtime>, WebSocketStream<ControlStream>) {
+    pub(super) async fn pair(
+        id: &str,
+        user: Option<i64>,
+    ) -> (Arc<Runtime>, WebSocketStream<ControlStream>) {
         #[cfg(unix)]
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         #[cfg(windows)]
@@ -951,3 +985,7 @@ mod isolation {
 #[cfg(all(test, windows))]
 #[path = "windows_tasks.rs"]
 mod windows_tasks;
+
+#[cfg(all(test, windows))]
+#[path = "windows_interactions.rs"]
+mod windows_interactions;

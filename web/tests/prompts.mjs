@@ -7,7 +7,7 @@ const choice = {
   description: "test",
 };
 const options = [{ label: "A" }, { label: "B" }];
-let asyncQuestion, asyncReply;
+let asyncQuestion, asyncReply, windows;
 let prompts = [choice],
   revision = 0,
   ws,
@@ -118,6 +118,7 @@ await run(
       button("提交回答").click(),
     ]);
     assert.equal(asyncReply.expectedTurnId, turn);
+    assert.equal(asyncReply.questionToken, asyncQuestion.token);
     assert.deepEqual(JSON.parse(asyncReply.text.split("\n")[1]), [
       {question:"选一个",answer:"B"},{question:"补充说明",answer:"中文回答"},
     ]);
@@ -142,6 +143,29 @@ await run(
     await click;
     assert.equal(await page.inputValue("#msg"), "未发送的草稿");
     bootId = "demo";
+    windows = {taskWrite:true, approval:false};
+    await page.reload();
+    await live();
+    await open();
+    assert(await button("拒绝").isDisabled());
+    await button("关闭").click();
+    await gone();
+    windows = {taskWrite:false, approval:true};
+    await page.reload();
+    await live();
+    await open();
+    assert(await button("拒绝").isEnabled());
+    await button("关闭").click();
+    await gone();
+    asyncQuestion = { token:"async:third:readonly",kind:"questions", questions:[{id:"0",question:"只读问题"}] };
+    await update([], "task.item.completed");
+    await page.locator("dialog:modal").waitFor();
+    assert(await button("提交回答").isDisabled());
+    await button("关闭").click();
+    await gone();
+    asyncQuestion = undefined;
+    windows = undefined;
+    prompts = [choice];
     await page.reload();
     await live();
     await open();
@@ -173,7 +197,8 @@ await run(
         assetRevision: state.revision,
         bootId: "demo",
         protocolVersion: 2,
-        capabilities: { approval: true, taskWrite: true },
+        platform: windows && "windows",
+        capabilities: windows ? {contractVersion:1,codexControl:true,taskRead:true,taskGoal:true,...windows} : { approval: true, taskWrite: true },
       };
     if (path.endsWith("/one")) {
       if (!auth) {
@@ -219,6 +244,8 @@ await run(
       req.on("end", () => {
         const data = JSON.parse(body);
         assert.equal(data.attachment, "bound");
+        assert.equal(data.expectedTurnId, turn);
+        assert.equal(data.lastStoredTurnId, turn);
         assert(data.operationId);
         assert.equal(req.headers["x-jmux-boot"], "demo");
         answers.push(data.answer);

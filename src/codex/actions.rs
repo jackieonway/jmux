@@ -187,6 +187,27 @@ impl Runtime {
             return Err(stale());
         }
         let result = self.dispatch(method, params, Some(permit)).await?;
+        #[cfg(windows)]
+        if goal_command {
+            let current = self.goal().await?;
+            let goal = &current["goal"];
+            let confirmed = match cmd {
+                "goal_delete" => result["cleared"] == true && goal.is_null(),
+                "goal_pause" => goal["status"] == "paused",
+                "goal_resume" => goal["status"] == "active",
+                _ => goal["objective"]
+                    .as_str()
+                    .is_some_and(|s| Some(s) == body["objective"].as_str().map(str::trim)),
+            };
+            if !confirmed || (!goal.is_null() && goal["threadId"] != self.thread) {
+                return Err(stale());
+            }
+            return Ok(json!({"ok":true,"result":current}));
+        } else if cmd == "review"
+            && (result["reviewThreadId"] != self.thread || !result["turn"]["id"].is_string())
+        {
+            return Err(stale());
+        }
         Ok(json!({"ok":true,"result":result}))
     }
     pub async fn send_message(&self, body: &Value, permit: Permit) -> Result<Value, AppError> {
@@ -256,6 +277,7 @@ impl Runtime {
         {
             return Err(invalid());
         }
+        let question = self.check_question_reply(body, text).await?;
         let (method, permit) = self.prepare(body, permit).await?;
         let bucket = crate::uploads::bucket(&self.thread);
         let mut files = crate::uploads::Staged::create(&bucket, &images)?;
@@ -290,7 +312,7 @@ impl Runtime {
         if method == "turn/steer" {
             params["expectedTurnId"] = body["expectedTurnId"].clone();
         }
-        self.dispatch_staged(method, params, Some(permit), files)
+        self.dispatch_staged(method, params, Some(permit), files, question)
             .await?;
         Ok(Value::Null)
     }

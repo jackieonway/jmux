@@ -343,7 +343,7 @@ pub async fn task_goal(
         .await
         .and_then(|v| rt.verify(&session, view).map(|_| v))
     {
-        Ok(v) => json_response(StatusCode::OK, &v),
+        Ok(v) => read_response(&state, &headers, &v),
         Err(e) => e.into_response(),
     }
 }
@@ -528,6 +528,10 @@ pub async fn task_command(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    #[cfg(windows)]
+    if parsed["command"] == "archive" {
+        return AppError::new(403, "CONTROL_DISABLED", "未启用任务归档。").into_response();
+    }
     let Some(view) = parsed["attachment"].as_str() else {
         return bare_bad_request();
     };
@@ -617,7 +621,7 @@ async fn control(
             &parsed,
             async {
                 match prompt {
-                    Some(key) => rt.answer(&key, &parsed["answer"], permit).await,
+                    Some(key) => rt.answer_for(&key, &parsed, permit).await,
                     None => rt.interrupt(&parsed, permit).await,
                 }
             },
