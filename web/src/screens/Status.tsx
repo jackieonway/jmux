@@ -235,8 +235,6 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         <p>{unknown}</p>
       ) : (
         <>
-          <h2>{t("配额窗口", "Quota windows")}</h2>
-          {quota}
           <h2>
             {t("系统", "System")} · {sys?.environment || unknown}
           </h2>
@@ -260,6 +258,8 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
               </p>
             )}
           </article>
+          <h2>{t("配额窗口", "Quota windows")}</h2>
+          {quota}
         </>
       )}
     </main>

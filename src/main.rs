@@ -40,7 +40,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 use serde_json::json;
@@ -590,9 +590,12 @@ async fn spa_fallback(uri: axum::http::Uri) -> Response {
             }),
         );
     }
+    if matches!(path, "/input-check" | "/input-check/") {
+        return Redirect::permanent("/input-check/index.html").into_response();
+    }
     let last = path.rsplit('/').next().unwrap_or("");
     if (path != "/index.html" && last.contains('.'))
-        || ["/assets/", "/core/", "/vendor/"]
+        || ["/assets/", "/core/", "/vendor/", "/input-check/"]
             .iter()
             .any(|p| path.starts_with(p))
     {

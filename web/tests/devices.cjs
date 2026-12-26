@@ -38,7 +38,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   const btn = (name) => page.getByRole("button", { name, exact: true });
   const settings = () => page.locator("nav button").last().click();
   await settings();
-  await page.getByText(/其他设备/).waitFor();
+  await page.getByRole("button", {name:/设备管理.*2 台已绑定设备/}).waitFor();
   await btn("启用并测试本机通知").waitFor();
   const ec = require("node:crypto").createECDH("prime256v1");
   const subscription = {endpoint:"https://web.push.apple.com/isolated-fixture",keys:{
@@ -55,14 +55,14 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   assert.equal(registered,true);
   assert.equal(await enrolled(),true);
   assert.equal(await other.evaluate(async () => (await (await fetch("/api/settings/notification-preferences")).json()).delivery.registered),false);
-  await page.locator("select").selectOption("dark");
-  await btn("中文 / EN").click();
+  await page.getByLabel("主题", {exact:true}).selectOption("dark");
+  await page.getByLabel("语言", {exact:true}).selectOption("en");
   await page.getByText("Sign out").waitFor();
   assert.equal(reconnects, 0);
   await page.reload();
   await page.getByText("Sign out").waitFor();
-  assert.equal(await page.locator("select").inputValue(), "dark");
-  await btn("中文 / EN").click();
+  assert.equal(await page.getByLabel("Theme", {exact:true}).inputValue(), "dark");
+  await page.getByLabel("Language", {exact:true}).selectOption("zh");
   await btn("启用采集").click();
   await btn("取消").click();
   await page.locator("dialog").waitFor({ state: "hidden" });
@@ -73,9 +73,10 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await stop.click();
   await until(async () => (await stop.isChecked()) !== initial);
   await btn("启用并测试本机通知").waitFor();
+  await page.getByRole("button", {name:/设备管理/}).click();
   await page
     .getByText(/其他设备/)
-    .locator("..")
+    .locator("../..")
     .getByRole("button")
     .click();
   await btn("确认").click();
@@ -84,6 +85,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   assert.equal(await other.locator(".frame").count(), 0);
   await until(async () => (await btn("撤销").count()) === 1);
   assert(await page.locator("nav").isVisible());
+  await btn("关闭").click();
   await btn("退出登录").click();
   await btn("确认").click();
   await page.locator("#pair-go").waitFor();
@@ -91,6 +93,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await page.click("#pair-go");
   await settings();
   await until(async () => (await enrolled()) === false);
+  await page.getByRole("button", {name:/设备管理/}).click();
   await btn("撤销").click();
   await page
     .locator("dialog")

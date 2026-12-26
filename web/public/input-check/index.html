@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7f7">
+  <title>JMux 输入自测</title>
+  <link rel="manifest" href="/input-check/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <style>
+    :root { color-scheme:light dark; font:16px/1.6 system-ui,sans-serif; }
+    body { margin:0 auto; padding:20px; max-width:38rem; }
+    h1 { font-size:1.4rem; margin:0 0 6px; }
+    label { display:block; font-weight:650; margin-top:1.25rem; }
+    input,textarea { display:block; width:100%; box-sizing:border-box; font:inherit; margin-top:6px; }
+    input:not([type=file]),textarea { padding:8px; }
+    hr { margin-top:1.5rem; opacity:.3; }
+  </style>
+</head>
+<body>
+  <h1>JMux 输入自测</h1>
+  <p>这个页面不登录、不上传文件，也不加载 JMux 的应用脚本。请分别在浏览器标签页和这个自测应用的桌面图标中测试。</p>
+  <label>① 名称输入框 <input type="text" placeholder="点这里输入任意文字" autocomplete="off"></label>
+  <label>② 多行输入框 <textarea rows="3" placeholder="点这里唤起键盘，收起后再试一次"></textarea></label>
+  <label>③ 原生文件选择 <input type="file"></label>
+  <hr>
+  <p>只需要记录三项是否正常：名称输入框、收起后再次唤起键盘、文件选择器。不要选含隐私的文件。</p>
+</body>
+</html>

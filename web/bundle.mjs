@@ -42,8 +42,10 @@ function entry(file) {
     sha256: sha(fs.readFileSync("dist/" + file)),
   };
 }
+// Diagnostic pages are served directly and never added to the main app's offline cache.
+const diagnostics = ["input-check/index.html", "input-check/manifest.webmanifest"];
 const template = fs.readFileSync("sw.js", "utf8");
-const revision = sha(JSON.stringify([version, paths.map(entry), template]));
+const revision = sha(JSON.stringify([version, paths.map(entry), diagnostics.map(entry), template]));
 const html = fs
   .readFileSync("dist/index.html", "utf8")
   .replace("__ASSET_REVISION__", revision);
@@ -56,7 +58,7 @@ fs.writeFileSync(
     .replace("__REV__", revision)
     .replace("__FILES__", JSON.stringify(files)),
 );
-files.push(entry("sw.js"));
+files.push(entry("sw.js"), ...diagnostics.map(entry));
 fs.writeFileSync(
   "dist/bundle.json",
   JSON.stringify({ version, revision, files }, null, 2),

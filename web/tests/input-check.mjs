@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import { run, bundle } from "./server.mjs";
+
+await run(async ({browser,base,state}) => {
+  const p = await browser.newPage({ hasTouch:true, isMobile:true, viewport:{width:390,height:844} });
+  await p.goto(base + "/input-check/index.html");
+  assert.equal(await p.locator("script, form, iframe").count(),0);
+  assert.equal(await p.locator("meta[name=viewport]").getAttribute("content"),"width=device-width, initial-scale=1");
+  const name = p.getByLabel(/名称输入框/);
+  await name.tap();
+  assert(await name.evaluate(el => el === document.activeElement));
+  await p.keyboard.insertText("输入自测");
+  assert.equal(await name.inputValue(),"输入自测");
+  const text = p.getByLabel(/多行输入框/);
+  await text.tap();
+  assert(await text.evaluate(el => el === document.activeElement));
+  const [chooser] = await Promise.all([p.waitForEvent("filechooser"),p.getByLabel(/原生文件选择/).tap()]);
+  await chooser.setFiles({name:"fixture.txt",mimeType:"text/plain",buffer:Buffer.from("fixture")});
+  assert.match(await chooser.element().inputValue(),/fixture\.txt$/);
+  const manifest = await (await p.request.get(base + "/input-check/manifest.webmanifest")).json();
+  const main = await (await p.request.get(base + "/manifest.webmanifest")).json();
+  assert.notEqual(manifest.id,main.id);
+  assert.equal(manifest.start_url,"/input-check/index.html");
+  assert.equal(manifest.scope,"/input-check/");
+  assert.equal(manifest.display,"standalone");
+  assert(bundle.files.some(file => file.path === manifest.start_url));
+  assert(!(await (await p.request.get(base + "/sw.js")).text()).includes("/input-check/"));
+  assert(state.requests.every(path => !path.startsWith("/api/")));
+  assert.deepEqual(state.writes,[]);
+  console.log("独立自测页、原生输入/文件控件、不访问 API、不进入主应用离线缓存通过");
+});

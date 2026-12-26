@@ -70,6 +70,7 @@ export function Shell({ server }: { server: Server }) {
                   </span>
                   <div className="min-w-0 flex-1">
                     <h1 className="truncate">{labels[tab]}</h1>
+                    <div className="scope-label">{tab === "status" ? t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
                   </div>
                 </header>
               )}
@@ -80,8 +81,7 @@ export function Shell({ server }: { server: Server }) {
                   active={route.name === tab}
                   menu={{ open: panel, back, panel: route.panel }}
                 >
-                  <button onClick={() => setZh(!zh)}>中文 / EN</button>
-                  <select
+                  <label className="settings-choice"><span>{t("主题", "Theme")}</span><select
                     aria-label={t("主题", "Theme")}
                     value={theme}
                     onChange={(e) => {
@@ -94,7 +94,12 @@ export function Shell({ server }: { server: Server }) {
                         {t(["系统", "浅色", "深色"][i], x)}
                       </option>
                     ))}
-                  </select>
+                  </select></label>
+                  <label className="settings-choice"><span>{t("语言", "Language")}</span>
+                    <select aria-label={t("语言", "Language")} value={zh ? "zh" : "en"} onChange={e => setZh(e.target.value === "zh")}>
+                      <option value="zh">简体中文</option><option value="en">English</option>
+                    </select>
+                  </label>
                 </Settings>
               ) : tab === "status" ? (
                 <Status t={t} active={route.name === tab} />

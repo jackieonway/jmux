@@ -9,10 +9,16 @@ await run(async ({ browser, base }) => {
     ws.send(JSON.stringify({ type: "server_hello", protocolVersion: 2, bootId: "demo" }));
   }
   await p.routeWebSocket("**/ws", mockSocket);
-  await p.addInitScript(() => Object.defineProperty(navigator, "virtualKeyboard", { value: Object.assign(new EventTarget(), { overlaysContent: false }) }));
+  await p.addInitScript(() => Object.defineProperty(navigator, "virtualKeyboard", { value: Object.assign(new EventTarget(), {
+    overlaysContent: false,
+    show() { window.keyboardRequests = (window.keyboardRequests || 0) + 1; },
+    hide() { this.boundingRect = new DOMRect(0, innerHeight, innerWidth, 0); this.dispatchEvent(new Event("geometrychange")); },
+  }) }));
   await p.goto(base + "/#/codex-task/one");
   await p.locator("[data-phase=live]").waitFor();
   await p.fill("#msg", "可见内容");
+  await p.locator("#msg").tap();
+  assert(await p.evaluate(() => window.keyboardRequests > 0), "原生键盘请求应来自可信点击");
   const before = await p.locator("#msg").boundingBox();
   assert(before && before.y + before.height <= 844);
   // 仅有焦点不应抬起输入栏。系统返回键收起键盘时不会触发 blur。
@@ -61,6 +67,11 @@ await run(async ({ browser, base }) => {
   await check(0, 844, 340);
   await check(0, 504, 340);
   await check(0, 844);
+  await check(0, 844, 330);
+  await p.locator(".keyboard-assist").getByRole("button", {name:/Dismiss|收起键盘/}).tap();
+  await p.locator(".keyboard-assist").waitFor({state:"hidden"});
+  assert.equal(await p.locator(".composer").evaluate(el => Math.round(el.getBoundingClientRect().bottom)), 844);
+  assert(!await p.locator("#msg").evaluate(el => el === document.activeElement));
   await p.evaluate(() => {
     delete window.visualViewport.height;
     delete window.visualViewport.offsetTop;
@@ -121,6 +132,8 @@ await run(async ({ browser, base }) => {
   }` });
   await overlay.evaluate(el => el.sheet.disabled = true);
   await input.tap();
+  assert.equal(await bottom(), 760, "仅点击输入框不应制造键盘留白");
+  await stuck.getByRole("button",{name:"键盘遮挡？手动避让"}).tap();
   await overlay.evaluate(el => el.sheet.disabled = false);
   await assist.waitFor();
   await stuck.keyboard.insertText("正在输入中文");
@@ -153,22 +166,27 @@ await run(async ({ browser, base }) => {
   assert.equal(await bottom(), 760);
   assert.equal(await input.inputValue(), "正在输入中文");
   await input.tap();
+  await stuck.getByRole("button",{name:"键盘遮挡？手动避让"}).tap();
   await assist.waitFor();
   assert.equal(await bottom(), original + 24, "保留用户微调");
   // 先出现补偿，随后系统才缩小布局，不能二次扣减或在收起后再次抬起。
   await stuck.setViewportSize({width:370,height:431});
-  await assist.waitFor({state:"hidden"});
+  await stuck.locator("html:not([data-keyboard-assist])").waitFor({state:"attached"});
+  assert(await assist.getByText("收起键盘").isVisible());
   assert.equal(await bottom(), 431);
   await stuck.setViewportSize({width:370,height:760});
   await stuck.waitForTimeout(850);
   assert.equal(await bottom(), 760);
+  await assist.waitFor({state:"hidden"});
   assert(await input.evaluate(el => document.activeElement === el));
   await input.tap();
+  await stuck.getByRole("button",{name:"键盘遮挡？手动避让"}).tap();
   await assist.waitFor();
   await stuck.locator(".conversation main").tap();
   await assist.waitFor({state:"hidden"});
   assert.equal(await bottom(), 760);
   await input.tap();
+  await stuck.getByRole("button",{name:"键盘遮挡？手动避让"}).tap();
   await assist.waitFor();
   const [request] = await Promise.all([
     stuck.waitForRequest(req => req.url().endsWith("/one/messages")),

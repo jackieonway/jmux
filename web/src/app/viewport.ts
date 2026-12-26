@@ -1,7 +1,9 @@
+import { inInstalledWindow } from "./displayMode";
+
 const viewport = window.visualViewport;
 const keyboard = (
   navigator as Navigator & {
-    virtualKeyboard?: EventTarget & { readonly boundingRect: DOMRect };
+    virtualKeyboard?: EventTarget & { readonly boundingRect: DOMRect; show?: () => void; hide?: () => void };
   }
 ).virtualKeyboard;
 const root = document.documentElement;
@@ -18,6 +20,11 @@ type TouchSession = {
 };
 let touch: TouchSession | undefined;
 let lastLayout = "";
+let hadKeyboardRect = false;
+let installedProbe: number | undefined;
+let observed = "";
+const installedWindow = () => inInstalledWindow();
+root.toggleAttribute("data-installed-window", installedWindow());
 export function keyboardLayout() {
   return lastLayout;
 }
@@ -51,10 +58,21 @@ export function adjustKeyboard(delta: number) {
   settleComposer();
 }
 
-export function closeKeyboard() {
-  touch?.editor.blur();
-  touch = undefined;
+export function enableKeyboardAssist() {
+  const editor = document.activeElement;
+  if (!(editor instanceof HTMLTextAreaElement) || !editor.matches(editorSelector)) return;
+  if (root.hasAttribute("data-keyboard")) return;
+  touch = { editor, width:innerWidth, resting:innerHeight, adjusted:initialHeight(innerWidth, innerHeight), measured:false, settled:true };
   settleComposer();
+}
+
+export function closeKeyboard() {
+  const editor = document.activeElement;
+  touch = undefined;
+  if (editor instanceof HTMLTextAreaElement && editor.matches(editorSelector)) editor.blur();
+  try { keyboard?.hide?.(); } catch { /* Native blur remains the fallback. */ }
+  settleComposer();
+  scheduleComposer();
 }
 
 function settleComposer() {
@@ -81,6 +99,10 @@ function settleComposer() {
   )
     touch = undefined;
   const shrinking = touch && touch.resting - edge >= 80;
+  if (touch?.measured && !shrinking && !rect?.height && height >= innerHeight - 1) {
+    // A return to the resting viewport ends the old assist session, even if IME close kept focus.
+    touch = undefined;
+  }
   if (touch && touch.editor === editor) {
     if (shrinking || innerHeight - edge >= 80) {
       // 一旦原生尺寸生效，就消耗本次触摸。返回键收起键盘即使没失焦也不再补偿。
@@ -90,6 +112,10 @@ function settleComposer() {
     }
   }
   const assist = visible < edge;
+  const installed = installedWindow();
+  root.toggleAttribute("data-installed-window", installed);
+  monitorInstalledViewport(installed && !document.hidden && !!editor?.matches(editorSelector));
+  root.toggleAttribute("data-editor-focus", !!editor?.matches(editorSelector));
   root.toggleAttribute("data-keyboard-assist", assist);
   root.toggleAttribute(
     "data-keyboard",
@@ -124,6 +150,21 @@ function settleComposer() {
 }
 
 let frame = 0;
+function monitorInstalledViewport(active: boolean) {
+  if (!active) {
+    if (installedProbe !== undefined) clearInterval(installedProbe);
+    installedProbe = undefined;
+    return;
+  }
+  if (installedProbe !== undefined) return;
+  const signature = () => [innerWidth,innerHeight,viewport?.height,viewport?.offsetTop,viewport?.scale,keyboard?.boundingRect?.top,keyboard?.boundingRect?.height].join("/");
+  observed = signature();
+  // Some standalone windows update the measurements without delivering resize/scroll events.
+  installedProbe = window.setInterval(() => {
+    const next = signature();
+    if (next !== observed) { observed = next; scheduleComposer(); }
+  }, 120);
+}
 function scheduleComposer() {
   if (frame) return;
   frame = requestAnimationFrame(() => {
@@ -163,32 +204,49 @@ document.addEventListener(
     )
       return;
     if (touch?.editor === editor && touch.resting - innerHeight >= 80) return;
-    const session: TouchSession = {
-      editor,
-      width: innerWidth,
-      resting: innerHeight,
-      measured: false,
-      settled: false,
-      adjusted: initialHeight(innerWidth, innerHeight),
-    };
-    touch = session;
-    window.setTimeout(() => {
-      if (touch !== session) return;
-      if (document.activeElement !== editor) touch = undefined;
-      else session.settled = true;
-      scheduleComposer();
-    }, 380);
+    // Track native shrink/restore without moving the editor solely because it was tapped.
+    touch = { editor, width: innerWidth, resting: innerHeight, measured: false,
+      settled: false, adjusted: initialHeight(innerWidth, innerHeight) };
+
   },
   true,
 );
 for (const type of ["focusin", "focusout", "pointerup", "input"]) {
   document.addEventListener(type, composerFocus);
 }
-keyboard?.addEventListener("geometrychange", settleComposer);
+keyboard?.addEventListener("geometrychange", () => {
+  const open = !!keyboard?.boundingRect?.height;
+  if (!open && (hadKeyboardRect || touch?.settled)) touch = undefined;
+  hadKeyboardRect = open;
+  settleComposer();
+});
+// Request keyboard activation inside the trusted click, not from an async callback or a layout effect.
+document.addEventListener("click", event => {
+  const editor = event.target;
+  if (!event.isTrusted || !(editor instanceof HTMLTextAreaElement) || !editor.matches(editorSelector) ||
+      editor.readOnly || editor.disabled || !matchMedia("(pointer:coarse)").matches) return;
+  if (installedWindow()) {
+    // Let the installed browser reveal the native textarea and request its own input method.
+    if (document.activeElement !== editor) editor.focus();
+    scheduleComposer();
+    return;
+  }
+  if (document.activeElement !== editor) editor.focus({preventScroll:true});
+  if (!root.hasAttribute("data-keyboard") || root.hasAttribute("data-keyboard-assist")) {
+    try { keyboard?.show?.(); } catch { /* Native focus still works without the optional API. */ }
+  }
+  scheduleComposer();
+}, true);
 viewport?.addEventListener("resize", settleComposer);
 viewport?.addEventListener("scroll", scheduleComposer);
 window.addEventListener("resize", settleComposer);
-window.addEventListener("pageshow", scheduleComposer);
+function restoreWindowLayout() {
+  if (installedWindow()) { touch = undefined; hadKeyboardRect = false; }
+  settleComposer();
+  scheduleComposer();
+}
+window.addEventListener("pageshow", restoreWindowLayout);
+window.addEventListener("focus", restoreWindowLayout);
 window.addEventListener("hashchange", scheduleComposer);
-document.addEventListener("visibilitychange", settleComposer);
+document.addEventListener("visibilitychange", restoreWindowLayout);
 settleComposer();

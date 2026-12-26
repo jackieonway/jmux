@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(prefix='jmux-ui-bin-') as tmp:
             def get(path):
                 conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
                 conn.request('GET',path); r=conn.getresponse(); data=r.read(); conn.close()
-                return r.status,r.getheader('content-type',''),data
+                return r.status,r.getheader('content-type',''),data,r.getheader('location')
             for _ in range(100):
                 assert proc.poll() is None
                 try:
@@ -26,11 +26,17 @@ with tempfile.TemporaryDirectory(prefix='jmux-ui-bin-') as tmp:
                 except ConnectionRefusedError: time.sleep(.05)
             files=list(manifest())
             for file in files:
-                status,mime,data=get(file['path'])
+                status,mime,data,_=get(file['path'])
                 assert (status,mime)==(200,file['mime']), (file['path'],status,mime)
                 assert hashlib.sha256(data).hexdigest()==file['sha256'],file['path']
             assert get('/')==get('/index.html')
-            for url in ['/api/unknown','/core/unknown','/assets/missing','/missing.js','/app.js']:
-                status,mime,_=get(url); assert status==404 and 'html' not in mime,url
+            start='/input-check/index.html'
+            status,_,_,location=get(start)
+            assert (status,location)==(200,None),(start,status,location)
+            for url in ['/input-check','/input-check/']:
+                status,_,_,location=get(url)
+                assert (status,location)==(308,start),(url,status,location)
+            for url in ['/api/unknown','/core/unknown','/assets/missing','/missing.js','/app.js','/input-check/missing']:
+                status,mime,_,_=get(url); assert status==404 and 'html' not in mime,url
             print('candidate',len(files),'项静态资源及负例通过')
         finally: proc.terminate()
