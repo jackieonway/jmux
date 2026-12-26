@@ -46,6 +46,7 @@ export function useFilter<T extends Row>(
   rows: T[],
   t: Translate,
   task = false,
+  archive = false,
 ) {
   const [query, setQuery] = useState(""),
     [filter, set] = useState("all");
@@ -82,7 +83,7 @@ export function useFilter<T extends Row>(
           }
         />
       </label>
-      <div
+      {archive ? <p className="archive-summary">{t(`归档会话 · ${matched.length} 条`, `Archived · ${matched.length}`)}</p> : <div
         className="chips"
         aria-label={task ? t("任务状态统计", "Task counts") : t("仅统计已加载项", "Loaded results only")}
       >
@@ -100,13 +101,13 @@ export function useFilter<T extends Row>(
             </span>
           </button>
         ))}
-      </div>
+      </div>}
     </div>
   );
   return {
     controls,
     visible: matched.filter(
-      (r) => filter === "all" || status(r.status) === filter,
+      (r) => archive || filter === "all" || status(r.status) === filter,
     ),
   };
 }

@@ -1,10 +1,24 @@
 import { useEffect, useRef, useState } from "react";
+import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
 import type { Server } from "../transport/read";
+// Keep the leaf visible on narrow screens. Include parents only for namesakes.
+function projectLabels(paths:string[]) {
+  const suffixes = paths.map(path=>{
+    const parts=path.split(/[\\/]/).filter(Boolean);
+    return parts.map((_,i)=>parts.slice(-i-1).join("/"));
+  });
+  const counts = new Map<string, number>();
+  for (const row of suffixes) {
+    for (const name of row) counts.set(name,(counts.get(name) || 0)+1);
+  }
+  return suffixes.map((row,i)=>row.slice(0,-1).find(name=>counts.get(name)===1) ?? paths[i]);
+}
+
 export function Projects({
   go,
   openTerminals,
@@ -20,8 +34,10 @@ export function Projects({
   isActive: boolean;
   server: Server;
 }) {
+  const [archiveMode, setArchiveMode] = useState(false);
   const active = useSource("/api/jmux/codex-tasks"),
-    saved = useSource("/api/jmux/codex-tasks/catalog");
+    saved = useSource("/api/jmux/codex-tasks/catalog"),
+    library = useSource(archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [revealed, reveal] = useState("");
   const [archiving, setArchiving] = useState("");
@@ -31,7 +47,7 @@ export function Projects({
   const suppressClick = useRef(false);
   async function archive(id: string) {
     if (archiving || !server.capabilities.taskWrite) return;
-    setArchiving(id); setArchiveError("");
+    reveal(""); setArchiving(id); setArchiveError("");
     let attachment = "";
     try {
       const base = `/api/jmux/codex-tasks/${encodeURIComponent(id)}`;
@@ -47,35 +63,52 @@ export function Projects({
     } catch { setArchiveError(t("归档未确认，请检查会话是否正在运行后重试。", "Archive was not confirmed; check whether the thread is running.")); }
     finally { if (attachment) void fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/release`, {method:"POST",headers:headers(server),body:JSON.stringify({attachment})}).catch(() => {}); setArchiving(""); }
   }
+  async function manage(id: string, action: "restore" | "delete") {
+    if (archiving || !server.capabilities.taskWrite) return;
+    reveal(""); setArchiving(id); setArchiveError("");
+    try {
+      const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/archived`, {
+        method:"POST", headers:headers(server), body:JSON.stringify({action}),
+      });
+      if (!response.ok) throw Error();
+      setArchived(previous => { const next = new Set(previous); if (action === "restore") next.delete(id); return next; });
+      await Promise.all([library.load(), active.load(), saved.load()]);
+    } catch { setArchiveError(t("操作失败，请刷新归档列表后重试。", "Could not update archive. Refresh and retry.")); }
+    finally { setArchiving(""); }
+  }
   const { controls, visible } = useFilter(
-    mergeTasks(active.rows, saved.rows).filter(row => !archived.has(row.id)),
+    archiveMode ? mergeTasks([], library.rows) : mergeTasks(active.rows, saved.rows).filter(row => !archived.has(row.id)),
     t,
     true,
+    archiveMode,
   );
   const wasHidden = useRef(false);
   useEffect(() => {
-    if (!isActive) wasHidden.current = true;
+    if (!isActive) { wasHidden.current = true; reveal(""); }
     else if (wasHidden.current) {
       wasHidden.current = false;
       void active.load(); void saved.load();
     }
   }, [isActive]);
+  const selected = visible.find(row => row.id === revealed);
   const groups = new Map<string, typeof visible>();
   for (const row of visible) {
     if (!groups.has(row.projectId)) groups.set(row.projectId, []);
     groups.get(row.projectId)!.push(row);
   }
-  const firstSaved = visible.find((item) => item.stored);
+  const names=projectLabels([...groups].map(([key,rows])=>rows[0].projectPath || key));
+  const firstSaved = archiveMode ? undefined : visible.find((item) => item.stored);
   const first = useRef<HTMLButtonElement | null>(null);
   const located = useRef(false);
   useEffect(() => {
-    if (!catalog) located.current = false;
+    if (!catalog || archiveMode) located.current = false;
     else if (!located.current && first.current) {
       first.current.scrollIntoView({ block: "nearest" });
       located.current = true;
     }
-  }, [catalog, saved.rows, active.rows]);
-  const busy = active.busy || saved.busy;
+  }, [catalog, saved.rows, active.rows, archiveMode]);
+  const busy = archiveMode ? library.busy : active.busy || saved.busy;
+  const failed = archiveMode ? library.failed : active.failed || saved.failed;
   return (
     <>
       <header className="top">
@@ -88,48 +121,50 @@ export function Projects({
             <span className="badge">
               {busy
                 ? t("同步中", "Syncing")
-                : active.failed || saved.failed
+                : failed
                   ? t("部分不可用", "Partial")
                   : t("已连接", "Connected")}
             </span>
           </h1>
           <div className="scope-label">
-            {busy || active.failed || saved.failed
+            {busy || failed
               ? t("按项目 · 部分统计", "By project · Partial counts")
-              : t("按项目 · 未归档", "By project · Unarchived")}
+              : archiveMode ? t("按项目 · 已归档", "By project · Archived") : t("按项目 · 未归档", "By project · Unarchived")}
           </div>
         </div>
         <button
           onClick={() => {
-            void active.load();
-            void saved.load();
+            if (archiveMode) void library.load();
+            else { void active.load(); void saved.load(); }
           }}
           aria-label={t("刷新", "Refresh")}
         >
           <Icon name="refresh" />
         </button>
       </header>
+      <ArchiveScope t={t} archived={archiveMode} disabled={!!archiving}
+        select={value => { setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
+      {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
       {archiveError && <p role="alert">{archiveError}</p>}
-      {!busy && !visible.length && !active.failed && !saved.failed && (
+      {!busy && !visible.length && !failed && (
         <p className="sub text-center">{t("没有匹配的任务", "No matches")}</p>
       )}
-      {[...groups].map(([key, rows]) => (
+      {[...groups].map(([key, rows],index) => (
         <section className="project" key={key}>
-          <h3><button type="button" className="project-toggle" title={key} aria-expanded={!collapsed.has(key)} onClick={() => setCollapsed(previous => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next; })}>
-            <span className="truncate">{key || t("未分组", "Ungrouped")}</span>
+          <h3><button type="button" className="project-toggle" title={rows[0].projectPath || key} aria-expanded={!collapsed.has(key)} onClick={() => setCollapsed(previous => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next; })}>
+            <span className="project-name">{names[index] || t("未分组", "Ungrouped")}</span>
             <span>{rows.length} {collapsed.has(key) ? "▸" : "▾"}</span>
           </button></h3>
           {!collapsed.has(key) && rows.map((row) => {
             const state = status(row.status);
             return (
               <div className="task-swipe" key={row.id} onTouchStart={e => { const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (!start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
-              {revealed === row.id && server.capabilities.taskWrite && <button className="archive-action" type="button" disabled={!!archiving} onClick={() => void archive(row.id)}>{archiving === row.id ? t("归档中", "Archiving") : t("归档", "Archive")}</button>}
               <button
                 className="task-card"
                 data-id={row.id}
                 ref={row === firstSaved ? first : null}
-                onClick={() => { if (!suppressClick.current) go("codex-task/" + encodeURIComponent(row.id)); }}
+                onClick={() => { if (suppressClick.current) return; if (archiveMode) reveal(row.id); else go("codex-task/" + encodeURIComponent(row.id)); }}
               >
                 <span className="row-title">
                   <span className="logo">
@@ -139,33 +174,42 @@ export function Projects({
                     <strong className="truncate block">
                       {row.agentNickname || row.title || row.id}
                     </strong>
-                    <code className="truncate block">
-                      {row.projectPath || "—"}
+                    <code className="project-location truncate block" title={row.projectPath}>
+                      <bdi dir="ltr">{row.projectPath || "—"}</bdi>
                     </code>
                   </span>
                   {row.parentThreadId && <small>{t("子智能体", "Sub-agent")}</small>}
-                  <Badge state={state}>{label(t)[state]}</Badge>
+
                 </span>
                 <span className="row-foot">
                   <span>
-                    {row.stored
+                    {archiveMode ? t("已归档", "Archived") : row.stored
                       ? t("已保存", "Saved")
                       : t("活动线程", "Loaded thread")}
                   </span>
                   <code>{row.id.slice(-8)}</code>
-                  <Icon name="next" size={16} />
+                  {!archiveMode && <Badge state={state}>{label(t)[state]}</Badge>}
                 </span>
               </button>
+              {(archiveMode || server.capabilities.taskWrite) && <button type="button" className="session-more"
+                aria-label={t("更多操作", "Actions")} aria-haspopup="dialog" disabled={!!archiving}
+                onClick={() => reveal(row.id)}><Icon name="more" size={18} /></button>}
               </div>
             );
           })}
         </section>
       ))}
-      {[active, saved].map(
+      {isActive && selected && <SessionActions key={selected.id} t={t}
+        title={selected.agentNickname || selected.title || selected.id} subtitle={selected.projectPath || "—"}
+        close={() => reveal("")} actions={!server.capabilities.taskWrite ? [] : archiveMode ? [
+          { icon:"restore", label:t("恢复", "Restore"), run:() => void manage(selected.id, "restore") },
+          { icon:"trash", label:t("删除", "Delete"), confirm:t("永久删除这条 Codex 会话？此操作无法撤销。", "Permanently delete this Codex session?"), run:() => void manage(selected.id, "delete") },
+        ] : [{ icon:"archive", label:t("归档", "Archive"), run:() => void archive(selected.id) }]} />}
+      {(archiveMode ? [library] : [active, saved]).map(
         (source, i) =>
           source.failed && (
             <button className="notice" key={i} onClick={source.load}>
-              {i
+              {archiveMode || i
                 ? t("目录加载失败", "Catalog unavailable")
                 : t("活动列表失败", "Active list unavailable")}{" "}
               · {t("重试", "Retry")}

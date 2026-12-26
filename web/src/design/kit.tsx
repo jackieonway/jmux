@@ -1,5 +1,13 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 const paths = {
+  claude: "M12 2v20M2 12h20M7 3.34l10 17.32M3.34 7l17.32 10M3.34 17L20.66 7M7 20.66L17 3.34",
+  more: "M12 5h.01M12 12h.01M12 19h.01",
+  archive: "M4 9v11h16V9M3 4h18v5H3zM9 13h6",
+  restore: "M4 11V5h6M4 11l4-4a8 8 0 1 1 0 11",
+  pause: "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M10 9.5v5m4-5v5",
+  resume: "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M10 8.5l5.5 3.5-5.5 3.5z",
+  edit: "M3 21l1-6L15 4a3.5 3.5 0 0 1 5 5L9 20zM13 6l5 5",
+  trash: "M4 6h16M9 3h6M6 6l1 14h10l1-14m-8 4v6m4-6v6",
   folder: "M3 6h7l2 2h9v11H3z",
   terminal: "M3 4h18v16H3z M7 9l3 3-3 3m6 0h4",
   code: "M4 4h16v16H4z M10 9l-3 3 3 3m4-6 3 3-3 3",

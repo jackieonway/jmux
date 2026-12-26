@@ -1,3 +1,4 @@
+import { Segments } from "../design/sessionControls";
 import { TerminalPane } from "../features/Terminal";
 import { useRef, useEffect, useState } from "react";
 import { Timeline, transcript, type Turn } from "../features/Timeline";
@@ -102,13 +103,11 @@ export function Session({
         <h1 className="truncate flex-1">
           {s?.title || t("共享会话", "Shared session")}
         </h1>
-        {s && !terminalOnly && <button onClick={() => toggle(!screen)}>
-          {screen ? t("对话", "Chat") : t("终端", "Terminal")}
-        </button>}
       </header>
-      <small className="px-5">
-        {s?.provider} · {t("只读镜像", "Read-only mirror")}
-      </small>
+      {s && !terminalOnly && <div className="detail-modes"><Segments label={t("会话视图", "Session view")}
+        options={[t("对话", "Chat"), t("终端", "Terminal")]}
+        selected={screen ? 1 : 0} select={index => toggle(index === 1)} /></div>}
+      <small className="session-readonly">{s?.provider} · {t("只读镜像", "Read-only mirror")}</small>
       {!data && !error && <p role="status">{t("正在核对终端…", "Checking terminal…")}</p>}
       {s?.pendingPrompt && (
         <p className="pending">

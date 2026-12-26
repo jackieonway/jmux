@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Panel } from "../design/kit";
 import type { Overlay } from "./Tools";
 import type { Translate } from "../app/shell";
-import { binding, headers, type View } from "../transport/task";
+import { binding, headers, mutate, type View } from "../transport/task";
 import type { Server } from "../transport/read";
 type Option = { label: string; description?: string };
 type Question = {
@@ -158,6 +158,7 @@ export function Prompts({
   menu,
   t,
   canAnswer,
+  canSend,
 }: {
   view: View;
   server: Server;
@@ -165,10 +166,14 @@ export function Prompts({
   menu: Overlay;
   t: Translate;
   canAnswer: () => boolean;
+  canSend: boolean;
 }) {
   const prompts = (view.prompts as Prompt[]).filter(
     (p) => typeof p.token === "string" && /^[\w-]+$/.test(p.token),
   );
+  const asyncQuestion = view.asyncQuestion as Prompt | undefined;
+  if (asyncQuestion && !prompts.length) prompts.push(asyncQuestion);
+  const permitted = (p: Prompt) => p === asyncQuestion ? canSend : !!server.capabilities.approval;
   const open = menu.panel === "approval";
   const [target, bind] = useState("");
   const sent = useRef(new Set<string>());
@@ -205,7 +210,7 @@ export function Prompts({
   async function reply(p: Prompt, answer: unknown) {
     if (
       !canAnswer() ||
-      !server.capabilities.approval ||
+      !permitted(p) ||
       !live ||
       document.hidden ||
       target !== version ||
@@ -215,6 +220,18 @@ export function Prompts({
     sent.current.add(p.token);
     report(t("等待服务确认", "Awaiting confirmation"));
     try {
+      if (p === asyncQuestion) {
+        const replies = p.questions!.map(q => ({
+          question: q.question,
+          answer: (answer as Record<string, string>)[q.id],
+        }));
+        const text = `<send_user_message_question_reply>
+${JSON.stringify(replies)}
+</send_user_message_question_reply>`;
+        await mutate(server, view, false, text, controller.signal);
+        report(t("已受理，等待同步", "Accepted · awaiting sync"));
+        return;
+      }
       const response = await fetch(
         `/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/prompts/${encodeURIComponent(p.token)}`,
         {
@@ -266,7 +283,7 @@ export function Prompts({
               p={p}
               view={view}
               enabled={
-                !!server.capabilities.approval &&
+                permitted(p) &&
                 live &&
                 !sent.current.has(p.token)
               }

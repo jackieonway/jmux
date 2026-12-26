@@ -30,6 +30,7 @@ export type View = {
   activeTurnId: string | null;
   lastStoredTurnId: string | null;
   prompts: unknown[];
+  asyncQuestion?: unknown;
   interruption: string | null;
   actions: string[];
 };

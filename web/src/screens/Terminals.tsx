@@ -1,10 +1,13 @@
+import { terminalLimitMessage } from "../features/terminalSources";
 import { headers } from "../transport/task";
 import type { Server } from "../transport/read";
 import { useRef, useState, useEffect } from "react";
+import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { terminalPath, terminalSource, type TerminalRow } from "../features/terminalSources";
 import type { Translate } from "../app/shell";
+const rowKey = (row: TerminalRow) => `${row.kind}/${encodeURIComponent(row.id)}:${JSON.stringify(row.generation ?? null)}`;
 export function Terminals({
   t,
   go,
@@ -24,6 +27,7 @@ export function Terminals({
     [busy, loading] = useState(true),
     [unavailable, missing] = useState(false),
     [refresh, update] = useState(0);
+  const [capacity,setCapacity] = useState<{active:number;limit:number}>();
   const [open, expand] = useState("");
   const gesture = useRef<{
     x: number;
@@ -45,7 +49,7 @@ export function Terminals({
         terminalSource(false, signal),
         owned
           ? terminalSource(true, signal)
-          : Promise.resolve({ sessions: [] }),
+          : Promise.resolve({ sessions: [], capacity: undefined }),
       ]);
       if (signal.aborted) return;
       const ok = a.status === "fulfilled";
@@ -54,7 +58,7 @@ export function Terminals({
         save(a.value.sessions);
         missing(a.value.unavailable);
       }
-      if (good) keep(b.value.sessions);
+      if (good) { keep(b.value.sessions); setCapacity(b.value.capacity); }
       fail(!ok || !good);
       loading(false);
       running = false;
@@ -71,17 +75,21 @@ export function Terminals({
   const [saving, setSaving] = useState(false);
   const [archiveError, setArchiveError] = useState(false);
   const all = [...shared,...dedicated];
-  const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode),t);
-  async function archive(row:TerminalRow) {
-    if (saving) return;
-    setSaving(true); setArchiveError(false);
+  const [provider, chooseProvider] = useState("all");
+  const [kind, chooseKind] = useState("all");
+  const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (provider === "all" || row.provider === provider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
+  const selected = visible.find(row => rowKey(row) === open);
+  const canArchive = (row: TerminalRow) => row.provider === "claude" && !!server.capabilities.preferences;
+  async function archive(row:TerminalRow, deleting = false) {
+    if (saving || !canArchive(row)) return;
+    expand(""); setSaving(true); setArchiveError(false);
     const archived = !row.archived;
     try {
       const response=await fetch("/api/jmux/claude/archive",{method:"PUT",headers:headers(server),signal:AbortSignal.timeout(10000),
-        body:JSON.stringify({kind:row.kind,id:row.id,generation:row.generation,archived})});
+        body:JSON.stringify({kind:row.kind,id:row.id,generation:row.generation,archived,delete:deleting})});
       if (!response.ok || (await response.json()).archived !== archived) throw Error();
       const change=row.kind === "session" ? save : keep;
-      change(old => old.map(v => v.id === row.id ? {...v,archived} : v));
+      change(old => old.flatMap(v => rowKey(v) !== rowKey(row) ? [v] : deleting || v.archiveOnly ? [] : [{...v,archived}]));
       expand(""); update(n=>n+1);
     } catch { setArchiveError(true); } finally { setSaving(false); }
   }
@@ -95,7 +103,7 @@ export function Terminals({
           <Icon name="terminal" />
         </span>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate">JMux / {t("终端", "Terminals")}</h1>
+          <h1 className="truncate">{t("终端", "Terminals")}</h1>
           <div className="scope-label">
             ●{" "}
             {error
@@ -110,6 +118,7 @@ export function Terminals({
           {t("新建", "New")}
         </button>
       </header>
+      {capacity && capacity.active>=capacity.limit && <p role="alert" className="px-4">{terminalLimitMessage(t,capacity)}</p>}
       <div
         className="terminal-list"
         onTouchStart={(e) => {
@@ -134,21 +143,18 @@ export function Terminals({
             y = e.changedTouches[0].clientY - g.y;
           if (Math.max(Math.abs(x), Math.abs(y)) < 10) return;
           suppress.current = performance.now() + 350;
-          if (g.key && -x > 42 && -x > Math.abs(y) * 1.5) expand(g.key);
+          if (g.key && -x > 42 && -x > Math.abs(y) * 1.5) { suppress.current = 0; expand(g.key); }
           else {
             expand("");
             if (g.top && y > 74 && y > Math.abs(x) * 1.5) reload();
           }
         }}
         onClickCapture={(e) => {
-          const target = e.target as HTMLElement;
           if (
-            (performance.now() < suppress.current && e.detail !== 0) ||
-            (open && !target.closest("[data-action]"))
+            (performance.now() < suppress.current && e.detail !== 0)
           ) {
             e.preventDefault();
             e.stopPropagation();
-            if (performance.now() >= suppress.current) expand("");
           }
         }}
       >
@@ -160,13 +166,21 @@ export function Terminals({
         {unavailable && (
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
+        <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />
         {controls}
+        <div className="provider-filters" role="group" aria-label={t("提供方", "Provider")}>
+          {[["all",t("所有提供方", "All providers")],["claude","Claude"],["codex","Codex"]].map(([id, name]) =>
+            <button type="button" key={id} aria-pressed={provider === id} onClick={() => chooseProvider(id)}>{name}</button>)}
+          <select aria-label={t("终端类型", "Terminal type")} value={kind} onChange={event => chooseKind(event.target.value)}>
+            <option value="all">{t("所有类型", "All types")}</option>
+            <option value="dedicated">{t("专用终端", "Dedicated")}</option>
+            <option value="session">{t("只读镜像", "Read-only mirror")}</option>
+          </select>
+        </div>
+        {saving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
         {archiveError && <p role="alert">{t("归档状态更新失败，请刷新重试。", "Archive failed. Refresh and retry.")}</p>}
-        {(archiveMode || all.some(row=>row.archived)) && <button className="archive-switch" onClick={()=>{setArchiveMode(!archiveMode);expand("");}}>{archiveMode ? t("返回未归档", "Back to active") : t("已归档", "Archived") + ` (${all.filter(row=>row.archived).length})`}</button>}
-        <div className="scope">
-          <span>
-            {t("已加载范围 · 左滑查看操作", "Loaded only · Swipe for actions")}
-          </span>
+        <div className="scope terminal-scope">
+          <span>{archiveMode ? t("归档记录", "Archive records") : t("已加载终端", "Loaded terminals")}</span>
           <button
             aria-label={t("刷新", "Refresh")}
             disabled={busy}
@@ -182,36 +196,15 @@ export function Terminals({
         </div>
         {!visible.length && !busy && !error && (
           <p className="sub text-center">
-            {t("没有匹配的终端", "No matching terminals")}
+            {archiveMode ? t("没有匹配的已归档终端", "No matching archived terminals") : t("没有匹配的终端", "No matching terminals")}
           </p>
         )}
         {visible.map((row) => {
-          const key = row.kind + "/" + encodeURIComponent(row.id),
-            mirror = row.kind === "session",
-            canArchive = row.provider === "claude" && !!server.capabilities.preferences,
-            state = status(row.status);
+          const key = rowKey(row), mirror = row.kind === "session", state = status(row.status);
           return (
-            <article
-              className="swipe"
-              key={key}
-              data-key={key}
-              data-open={open === key}
-              data-archive={canArchive}
-            >
-              {open === key && (
-                <button
-                  data-action
-                  className="action"
-                  onClick={() =>
-                    go(mirror ? "terminal/" + encodeURIComponent(row.id) : key)
-                  }
-                >
-                  {mirror ? t("查看镜像", "Mirror") : t("详情", "Details")}
-                </button>
-              )}
-              {open === key && canArchive && <button data-action className="action archive" disabled={saving} onClick={() => void archive(row)}>{archiveMode ? t("取消归档","Unarchive") : t("归档","Archive")}</button>}
+            <article className={`terminal-session ${archiveMode ? "swipe-compact" : ""}`} key={key} data-key={key}>
               <div className="card" data-tone={state}>
-                <button className="enter" onClick={() => go(terminalPath(row))}>
+                <button className="enter" onClick={() => archiveMode ? expand(key) : go(terminalPath(row))}>
                   <span className="row-title">
                     <span className="logo" data-provider={row.provider}>
                       <Icon
@@ -226,32 +219,36 @@ export function Terminals({
                         {row.projectPath || row.provider} {row.branch}
                       </code>
                     </span>
-                    <Badge state={state}>{label(t)[state]}</Badge>
+                    {archiveMode && <span className="archive-kind" title={mirror ? t("只读镜像", "Read-only") : t("专用终端", "Dedicated")}>{mirror ? t("镜像", "Mirror") : t("专用", "Dedicated")}</span>}
                   </span>
-                  <span className="row-foot">
+                  {!archiveMode && <span className="row-foot">
                     <span>
                       {row.provider} ·{" "}
                       {mirror
                         ? t("只读镜像", "Read-only")
                         : t("专用终端", "Dedicated")}
                     </span>
-                    <Icon name="next" size={16} />
-                  </span>
+                    <Badge state={state}>{label(t)[state]}</Badge>
+                  </span>}
                 </button>
-                <button
-                  data-action
-                  aria-label={t("更多操作", "Actions")}
-                  aria-expanded={open === key}
-                  className="more"
-                  onClick={() => expand(open === key ? "" : key)}
-                >
-                  •••
+                <button type="button" className="session-more" aria-haspopup="dialog"
+                  aria-label={t("更多操作", "Actions")} disabled={saving} onClick={() => expand(key)}>
+                  <Icon name="more" size={18} />
                 </button>
               </div>
             </article>
           );
         })}
       </div>
+      {active && selected && <SessionActions key={rowKey(selected)} t={t} title={selected.title || selected.alias || selected.id}
+        subtitle={[selected.provider, selected.archiveOnly ? t("已离线", "Offline") : selected.kind === "session" ? t("只读镜像", "Read-only mirror") : t("专用终端", "Dedicated terminal"), selected.projectPath].filter(Boolean).join(" · ")}
+        close={() => expand("")} actions={archiveMode ? canArchive(selected) ? [
+          { icon:"restore", label:t("恢复", "Restore"), run:() => void archive(selected) },
+          { icon:"trash", label:t("删除归档记录", "Delete archive record"), confirm:t("只移除 JMux 中的归档记录，不会终止终端或删除原始聊天文件。", "Only the JMux archive entry will be removed; the terminal and transcript will be kept."), run:() => void archive(selected, true) },
+        ] : [] : [
+          { icon:"terminal", label:selected.kind === "session" ? t("查看镜像", "Mirror") : t("打开终端", "Open terminal"), run:() => { expand(""); go(terminalPath(selected, true)); } },
+          ...(canArchive(selected) ? [{ icon:"archive" as const, label:t("归档", "Archive"), run:() => void archive(selected) }] : []),
+        ]} />}
     </>
   );
 }

@@ -1,6 +1,10 @@
+import {HtmlPreview,PdfPreview} from "./RichPreview";
+import {Download, FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
+import { inInstalledWindow } from "../app/displayMode";
+import { createPortal } from "react-dom";
 import { useEffect, useState, useRef } from "react";
 import { Panel, Icon } from "../design/kit";
-import { validFiles, validSkills, type Extras } from "./input";
+import { validFiles, type Extras } from "./input";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
 import type { Server } from "../transport/read";
@@ -10,9 +14,14 @@ export type Overlay = {
   open: (key: string) => void;
   back: () => void;
 };
+export type ToolView = Pick<View, "id"|"cwd"|"attachment"|"activeTurnId"|"lastStoredTurnId"> & {
+  claudeBase?:string;
+  objective?:string;
+  execute?:(command:string, objective?:string)=>Promise<void>;
+};
 type Skill = { name: string; id: string; scope: string; description?: string };
-export type Model = { model: string; efforts: string[]; default?: boolean; defaultEffort?: string; description?: string };
-export type ModelOptions = { models: Model[]; currentModel?: string; currentEffort?: string };
+export type Model = { model: string; gatewayModel?: string; displayName?: string; efforts: string[]; default?: boolean; defaultEffort?: string; description?: string };
+export type ModelOptions = { loading?: boolean; models: Model[]; currentModel?: string; currentEffort?: string };
 type FileRow = { name: string; kind: string };
 function Thumbnail({ file }: { file: File }) {
   const [src, set] = useState("");
@@ -72,18 +81,23 @@ export function Selection({
 }
 export async function resource(
   url: string,
-  v: View,
+  v: ToolView,
   signal: AbortSignal,
   body?: object,
 ) {
-  const res = await fetch(
-    "/api/jmux/codex-tasks/" + encodeURIComponent(v.id) + "/" + url,
+  const base = v.claudeBase ?? "/api/jmux/codex-tasks/" + encodeURIComponent(v.id);
+  if (v.claudeBase && (url === "files" || url === "file")) {
+    const params = body as {directory?:string;path?:string;page?:number};
+    body = {expectedRoot:v.cwd,path:params.path ?? params.directory,page:params.page,kind:url === "file" ? "file" : undefined};
+    url = "files";
+  }
+  const res = await fetch(base + "/" + url,
     {
       signal,
       redirect: "error",
       cache: "no-store",
       headers: {
-        "X-JMux-View": v.attachment,
+        ...(v.claudeBase ? {} : {"X-JMux-View": v.attachment}),
         "Content-Type": "application/json",
       },
       ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
@@ -101,7 +115,7 @@ function Files({
   t,
   insert,
 }: {
-  view: View;
+  view: ToolView;
   t: Translate;
   insert: (ref: string) => void;
 }) {
@@ -109,8 +123,8 @@ function Files({
     [page, set] = useState(0),
     [result, show] = useState<{ entries: FileRow[]; hasMore: boolean }>(),
     [error, fail] = useState(false),
-    [preview, setPreview] = useState<{path: string; content: string}>(),
-    [previewError, setPreviewError] = useState(false);
+    [path, setPath] = useState("");
+  const {image,content,failed,pdf,size,unavailable} = usePreview(view,path);
   useEffect(() => {
     const c = new AbortController();
     fail(false);
@@ -132,19 +146,20 @@ function Files({
     dir(path);
     set(0);
   }
-  async function openFile(path: string) {
-    setPreviewError(false); setPreview(undefined);
-    try {
-      const result = await resource("file", view, new AbortController().signal, {attachment:view.attachment, expectedRoot:view.cwd, path});
-      if (typeof result.content !== "string") throw Error();
-      setPreview({path, content:result.content});
-    } catch { setPreviewError(true); }
-  }
   return (
     <>
-      {preview && <section className="file-preview"><strong>{preview.path}</strong><button type="button" onClick={() => setPreview(undefined)}>{t("返回目录", "Back to files")}</button><button type="button" onClick={() => insert("@" + preview.path + " ")}>{t("插入引用", "Insert reference")}</button><pre>{preview.content}</pre></section>}
-      {previewError && <p role="alert">{t("文件不可预览：仅支持 1 MiB 以内的文本文件。", "Preview unavailable: text files up to 1 MiB only.")}</p>}
-      {!preview && <>
+      {path ? <section className="file-preview">
+        <strong>{path}</strong>
+        <div className="file-actions">
+          <button type="button" onClick={() => setPath("")}>{t("返回目录", "Back to files")}</button>
+          <button type="button" onClick={() => insert("@" + path + " ")}>{t("插入引用", "Insert reference")}</button>
+        </div>
+        <FileDownloads view={view} path={path} t={t} size={size}/>
+        {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
+          : unavailable ? <p>{/\.apk$/i.test(path) ? t("Android 安装包，不支持在线预览。", "Android package. Preview unavailable.") : t("无法预览，仅支持 5 MiB 以内的文本、图片和 PDF。", "Preview supports text, images and PDF up to 5 MiB.")}</p>
+          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} t={t} name={path.split('/').pop()!}/>
+          : content !== undefined ? <pre>{content}</pre> : t("加载中…","Loading…")}
+      </section> : <>
       <button
         disabled={directory === "/"}
         onClick={() => move(directory.split("/").slice(0, -1).join("/") || "/")}
@@ -163,6 +178,7 @@ function Files({
       {result?.entries
         .filter(
           (e) =>
+            (e.name !== ".env" || directory === view.cwd || directory.startsWith(view.cwd + "/") || view.cwd === "/") &&
             ["directory", "file"].includes(e.kind) &&
             e.name &&
             !/[\x00-\x1f\\/:]/.test(e.name) &&
@@ -171,16 +187,17 @@ function Files({
         .map((e) => {
           const path = directory === "/" ? `/${e.name}` : `${directory}/${e.name}`;
           return (
-            <button
-              className="file"
-              key={e.name}
+            <div className="file-row" key={e.name}>
+            <button type="button" className="file"
               onClick={() =>
-                e.kind === "directory" ? move(path) : void openFile(path)
+                e.kind === "directory" ? move(path) : setPath(path)
               }
             >
               {e.name}
               {e.kind === "directory" ? "/" : ""}
             </button>
+            {e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/")) && <Download view={view} path={path} t={t}/>}
+            </div>
           );
         })}
       {page > 0 && (
@@ -199,116 +216,104 @@ function Options({
   extra,
   change,
   server,
-  initialTab = "model",
   initialCommand,
+  paletteClose,
+  openCommand,
 }: {
-  view: View;
+  view: ToolView;
   t: Translate;
   extra: Extras;
   change: (v: Extras) => void;
   server: Server;
-  initialTab?: "model" | "skills" | "commands";
   initialCommand?: string;
+  paletteClose?: () => void;
+  openCommand?: (command:string) => void;
 }) {
-  const [tab, setTab] = useState<"model" | "skills" | "commands">(initialTab);
-  const [objective, setObjective] = useState("");
+  const [tab, setTab] = useState<"skills" | "commands">("skills");
+  const [query, search] = useState("");
+  const [objective, setObjective] = useState(view.objective || "");
   const [objectiveCursor, setObjectiveCursor] = useState(0);
   const objectiveEditor = useRef<HTMLTextAreaElement>(null);
   const [commandState, setCommandState] = useState("");
   const [commandLocked, setCommandLocked] = useState(false);
   const [createdThread, setCreatedThread] = useState("");
-  const [skills, save] = useState<Skill[]>([]),
-    [models, load] = useState<Model[]>([]),
-    [error, fail] = useState(false);
+  const [goalSaved, setGoalSaved] = useState(false);
+  const [skills, save] = useState<Skill[]>([]), [error, fail] = useState(false);
   useEffect(() => {
+    if (!paletteClose) return;
     const c = new AbortController();
     const bad = () => {
       if (!c.signal.aborted) fail(true);
     };
     resource("skills", view, c.signal)
-      .then((r) => save(r.skills ?? []))
-      .catch(bad);
-    resource("models", view, c.signal)
-      .then((r) => load(r.models ?? []))
+      .then((r) => save((r.skills ?? []).filter((s:Skill) => !view.claudeBase || /^[\w.:-]+$/.test(s.name))))
       .catch(bad);
     return () => c.abort();
-  }, [view.attachment, view.cwd]);
+  }, [view.attachment, view.cwd, !!paletteClose]);
+  const matching = (...parts:(string | undefined)[]) => parts.some(s => s?.toLowerCase().includes(query.trim().toLowerCase()));
+  const commands = [
+    ...(view.claudeBase ? [] : [["clear",t("在当前工作目录新建空白会话，不删除原会话。", "Start a fresh thread in this directory without deleting the original.")]]),
+    ["compact",t("压缩当前会话历史，释放上下文空间。", "Compress the current conversation to free context space.")],
+    ["review",t("审查当前工作区未提交的改动。", "Review uncommitted workspace changes.")],
+    ...(view.claudeBase ? [["model",t("选择模型", "Choose model")],["effort",t("调整思考强度", "Adjust effort")],["cost",t("查看用量", "Usage")],["help",t("查看帮助", "Help")]] : []),
+    ["goal",t("为当前会话设置持续目标。", "Set a persistent objective for this thread.")],
+  ];
+  if (paletteClose) {
+    const filteredSkills = skills.filter(s => matching(s.name, s.description));
+    const filteredCommands = commands.filter(([name,description]) => matching(name,description));
+    return <section className="command-palette" aria-label={t("技能与命令", "Skills and commands")}>
+      <div className="palette-head">
+        <button type="button" aria-pressed={tab === "skills"} onClick={() => setTab("skills")}>{t("技能", "Skills")} <b>{skills.length}</b></button>
+        <button type="button" aria-pressed={tab === "commands"} onClick={() => setTab("commands")}>{t("内置命令", "Commands")} <b>{commands.length}</b></button>
+        <button type="button" aria-label={t("关闭", "Close")} onClick={paletteClose}>×</button>
+      </div>
+      <label className="palette-search"><Icon name="search" size={16}/><input type="search" value={query} onChange={e => search(e.target.value)} placeholder={t("搜索技能或内置命令…", "Search skills or commands…")} aria-label={t("搜索技能或内置命令", "Search skills or commands")} /></label>
+      <div className="palette-results">
+        {tab === "skills" ? filteredSkills.map(s => {
+          const chosen = extra.skills || [], on = chosen.some(x => x.id === s.id);
+          return <button type="button" className="palette-row" key={s.id} aria-pressed={on} disabled={!on && chosen.length >= 8} onClick={() => change({skills:on ? chosen.filter(x => x.id !== s.id) : [...chosen,{id:s.id,name:s.name}]})}>
+            <strong>/{s.name}</strong><span>{on ? t("已选", "Selected") : s.scope === "user" ? t("全局", "Global") : s.scope === "project" ? t("项目", "Project") : s.scope}</span>{s.description && <small>{s.description}</small>}
+          </button>;
+        }) : filteredCommands.map(([name,description]) => <button type="button" className="palette-row" key={name} onClick={() => openCommand?.(name)}><strong>/{name}</strong><span>{t("内置", "Built-in")}</span><small>{description}</small></button>)}
+        {!(tab === "skills" ? filteredSkills.length : filteredCommands.length) && <p>{error ? t("选项加载失败", "Options unavailable") : t("没有匹配项", "No matches")}</p>}
+      </div>
+    </section>;
+  }
   return (
     <>
-      <h2>{t("模型、技能与命令", "Models, skills and commands")}</h2>
-      <nav className="option-tabs" aria-label={t("输入工具类别", "Tool category")}>
-        {([ ["model", t("模型", "Model")], ["skills", t("技能", "Skills")], ["commands", t("命令", "Commands")] ] as const).map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>)}
-      </nav>
-      {tab === "model" && <p>{t("选择下一条消息使用的模型与思考强度；发送后应用。运行中的任务不能切换。", "Select the model and reasoning effort for the next message. Changes apply on send and are unavailable during a turn.")}</p>}
-      {tab === "model" && <fieldset disabled={!!view.activeTurnId}>
-        <select
-          aria-label={t("模型", "Model")}
-          value={extra.model || ""}
-          onChange={(e) => change({ model: e.target.value, effort: "" })}
-        >
-          <option value="">{t("沿用当前模型", "Current model")}</option>
-          {models.map((m) => (
-            <option key={m.model}>{m.model}</option>
-          ))}
-        </select>
-        <select
-          value={extra.effort || ""}
-          aria-label={t("推理强度", "Reasoning")}
-          disabled={!extra.model}
-          onChange={(e) => change({ effort: e.target.value })}
-        >
-          <option value="">{t("默认强度", "Default effort")}{models.find(m => m.model === extra.model)?.defaultEffort ? ` · ${models.find(m => m.model === extra.model)?.defaultEffort}` : ""}</option>
-          {models
-            .find((m) => m.model === extra.model)
-            ?.efforts.map((e) => (
-              <option key={e}>{e}</option>
-            ))}
-        </select>
-      </fieldset>}
-      {tab === "model" && models.find(m => m.model === extra.model)?.description && <p>{models.find(m => m.model === extra.model)?.description}</p>}
-      {tab === "skills" && <p role="status">{t("选择本条消息需要的技能，最多八项。", "Select up to eight skills for this message.")} {t("已选择", "Selected")} {extra.skills?.length || 0}/8</p>}
-      {tab === "commands" && <p>{t("命令作用于当前会话；执行前请确认目标与影响。", "Commands affect this thread; check the target before running.")}</p>}
-      {error && (
-        <p role="alert">{t("部分选项不可用", "Some options unavailable")}</p>
-      )}
-      {tab === "skills" && skills.map((s) => {
-        const chosen = extra.skills ?? [],
-          on = chosen.some((x) => x.id === s.id);
-        return (
-          <label className="skill-option" data-selected={on} key={s.id}>
-            <input
-              type="checkbox"
-              checked={on}
-              disabled={!on && chosen.length >= 8}
-              onChange={() => {
-                const next = on
-                  ? chosen.filter((x) => x.id !== s.id)
-                  : [...chosen, { id: s.id, name: s.name }];
-                if (validSkills(next.map((x) => x.id)))
-                  change({ skills: next });
-              }}
-            />
-            <span><strong>{s.name}</strong> · {s.scope}{s.description && <small className="option-description">{s.description}</small>}</span>
-          </label>
-        );
-      })}
-      {tab === "commands" && <div className="command-list">
+      <div className={initialCommand === "goal" ? "goal-command" : undefined}>
+      <h2>{initialCommand === "goal" ? t("设置持续目标", "Set a persistent goal") : initialCommand ? `/${initialCommand}` : t("内置命令", "Built-in commands")}</h2>
+      <p className="sub">{initialCommand === "goal" ? t("目标保存到当前会话。建议写明要完成什么、如何判断完成，以及不能做什么。", "The goal is saved to this thread. Describe the outcome, completion criteria, and limits.") : t("命令作用于当前会话；执行前请确认目标与影响。", "Commands affect this thread; check the target before running.")}</p>
+      <div className="command-list">
         {(!initialCommand || initialCommand === "goal") && <>
-        <label>{t("目标模式 /goal", "Goal mode /goal")}<textarea ref={objectiveEditor} aria-label={t("目标内容", "Goal objective")} value={objective} onSelect={e => setObjectiveCursor(e.currentTarget.selectionStart)} onChange={e => {setObjective(e.target.value); setObjectiveCursor(e.target.selectionStart);}} placeholder={t("输入希望持续完成的目标", "Enter the objective")} /></label>
+        <label className="goal-command-field"><strong>{t("目标内容", "Goal objective")}</strong><textarea ref={objectiveEditor} aria-label={t("目标内容", "Goal objective")} rows={4} maxLength={4000} value={objective} onSelect={e => setObjectiveCursor(e.currentTarget.selectionStart)} onChange={e => {setGoalSaved(false);setCommandState("");setObjective(e.target.value);setObjectiveCursor(e.target.selectionStart);}} placeholder={t("例如：修复移动端输入栏遮挡，验证键盘弹出和收起，不更改消息发送协议。", "Example: Fix mobile composer overlap, verify opening and closing the keyboard, and leave message transport unchanged.")} /></label>
+        <small className="goal-count">{objective.length} / 4000</small>
         <Suggestions view={view} t={t} value={objective} cursor={objectiveCursor} pick={(start,end,item) => { const next = objective.slice(0,start) + item.value + objective.slice(end); setObjective(next); const pos = start + item.value.length; setObjectiveCursor(pos); requestAnimationFrame(() => { objectiveEditor.current?.focus(); objectiveEditor.current?.setSelectionRange(pos,pos); }); }} />
-        <button type="button" disabled={!objective.trim() || commandLocked} onClick={async () => {
+        <button type="button" className="primary goal-submit" disabled={!objective.trim() || commandLocked || goalSaved} onClick={async () => {
           setCommandLocked(true); setCommandState(t("提交中", "Submitting"));
           try {
+            if (view.execute) {
+              await view.execute("goal", objective.trim());
+              setGoalSaved(true); setCommandState(t("目标已设置：", "Goal set: ") + objective.trim()); return;
+            }
             const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:objective.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
             if (!response.ok) throw Error();
             const result = await response.json();
             if (!result.result?.goal) throw Error();
+            setGoalSaved(true);
             setCommandState(t("目标已设置：", "Goal set: ") + result.result.goal.objective);
             window.dispatchEvent(new Event("jmux:goal-changed"));
-          } catch { setCommandState(t("目标设置未确认，请检查会话或 Codex 版本。", "Goal was not confirmed; check the session or Codex version.")); }
+          } catch { setCommandState(t("目标设置未确认，请检查会话或客户端版本。", "Goal was not confirmed; check the session or client version.")); }
           finally { setCommandLocked(false); }
-        }}>{t("设置目标", "Set goal")}<small>{t("为当前会话设置持续目标。", "Set a persistent objective for this thread.")}</small></button></>}
-        {([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked} onClick={async () => {
+        }}>{commandLocked ? t("正在保存…", "Saving…") : goalSaved ? t("已保存", "Saved") : t("设置目标", "Set goal")}</button></>}
+        {view.execute && initialCommand && initialCommand !== "goal" && commands.filter(([key]) => key === initialCommand).map(([key,description]) =>
+          <button key={key} type="button" disabled={commandLocked} onClick={async()=>{
+            if (!confirm(`/${key} · ${description}`)) return;
+            setCommandLocked(true);
+            try { await view.execute!(key); setCommandState(t("已提交，请查看会话或终端。", "Submitted. Check the conversation or terminal.")); }
+            catch { setCommandState(t("命令未确认，请检查终端。", "Check terminal for command status.")); setCommandLocked(false); }
+          }}><strong>/{key}</strong><small>{description}</small></button>)}
+        {!view.claudeBase && ([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked} onClick={async () => {
           if (!confirm(label + "？\n" + description)) return;
           setCommandLocked(true); setCreatedThread("");
           setCommandState(t("提交中", "Submitting"));
@@ -323,7 +328,8 @@ function Options({
         }}><strong>{label}</strong><small>{description}</small></button>)}
         {commandState && <p role="status">{commandState}</p>}
         {createdThread && <a href={"/#/codex-task/" + encodeURIComponent(createdThread)}>{t("打开新会话", "Open new thread")}</a>}
-      </div>}
+      </div>
+      </div>
     </>
   );
 }
@@ -334,15 +340,26 @@ export function AttachmentPicker({ t, extra, change, disabled }: {
   disabled: boolean;
 }) {
   const [error, fail] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const direct = inInstalledWindow();
+  const fileLabel = t("添加文件", "Attach files");
   return (
     <>
-      <label className="native-file-picker">
-        <Icon name="plus" size={18} />
+      <div className={`native-file-picker${direct ? " native-file-direct" : ""}`}>
+        {direct ? <Icon name="plus" size={18} /> : <button type="button" disabled={disabled} aria-label={fileLabel} onClick={() => {
+          const file = input.current;
+          if (!file) return;
+          try { if (file.showPicker) file.showPicker(); else file.click(); }
+          catch { file.click(); }
+        }}><Icon name="plus" size={18} /></button>}
         <input
+          ref={input}
           type="file"
+          tabIndex={direct ? undefined : -1}
           multiple
           disabled={disabled}
-          aria-label={t("添加文件", "Attach files")}
+          aria-label={direct ? fileLabel : undefined}
+          aria-hidden={direct ? undefined : true}
           onChange={(e) => {
             const next = [...(extra.files ?? []), ...Array.from(e.currentTarget.files ?? [])];
             e.currentTarget.value = "";
@@ -351,7 +368,7 @@ export function AttachmentPicker({ t, extra, change, disabled }: {
             change({files: next});
           }}
         />
-      </label>
+      </div>
       {error && (
         <button type="button" role="alert" onClick={() => fail(false)}>
           {t("最多 4 个文件，每个 ≤10 MiB", "4 files, ≤10 MiB each")}
@@ -370,7 +387,7 @@ export function Tools({
   insert,
   disabled,
 }: {
-  view: View;
+  view: ToolView;
   t: Translate;
   extra: Extras;
   change: (v: Extras) => void;
@@ -380,13 +397,21 @@ export function Tools({
   disabled: boolean;
 }) {
   const files = menu.panel === "files";
+  const palette = menu.panel === "palette" ? document.getElementById("task-palette") : null;
+  useEffect(() => {
+    if (!palette) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); menu.back(); } };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [palette, menu.back]);
   const commandPanel = menu.panel === "commands" || !!menu.panel?.startsWith("commands:");
   return (
     <>
       <button
-        aria-label={t("模型与技能", "Model and skills")}
+        aria-label={t("技能与命令", "Skills and commands")}
+        aria-expanded={!!palette}
         disabled={disabled}
-        onClick={() => menu.open("options")}
+        onClick={() => palette ? menu.back() : menu.open("palette")}
       >
         /
       </button>
@@ -399,8 +424,9 @@ export function Tools({
           <Icon name="folder" size={18} />
         </button>
       )}
-      {(files || menu.panel === "options" || commandPanel) && (
-        <Panel label={t("输入工具", "Tools")} sheet close={menu.back}>
+      {palette && !disabled && createPortal(<Options t={t} view={view} extra={extra} change={change} server={server} paletteClose={menu.back} openCommand={command => menu.open(view.claudeBase && ["model","effort"].includes(command) ? "model-picker" : "commands:" + command)} />, palette)}
+      {(files || commandPanel) && (
+        <Panel label={files ? t("工作区", "Workspace") : t("内置命令", "Built-in commands")} sheet close={menu.back} className={commandPanel ? `command-detail${menu.panel === "commands:goal" ? " goal-dialog" : ""}` : undefined}>
           <div className="tools">
             {files && <h2>{t("工作区", "Workspace")}</h2>}
             <button className="done" onClick={menu.back}>
@@ -412,7 +438,7 @@ export function Tools({
                   <Files key={view.cwd} view={view} t={t} insert={insert} />
                 )
               ) : (
-                <Options t={t} view={view} extra={extra} change={change} server={server} initialTab={commandPanel ? "commands" : "model"} initialCommand={menu.panel?.startsWith("commands:") ? menu.panel.slice(9) : undefined} />
+                <Options t={t} view={view} extra={extra} change={change} server={server} initialCommand={menu.panel?.startsWith("commands:") ? menu.panel.slice(9) : undefined} />
               )}
             </fieldset>
           </div>

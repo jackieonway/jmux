@@ -1,3 +1,5 @@
+import { Suggestions } from "../features/Suggestions";
+import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
 import { useState, useEffect, useRef } from "react";
 import { Panel } from "../design/kit";
@@ -25,8 +27,10 @@ export function NewSession({
   const terminalOnly = terminalCwd !== undefined;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
-    if (created && !menu.panel)
-      go((created.kind === "codex" ? "codex-task/" : "dedicated/") + encodeURIComponent(created.id), true);
+    if (!created || menu.panel) return;
+    const id = encodeURIComponent(created.id);
+    if (created.kind === "codex") go("codex-task/" + id, true);
+    else go("dedicated/" + id + (form.cli === "codex" ? "/terminal" : ""), true);
   }, [created, menu.panel]);
   const allowed = !!server.capabilities.terminalWrite;
   const [form, edit] = useState({
@@ -38,19 +42,24 @@ export function NewSession({
     effort: "",
     prompt: "",
   });
-  const [models, setModels] = useState<{model: string; efforts: string[]; default?: boolean; defaultEffort?: string}[]>([]);
+  const task = form.cli === "codex" && !terminalOnly && !!server.capabilities.taskWrite;
+  const [launchError,setLaunchError] = useState("");
+  const [cursor,setCursor] = useState(0);
+  const promptInput = useRef<HTMLTextAreaElement>(null);
+  const [selectedSkills,setSelectedSkills] = useState<{id:string;name:string}[]>([]);
+  const [models, setModels] = useState<{model: string; displayName?: string; efforts: string[]; default?: boolean; defaultEffort?: string}[]>([]);
   const [modelError, setModelError] = useState(false);
   useEffect(() => {
     const c = new AbortController();
     setModels([]); setModelError(false);
     const url = form.cli === "codex" ? "/api/providers/models" : "/api/jmux/claude/models";
-    read<{models: {model?: string; value?: string; efforts?: string[]; default?: boolean; defaultEffort?: string}[]}>(url, c.signal)
-      .then(r => setModels((r.models || []).flatMap(m => { const model = m.model || m.value; return model ? [{model, efforts: m.efforts || ["low", "medium", "high", "xhigh", "max"], default: m.default, defaultEffort: m.defaultEffort}] : []; })))
+    read<{models: {model?: string; value?: string; displayName?: string; efforts?: string[]; default?: boolean; defaultEffort?: string}[]}>(url, c.signal)
+      .then(r => { if (c.signal.aborted) return; setModelError(!r.models?.length); setModels((r.models || []).flatMap(m => { const model = m.model || m.value; return model ? [{model, displayName: form.cli === "claude" ? m.displayName : undefined, efforts: m.efforts ?? (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : []), default: m.default ?? (model === "default"), defaultEffort: m.defaultEffort}] : []; })); })
       .catch(() => { if (!c.signal.aborted) setModelError(true); });
     return () => c.abort();
   }, [form.cli]);
   const [dirs, show] = useState<string[]>([]),
-    [state, set] = useState<"ready" | "busy" | "invalid" | "unknown">("ready");
+    [state, set] = useState<"ready" | "busy" | "invalid" | "exited" | "unknown">("ready");
   const locked = useRef(false),
     [life] = useState(() => new AbortController());
   useEffect(() => () => life.abort(), [life]);
@@ -59,33 +68,41 @@ export function NewSession({
   const [hidden, setHidden] = useState(false);
   const [dirPage, setDirPage] = useState(0);
   const [hasMore, setMore] = useState(false);
+  const [validated, setValidated] = useState("");
   const [retry, reload] = useState(0);
-  const cwd = form.cwd ?? (home || "~");
-  function move(cwd: string) { edit(form => ({...form, cwd})); setDirPage(0); }
+  const cwd = form.cwd ?? home;
+  const folderName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "";
+  const name = form.name.trim() || (/^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,63}$/u.test(folderName) && !/^company$/i.test(folderName) ? folderName : form.cli);
+  const missingGoal = task && form.prompt.trim()==="/goal";
+  useEffect(() => { setSelectedSkills([]); setLaunchError(""); }, [cwd,form.cli]);
+  const [browse, setBrowse] = useState("~");
+  const [query, search] = useState("");
+  const browsing = menu.panel === "directory";
+  const prefix = browsing ? browse : "~";
+  function move(path: string) { setBrowse(path); search(""); setDirPage(0); }
   useEffect(() => {
     if (!allowed) return;
     show([]); setMore(false); setDirState("loading");
     const c = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const params = new URLSearchParams({prefix:form.cwd ?? "~",page:String(dirPage),hidden:hidden ? "1" : "0"});
-        const {data} = await read<{data:{home:string;suggestions:string[];hasMore?:boolean}}>(
+        const params = new URLSearchParams({prefix,scope:"account",q:browsing ? query : "",page:String(dirPage),hidden:hidden ? "1" : "0"});
+        const {data} = await read<{data:{home:string;suggestions:string[];hasMore?:boolean;exact?:boolean}}>(
           `/api/providers/fs/dir-suggestions?${params}`, AbortSignal.any([c.signal,AbortSignal.timeout(8000)]));
         if (!Array.isArray(data?.suggestions) || typeof data.home !== "string") throw Error();
         if (c.signal.aborted) return;
-        setHome(data.home); show(data.suggestions); setMore(!!data.hasMore); setDirState("ready");
+        setHome(data.home); setValidated(data.exact === false ? "" : prefix); show(data.suggestions); setMore(!!data.hasMore); setDirState("ready");
       } catch { if (!c.signal.aborted) setDirState("error"); }
     }, 150);
     return () => {clearTimeout(timer); c.abort();};
-  }, [form.cwd, allowed, hidden, dirPage, retry]);
-  const absolute = cwd.startsWith("/") ? cwd : home && (
-    cwd === "~" ? home : `${home}/${cwd.replace(/^~\//, "")}`
-  );
+  }, [prefix, browsing, query, allowed, hidden, dirPage, retry]);
+  const absolute = browse.startsWith("/") ? browse : home && (browse === "~" ? home : `${home}/${browse.replace(/^~\//, "")}`);
   const current = absolute.replace(/\/+/g, "/").replace(/\/+$/, "");
-  const parent = cwd && current ? current.slice(0, current.lastIndexOf("/")) || "/" : undefined;
+  const parent = current ? current.slice(0, current.lastIndexOf("/")) || "/" : undefined;
   async function create() {
-    if (locked.current || !allowed) return;
+    if (locked.current || !allowed || !cwd) return;
     locked.current = true;
+    setLaunchError("");
     set("busy");
     menu.back();
     try {
@@ -96,11 +113,22 @@ export function NewSession({
         redirect: "error",
         body: JSON.stringify({
           ...form,
-          cwd,
+          name, cwd,
+          kind: task ? "codex" : "terminal",
+          skillIds: task ? selectedSkills.map(s=>s.id) : undefined,
           fullAccess: form.permission === "full",
           operationId: crypto.randomUUID(),
         }),
       });
+      if (r.status === 409 || r.status === 503) {
+        const reason = await r.json();
+        if (reason.code === "PTY_LIMIT_REACHED") setLaunchError(terminalLimitMessage(t,reason));
+        else if (reason.code === "CODEX_CLI_NOT_FOUND") setLaunchError(codexCliMissing(t));
+        else if (reason.code !== "CLAUDE_STARTUP_EXIT") throw Error();
+        locked.current=false;
+        set(reason.code === "CLAUDE_STARTUP_EXIT" ? "exited" : "ready");
+        return;
+      }
       if (r.status === 400 || r.status === 403) {
         locked.current = false;
         set("invalid");
@@ -119,14 +147,25 @@ export function NewSession({
       ? t("受限 · Codex 只读 / Claude 计划", "Restricted · read-only / plan")
       : form.permission === "full" ? t("完全访问 · 跳过沙箱与审批", "Full access · bypass sandbox and approvals") : t("CLI 默认权限", "CLI defaults");
   return (
-    <main className="p-4">
+    <main className="launch-workspace p-4">
+      {browsing && <Panel sheet className="workspace-browser" label={t("选择工作目录", "Choose working directory")} close={menu.back}>
+        <header><h2>{t("选择工作目录", "Choose working directory")}</h2><button type="button" aria-label={t("关闭", "Close")} onClick={menu.back}>×</button></header>
+        <label className="workspace-path"><span className="sr-only">{t("目录路径", "Directory path")}</span><input value={browse === "~" ? (home || "~") : browse} onChange={e => move(e.target.value)} autoComplete="off" spellCheck={false} /></label>
+        <label className="workspace-search"><Icon name="search" size={17} /><input type="search" aria-label={t("搜索子目录", "Search folders")} placeholder={t("搜索当前目录", "Search current directory")} value={query} onChange={e => {search(e.target.value);setDirPage(0);}} /></label>
+        <div className="workspace-nav"><button type="button" onClick={() => move("~")}>{t("主目录", "Home")}</button><button type="button" disabled={!parent} onClick={() => parent && move(parent)}>{t("上一级", "Parent")}</button><button type="button" aria-pressed={hidden} onClick={() => {setHidden(!hidden);setDirPage(0);}}>{t("隐藏目录", "Hidden folders")}</button></div>
+        <div className="workspace-results" aria-busy={dirState === "loading"}>
+          {dirState === "loading" ? <p role="status">{t("正在读取目录…", "Loading directories…")}</p> : dirState === "error" ? <button type="button" role="alert" onClick={() => reload(n=>n+1)}>{t("读取失败 · 重试", "Could not read directories · Retry")}</button> : dirs.length ? dirs.map(d => <button type="button" key={d} onClick={() => move(d)}><Icon name="folder" size={18}/><span>{d.split("/").at(-1)}</span><Icon name="next" size={16}/></button>) : <p>{t("没有匹配的子目录", "No matching subfolders")}</p>}
+        </div>
+        <div className="workspace-nav">{dirPage > 0 && <button type="button" onClick={() => setDirPage(dirPage-1)}>{t("上一页", "Previous")}</button>}{hasMore && <button type="button" onClick={() => setDirPage(dirPage+1)}>{t("下一页", "Next")}</button>}</div>
+        <button type="button" className="primary" disabled={!absolute || dirState !== "ready" || validated !== prefix} onClick={() => {edit(previous => ({...previous,cwd:absolute})); menu.back();}}>{t("使用此目录", "Use this directory")}</button>
+      </Panel>}
       {!allowed && (
         <p role="alert">{t("未启用终端控制", "Terminal control disabled")}</p>
       )}
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (allowed && !locked.current) {
+          if (allowed && cwd && !missingGoal && !locked.current) {
             set("ready");
             menu.open("create");
           }
@@ -140,7 +179,7 @@ export function NewSession({
             <h2>{t("新建独立 Codex 终端", "New standalone Codex terminal")}</h2>
             <p>{t("启动新的 Codex CLI，不会接管当前任务或发送对话内容。", "Starts a new Codex CLI without attaching to the task or sending its messages.")}</p>
           </> : <div role="group" aria-label={t("提供方", "Provider")}>
-            <h2>{t("提供方", "Provider")}</h2>
+            <h2>{t("选择提供方", "Select a provider")}</h2>
             <div className="providers">
               {["claude", "codex"].map((cli) => (
                 <button
@@ -161,60 +200,71 @@ export function NewSession({
           <label>
             {t("名称", "Name")}
             <input
-              required
+              required={!task}
               maxLength={64}
-              placeholder="project-01"
+              placeholder={task ? name : "project-01"}
               value={form.name}
               onChange={(e) => edit({ ...form, name: e.target.value })}
             />
           </label>
-          <label>
-            {t("工作目录", "Working directory")}
-            <input
-              required
-              list="dirs"
-              placeholder={home || "/home/user"}
-              value={cwd}
-              onChange={(e) => move(e.target.value)}
-            />
-          </label>
-          <div className="directory-picker">
-            <span>{t("选择目录", "Choose a directory")}</span>
-            <button type="button" onClick={() => move(home || "~")}>{t("主目录", "Home")}</button>
-            <button type="button" disabled={!parent} onClick={() => { if (parent) move(parent); }}>{t("上一级", "Parent")}</button>
-            <button type="button" aria-pressed={hidden} onClick={() => {setHidden(!hidden);setDirPage(0);}}>{hidden ? t("隐藏点目录", "Hide dot folders") : t("显示隐藏目录", "Show hidden")}</button>
-            {dirState === "loading" && <span role="status">{t("正在读取目录…", "Loading…")}</span>}
-            {dirState === "error" && <button type="button" onClick={() => reload(n=>n+1)}>{t("读取失败，请检查目录路径或点此重试", "Check the directory path or tap to retry")}</button>}
-            {dirState === "ready" && !dirs.length && <span>{t("没有匹配的子目录", "No matching subfolders")}</span>}
-            {dirs.map(d => <button type="button" key={d} onClick={() => move(d)}><Icon name="folder" size={16}/>{d.split("/").at(-1)}/</button>)}
-            {dirPage > 0 && <button type="button" onClick={() => setDirPage(dirPage-1)}>{t("上一页", "Previous")}</button>}
-            {hasMore && <button type="button" onClick={() => setDirPage(dirPage+1)}>{t("下一页", "Next")}</button>}
+          <div className="workspace-field">
+            <strong>{t("工作目录", "Working directory")}</strong>
+            <button type="button" aria-label={t("选择目录", "Choose a directory")} onClick={() => { move(cwd || "~"); menu.open("directory"); }}>
+              <Icon name="folder" size={18} /><span>{cwd || t("选择目录", "Choose a directory")}</span><Icon name="next" size={16} />
+            </button>
           </div>
-          <datalist id="dirs">
-            {dirs.map((d) => (
-              <option key={d} value={d} />
-            ))}
-          </datalist>
-          {!terminalOnly && <label>
-            {t("初始提示", "Initial prompt")}
-            <textarea
-              rows={3}
-              value={form.prompt}
-              onChange={(e) => edit({ ...form, prompt: e.target.value })}
-            />
-          </label>}
+          {!terminalOnly && <div className="initial-prompt">
+            <label>
+              {t("初始提示", "Initial prompt")}
+              <textarea
+                ref={promptInput}
+                maxLength={16000}
+                placeholder={t("$ 技能 · / 命令 · @ 文件", "$ skills · / commands · @ files")}
+                value={form.prompt}
+                onSelect={e=>setCursor(e.currentTarget.selectionStart)}
+                onChange={e=>{
+                  const prompt=e.target.value;
+                  edit({...form,prompt});
+                  setCursor(e.target.selectionStart);
+                  setSelectedSkills(old=>old.filter(s=>prompt.split(/\s+/).includes("$"+s.name)));
+                }}
+              />
+            </label>
+            {cwd && !menu.panel && <Suggestions
+              view={{id:"new",cwd}} initial={{cli:form.cli,server}}
+              value={form.prompt} cursor={cursor} t={t}
+              pick={(start,end,item)=>{
+                const before=form.prompt.slice(0,start);
+                let value=item.value;
+                if (item.directory) value="@"+item.value.slice(1).trimEnd().replace(/\/?$/, "/");
+                if (item.skill && form.cli==="claude" && !before.trim()) value="/"+item.skill.name+" ";
+                if (item.skill && task) {
+                  const skill=item.skill;
+                  setSelectedSkills(old=>[...old.filter(s=>s.name!==skill.name),skill]);
+                }
+                const pos=start+value.length;
+                edit({...form,prompt:before+value+form.prompt.slice(end)});
+                setCursor(pos);
+                requestAnimationFrame(()=>{
+                  promptInput.current?.focus({preventScroll:true});
+                  promptInput.current?.setSelectionRange(pos,pos);
+                });
+              }}/>}
+            {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
+          </div>}
           <label>
-            {t("模型", "Model")}
+            {t("模型", "Model")}{models.length > 0 && ` (${models.length})`}
             <select value={form.model} onChange={(e) => edit({ ...form, model: e.target.value, effort: "" })}>
               <option value="">{t("CLI 默认", "CLI default")}{models.find(m => m.default) ? ` · ${models.find(m => m.default)?.model}` : ""}</option>
-              {models.map(m => <option key={m.model} value={m.model}>{m.model}</option>)}
+              {models.map(m => <option key={m.model} value={m.model}>{m.displayName || m.model}</option>)}
             </select>
           </label>
           <label>
             {t("思考强度", "Reasoning effort")}
             <select value={form.effort} onChange={(e) => edit({ ...form, effort: e.target.value })}>
               <option value="">{t("默认强度", "Default effort")}</option>
-              {(models.find(m => m.model === form.model || (!form.model && m.default))?.efforts || (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : [])).map(e => <option key={e} value={e}>{e}</option>)}
+              {(models.find(m => m.model === form.model || (!form.model && m.default))?.efforts || (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : [])).map(e => <option key={e} value={e}>{e === "ultra" ? "Ultra" : e}</option>)}
+              {!models.find(m => m.model === form.model || (!form.model && m.default))?.efforts.includes("ultra") && <option disabled value="ultra">Ultra · {t("不支持", "Unavailable")}</option>}
             </select>
           </label>
           {modelError && <p role="status">{t("模型列表暂不可用，可使用 CLI 默认模型。", "Model list unavailable; CLI default remains available.")}</p>}
@@ -231,8 +281,9 @@ export function NewSession({
               <option value="full">{t("完全访问", "Full access")}</option>
             </select>
           </label>
-          <button className="primary">
-            {t("创建专用会话", "Create dedicated session")}
+          {launchError && <p role="alert">{launchError}</p>}
+          <button className="primary" disabled={!cwd || missingGoal}>
+            {task ? t("创建 Codex 任务","Create Codex task") : t("创建专用会话", "Create dedicated session")}
           </button>
         </fieldset>
       </form>
@@ -240,7 +291,7 @@ export function NewSession({
         <Panel close={menu.back} label={t("确认创建", "Confirm creation")}>
           <div className="fields">
             <h2>
-              {form.cli} · {form.name}
+              {form.cli} · {name}
             </h2>
             <p>
               {cwd} · {restricted} ·{" "}
@@ -248,8 +299,8 @@ export function NewSession({
             </p>
             <p>
               {t(
-                form.cli === "codex" && form.prompt.trim() ? "会创建 Codex 任务并发送初始提示。" : "会启动独立终端进程；断开不会结束进程。",
-                form.cli === "codex" && form.prompt.trim() ? "Creates a Codex task and sends the initial prompt." : "Starts a dedicated terminal process; disconnecting leaves it running.",
+                task ? form.prompt.trim() ? "会创建 Codex 任务并提交初始提示。" : "会创建空白 Codex 任务，等待你发送第一条消息。" : "会启动独立终端进程；断开不会结束进程。",
+                task ? form.prompt.trim() ? "Creates a Codex task and submits your prompt." : "Creates a blank Codex task without sending a message." : "Starts a dedicated terminal process; disconnecting leaves it running.",
               )}
             </p>
             {state === "ready" && (
@@ -269,6 +320,7 @@ export function NewSession({
           </div>
         </Panel>
       )}
+      {state === "exited" && <p role="alert">{t("Claude 启动后立即退出。请检查 JMux 服务使用的 Claude 登录状态、网关和网络连接后重试。", "Claude exited during startup. Check the JMux service’s Claude sign-in, gateway and network, then retry.")}</p>}
       {state === "invalid" && (
         <p role="alert">
           {t(
@@ -282,14 +334,14 @@ export function NewSession({
           {state === "busy"
             ? t("创建中", "Creating")
             : t(
-                form.cli === "codex" && form.prompt.trim() ? "结果未知，请先查看 Codex 任务列表。" : "结果未知，请先查看终端列表。",
-                form.cli === "codex" && form.prompt.trim() ? "Unknown result. Check Codex tasks first." : "Unknown result. Check terminal list first.",
+                task ? "结果未知，请先查看 Codex 任务列表。" : "结果未知，请先查看终端列表。",
+                task ? "Unknown result. Check Codex tasks first." : "Unknown result. Check terminal list first.",
               )}
         </p>
       )}
       {state === "unknown" && (
-        <button onClick={() => go(form.cli === "codex" && form.prompt.trim() ? "codex" : "list", true)}>
-          {form.cli === "codex" && form.prompt.trim() ? t("查看 Codex 任务列表", "Check Codex tasks") : t("查看终端列表", "Check terminal list")}
+        <button onClick={() => go(task ? "codex" : "list", true)}>
+          {task ? t("查看 Codex 任务列表", "Check Codex tasks") : t("查看终端列表", "Check terminal list")}
         </button>
       )}
     </main>

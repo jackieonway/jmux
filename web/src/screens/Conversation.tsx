@@ -1,3 +1,7 @@
+import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
+import { GoalBar } from "../features/GoalBar";
+import { ModelPicker } from "../features/ModelPicker";
+import { ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
 import { ReloadButton } from "./StartupNotice";
 import { KeyboardAssist } from "../features/KeyboardAssist";
 import { Prompts } from "../features/Prompts";
@@ -17,7 +21,7 @@ import {
 } from "../transport/task";
 import { Icon } from "../design/kit";
 import type { Translate } from "../app/shell";
-export type Draft = Extras & { text: string; target: string; unknown: boolean };
+export type Draft = Extras & { text: string; target: string; unknown: boolean; refs?: Reference[] };
 export function Conversation({
   id,
   t,
@@ -46,15 +50,13 @@ export function Conversation({
   useEffect(() => {
     if (!view) return;
     const c = new AbortController();
-    resource("models", view, c.signal).then(setModelOptions).catch(() => { if (!c.signal.aborted) setModelOptions(undefined); });
+    setModelOptions(prev => ({...prev, models:prev?.models ?? [], loading:true}));
+    resource("models", view, c.signal).then(result => {if(!c.signal.aborted) setModelOptions(result);}).catch(() => { if (!c.signal.aborted) setModelOptions(undefined); });
     return () => c.abort();
-  }, [view?.attachment]);
+  }, [view?.attachment, menu.panel === "model-picker"]);
   const [goal, setGoal] = useState<{objective:string; status:string; timeUsedSeconds:number} | null>(null);
   const [goalError, setGoalError] = useState("");
   const [goalBusy, setGoalBusy] = useState(false);
-  const [goalDraft, setGoalDraft] = useState<string | null>(null);
-  const [goalCursor, setGoalCursor] = useState(0);
-  const goalEditor = useRef<HTMLTextAreaElement>(null);
   const [cursor, setCursor] = useState(0);
   useEffect(() => {
     if (!view || phase !== "live" || view.status === "notLoaded") return;
@@ -173,6 +175,7 @@ export function Conversation({
     save({
       ...draft,
       ...part,
+      refs: part.refs ?? (part.text === undefined ? draft.refs : rebaseReferences(draft.text, part.text, draft.refs)),
       target:
         draft.text || draft.files?.length || draft.skills?.length || draft.model
           ? draft.target
@@ -218,7 +221,7 @@ export function Conversation({
         c.signal.aborted
       )
         throw new Rejected();
-      await mutate(server, view, stop, draft.text, c.signal, extra);
+      await mutate(server, view, stop, expandReferences(draft.text, draft.refs), c.signal, extra);
       if (c.signal.aborted) return;
       if (!stop && draft.model) {
         setModelNotice(t("模型切换请求已受理", "Model change accepted") + `: ${currentModel || t("未知", "unknown")} → ${draft.model}`);
@@ -257,8 +260,10 @@ export function Conversation({
         method:"POST",headers:headers(server),signal:AbortSignal.any([c.signal,AbortSignal.timeout(20000)]),
         body:JSON.stringify({attachment:view.attachment,expectedRoot:view.cwd,operationId:crypto.randomUUID()})
       });
-      if (!response.ok) throw Error();
       const target = await response.json();
+      if (target.code === "CODEX_CLI_NOT_FOUND") { setTerminalError(codexCliMissing(t)); return; }
+      if (target.code === "PTY_LIMIT_REACHED") { setTerminalError(terminalLimitMessage(t,target)); return; }
+      if (!response.ok) throw Error();
       if (!target.id || target.threadId !== id) throw Error();
       if (!c.signal.aborted) go(`dedicated/${encodeURIComponent(target.id)}/terminal`);
     } catch { if (!c.signal.aborted) setTerminalError(t("无法连接当前会话的终端，请刷新后重试。", "Could not attach to this thread. Refresh and retry.")); }
@@ -310,7 +315,8 @@ export function Conversation({
             live={live}
             menu={menu}
             server={server}
-            canAnswer={() => !lock.current && current.current === view}
+            canSend={!!allowed && !flight.current}
+            canAnswer={() => !lock.current && !flight.current && current.current === view}
           />
         )}
         {view?.activeFlags?.some(f => f === "waitingOnUserInput" || f === "waitingOnApproval") && !view.prompts?.length && <p role="status">{t("原客户端有待处理的提问或审批，请在原客户端处理。", "A question or approval is pending on the original client. Please respond there.")}</p>}
@@ -365,39 +371,40 @@ export function Conversation({
           </small>
         )}
         {modelNotice && <p className="model-notice" role="status">{modelNotice}</p>}
-        {view && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} onClick={() => menu.open("options")}>
+        {view && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} aria-expanded={menu.panel === "model-picker"} onClick={() => menu.panel === "model-picker" ? menu.back() : menu.open("model-picker")}>
           <span>{t("模型", "Model")} · {shownModel || t("未知", "Unknown")}{!modelOptions?.currentModel && !draft.model && currentModel ? t("（默认）", " (default)") : ""}</span>
           <span>{t("思考强度", "Reasoning")} · {shownEffort || t("未知", "Unknown")}</span>
-          {draft.model && <small>{t("发送后生效", "Applies on send")}</small>}
+          {draft.model && <small>{running ? t("本轮不切换 · 下一轮生效", "Applies on the next turn") : t("发送后生效", "Applies on send")}</small>}
         </button>}
-        {goal && <div className="goal-bar" role="status">
-          <span className="goal-text" title={goal.objective}>{({active:t("进行中的目标", "Active goal"), paused:t("已暂停的目标", "Paused goal"), blocked:t("受阻的目标", "Blocked goal"), usageLimited:t("额度受限的目标", "Usage-limited goal"), budgetLimited:t("预算受限的目标", "Budget-limited goal"), complete:t("已完成的目标", "Completed goal")} as Record<string,string>)[goal.status] || goal.status} · {goal.objective}</span>
-          <small>{Math.floor(goal.timeUsedSeconds / 3600)}h {Math.floor(goal.timeUsedSeconds % 3600 / 60)}m {goal.timeUsedSeconds % 60}s</small>
-          <button type="button" disabled={goalBusy} onClick={() => void changeGoal(goal.status === "paused" ? "goal_resume" : "goal_pause")}>{goal.status === "paused" ? t("继续", "Resume") : t("暂停", "Pause")}</button>
-          <button type="button" disabled={goalBusy} onClick={() => { setGoalDraft(goal.objective); setGoalCursor(goal.objective.length); }}>{t("修改", "Edit")}</button>
-          <button type="button" disabled={goalBusy} onClick={() => { if (confirm(t("删除当前目标？", "Delete this goal?"))) void changeGoal("goal_delete"); }}>{t("删除", "Delete")}</button>
-        </div>}
-        {goalDraft !== null && view && <div className="goal-editor">
-          <label>{t("修改目标", "Edit goal")}<textarea ref={goalEditor} value={goalDraft} onSelect={e => setGoalCursor(e.currentTarget.selectionStart)} onChange={e => {setGoalDraft(e.target.value); setGoalCursor(e.target.selectionStart);}} /></label>
-          <Suggestions view={view} t={t} value={goalDraft} cursor={goalCursor} pick={(start,end,item) => {setGoalDraft(goalDraft.slice(0,start) + item.value + goalDraft.slice(end)); const pos=start+item.value.length; setGoalCursor(pos); requestAnimationFrame(() => {goalEditor.current?.focus(); goalEditor.current?.setSelectionRange(pos,pos);});}} />
-          <button type="button" disabled={goalBusy || !goalDraft.trim()} onClick={async () => { if (await changeGoal("goal", goalDraft)) setGoalDraft(null); }}>{t("保存目标", "Save goal")}</button>
-          <button type="button" disabled={goalBusy} onClick={() => setGoalDraft(null)}>{t("取消", "Cancel")}</button>
-        </div>}
+        {view && goal && <GoalBar goal={goal} view={view} t={t} goalBusy={goalBusy} changeGoal={changeGoal}/>}
         {goalError && <small role="alert">{goalError}</small>}
         <Selection t={t} extra={draft} change={change} disabled={frozen} />
         {view && !frozen && <Suggestions view={view} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
           if (item.command) { change({text:draft.text.slice(0,start) + draft.text.slice(end)}); menu.open("commands:" + item.command); return; }
           const skills = draft.skills ?? [];
           if (item.skill && !skills.some(s => s.id === item.skill!.id) && skills.length >= 8) { warn(true); return; }
+          if (item.value.startsWith("@")) {
+            const next = insertReference(draft.text, start, end, item.value, draft.refs, !!item.directory);
+            change(next); setCursor(next.cursor);
+            editor.current?.focus({preventScroll:true});
+            requestAnimationFrame(() => editor.current?.setSelectionRange(next.cursor,next.cursor));
+            return;
+          }
           const text = draft.text.slice(0,start) + item.value + draft.text.slice(end);
           change({text, ...(item.skill && !skills.some(s => s.id === item.skill!.id) ? {skills:[...skills,{id:item.skill.id,name:item.skill.name}]} : {})});
           const pos = start + item.value.length; setCursor(pos); requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
         }} />}
+        <div id="task-palette" />
+        {menu.panel === "model-picker" && !frozen && live && server.capabilities.taskWrite &&
+          <ModelPicker t={t} options={modelOptions} model={draft.model} effort={draft.effort} running={running}
+            select={change} close={menu.back} />}
         <div className="composer">
+          <ReferenceTags refs={draft.refs} text={draft.text} disabled={frozen} label={t("移除引用","Remove reference")} remove={next=>{change(next);setCursor(next.cursor);requestAnimationFrame(()=>editor.current?.setSelectionRange(next.cursor,next.cursor));}} />
           <textarea
             id="msg"
             rows={1}
             maxLength={12000}
+            inputMode="text"
             placeholder={t("发消息给 Codex…", "Message Codex…")}
             value={draft.text}
             readOnly={result === "pending" || draft.unknown}
@@ -437,12 +444,8 @@ export function Conversation({
                   server={server}
                   insert={(value) => {
                     const el = editor.current!;
-                    change({
-                      text:
-                        draft.text.slice(0, el.selectionStart) +
-                        value +
-                        draft.text.slice(el.selectionEnd),
-                    });
+                    const next = insertReference(draft.text, el.selectionStart, el.selectionEnd, value, draft.refs, !/\.[^/]+\s*$/.test(value));
+                    change(next); setCursor(next.cursor);
                     menu.back();
                     requestAnimationFrame(() => el.focus());
                   }}

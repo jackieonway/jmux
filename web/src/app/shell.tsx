@@ -163,12 +163,12 @@ export function Shell({ server }: { server: Server }) {
               <Icon name="back" />
             </button>
             <h1 className="truncate flex-1">{labels[route.name]}</h1>
-            <button
+            {route.name !== "new" && <button
               aria-label={t("详情", "Details")}
               onClick={() => panel("info")}
             >
               •••
-            </button>
+            </button>}
           </header>}
           {route.name === "dedicated" ? (
             <DedicatedSession
@@ -183,6 +183,7 @@ export function Shell({ server }: { server: Server }) {
             />
           ) : (
             <NewSession
+              key={route.terminalCwd === undefined ? "session" : "codex-terminal"}
               terminalCwd={route.terminalCwd}
               t={t}
               go={go}

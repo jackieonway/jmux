@@ -11,12 +11,13 @@ export type Task = Row & {
   agentRole?: string;
 };
 type Page = { tasks: Task[]; nextCursor?: string | null };
-export function useSource(path: string) {
+export function useSource(path: string | null) {
   const [rows, save] = useState<Task[]>([]),
     [failed, error] = useState(false),
     [busy, setBusy] = useState(true);
   const request = useRef<AbortController | null>(null);
   async function load() {
+    if (!path) return;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -29,7 +30,7 @@ export function useSource(path: string) {
       // 两个来源各自走完游标。首屏先展示，后续批量合并，避免每页重排项目。
       for (;;) {
         const page: Page = await read<Page>(
-          path + (after ? "?" + new URLSearchParams({ cursor: after }) : ""),
+          path + (after ? (path.includes("?") ? "&" : "?") + new URLSearchParams({ cursor: after }) : ""),
           controller.signal,
         );
         if (controller.signal.aborted) return;
@@ -55,6 +56,7 @@ export function useSource(path: string) {
     }
   }
   useEffect(() => {
+    if (!path) save([]);
     void load();
     return () => request.current?.abort();
   }, [path]);

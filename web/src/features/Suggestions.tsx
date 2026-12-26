@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
-import type { View } from "../transport/task";
+import { headers, type View } from "../transport/task";
+import type { Server } from "../transport/read";
 
 type Skill = { id: string; name: string; description?: string };
 type Entry = { name: string; kind: string; path?: string };
@@ -13,21 +14,26 @@ type Item = {
 };
 export function Suggestions({
   view,
+  initial,
   value,
   cursor,
   t,
   pick,
 }: {
   view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string };
+  initial?: {cli: string; server: Server};
   value: string;
   cursor: number;
   t: Translate;
   pick: (start: number, end: number, item: Item) => void;
 }) {
+  const initialCli = initial?.cli;
+  const server = initial?.server;
+  const claude = initialCli === "claude" || !!view.claudeBase;
   const before = value.slice(0, cursor);
-  const match = /(?:^|\s|[^\x00-\x7f](?=@))([@$\/])([^\s]*)$/.exec(before);
+  const match = /(?:^|\s|[^\x00-\x7f](?=[@$/]))([@$\/])([^\s]*)$/.exec(before);
   const trigger =
-      view.claudeBase && match?.[1] !== "@" ? undefined : match?.[1],
+      match?.[1],
     query = match?.[2] || "";
   const start = match ? cursor - query.length - 1 : cursor;
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -48,7 +54,7 @@ export function Suggestions({
     setPage(0);
   }, [trigger, directory, needle]);
   useEffect(() => {
-    if (trigger !== "@" && trigger !== "$") return;
+    if (trigger !== "@" && trigger !== "$" && !(trigger === "/" && initialCli === "claude")) return;
     const c = new AbortController();
     setError(false);
     setLoading(true);
@@ -57,12 +63,13 @@ export function Suggestions({
     if (trigger === "@") setEntries([]);
     else setSkills([]);
     const base =
-      view.claudeBase ?? `/api/jmux/codex-tasks/${encodeURIComponent(view.id)}`;
+      initialCli ? "/api/providers/initial" : view.claudeBase ?? `/api/jmux/codex-tasks/${encodeURIComponent(view.id)}`;
     const timer = setTimeout(
       async () => {
         try {
           const body = {
             expectedRoot: view.cwd,
+            cli: initialCli,
             page,
             query: needle || undefined,
             ...(view.claudeBase
@@ -76,9 +83,10 @@ export function Suggestions({
               cache: "no-store",
               headers: {
                 "Content-Type": "application/json",
+                ...(server ? headers(server) : {}),
                 ...(view.attachment ? { "X-JMux-View": view.attachment } : {}),
               },
-              ...(trigger === "@"
+              ...(trigger === "@" || initialCli
                 ? { method: "POST", body: JSON.stringify(body) }
                 : {}),
             },
@@ -90,7 +98,15 @@ export function Suggestions({
             setEntries(data.entries || []);
             setMore(!!data.hasMore);
             setTruncated(!!data.truncated);
-          } else setSkills(data.skills || []);
+          } else {
+            const rows:Skill[]=data.skills || [];
+            const names = new Set<string>();
+            setSkills(rows.filter(skill=>{
+              if(initialCli==="claude" && names.has(skill.name)) return false;
+              names.add(skill.name);
+              return true;
+            }));
+          }
         } catch {
           if (!c.signal.aborted) setError(true);
         } finally {
@@ -112,15 +128,19 @@ export function Suggestions({
     view.attachment,
     view.cwd,
     view.claudeBase,
+    initialCli,
+    server,
   ]);
   if (!trigger) return null;
   const items: Item[] =
     trigger === "$"
       ? skills
-          .filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+          .filter((s) => (!claude || /^[\w.:-]+$/.test(s.name)) && s.name.toLowerCase().includes(query.toLowerCase()))
           .map((s) => ({ label: s.name, value: "$" + s.name + " ", skill: s }))
       : trigger === "/"
-        ? ["goal", "compact", "review", "clear"]
+        ? (initialCli
+            ? claude ? [...new Set(["goal","review","help","cost", ...skills.map(s=>s.name).filter(n=>/^[\w.:-]+$/.test(n))])] : ["goal","review"]
+            : ["goal", "compact", "review", ...(claude ? ["model","effort","help","cost"] : ["clear"])])
             .filter((s) => s.includes(query.toLowerCase()))
             .map((s) => ({ label: "/" + s, value: "/" + s + " ", command: s }))
         : entries

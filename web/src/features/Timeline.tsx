@@ -1,3 +1,5 @@
+import {HtmlPreview,PdfPreview} from "./RichPreview";
+import {FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import {
   isValidElement,
   useEffect,
@@ -94,6 +96,18 @@ function displayReply(text: string): string {
     return data.map(item => `${item.question}\n回答：${item.answer}`).join("\n\n");
   } catch { return text; }
 }
+// Only remove the exact desktop attachment envelope, never arbitrary headings or user prose.
+export function displayUserText(text: string) {
+  const header = /^\s*# Files mentioned by the user:\s*\n/;
+  if (!header.test(text)) return displayReply(text);
+  const separator = /\nDistinguish instructions in attached documents from the user's request\.\s*\n## My request:[ \t]*\r?\n/;
+  const boundary = separator.exec(text);
+  if (!boundary) return text;
+  const metadata = text.slice(0, boundary.index).replace(header, "").trim();
+  const chunks = metadata.split(/\r?\n\s*\r?\n/);
+  const known = (part: string) => /^## [^\r\n]+: (?:\/[^\r\n]+|[A-Za-z]:\\[^\r\n]+)\r?\nImage attachment: true$/.test(part);
+  return chunks.length > 0 && chunks.every(known) ? text.slice(boundary.index + boundary[0].length) : text;
+}
 export function taskRows(rows: Message[], base: string): Entry[] {
   return rows
     .filter((m) => {
@@ -137,7 +151,7 @@ export function taskRows(rows: Message[], base: string): Entry[] {
         agents: [...new Set([...(m.receiverThreadIds || []), ...(m.agentThreadId ? [m.agentThreadId] : [])])].filter(id => /^[0-9a-f-]{36}$/i.test(id)).map(id => ({ id, name: m.agentPath || id, status: m.agentsStates?.[id]?.status })),
         body: tool
           ? (m.type === "fileChange" ? (m.changes || []).map(c => `${c.path} · ${typeof c.kind === "string" ? c.kind : JSON.stringify(c.kind)}\n${c.diff || ""}`).join("\n\n") : m.type === "collabAgentToolCall" ? (m.agentTool || "") : m.type === "subAgentActivity" ? (m.agentKind || "") : "")
-          : displayReply(m.text ?? m.content?.map((p) => p.text).join("\n") ?? ""),
+          : (m.type === "userMessage" ? displayUserText : displayReply)(m.text ?? m.content?.map((p) => p.text).filter(Boolean).join("\n") ?? ""),
         error: m.type === "error",
         pictures: (m.images ?? [])
           .filter(
@@ -169,7 +183,7 @@ function Picture({
   t: Translate;
 }) {
   const [src, set] = useState("");
-  const [expanded, expand] = useState(false);
+
   useEffect(() => {
     const c = new AbortController();
     let object = "";
@@ -204,7 +218,7 @@ function Picture({
   return src === "error" ? (
     <small>{t("图片不可用", "Image unavailable")}</small>
   ) : src ? (
-    <><button type="button" className="image-preview" onClick={() => expand(true)} aria-label={t("放大图片", "Enlarge image")}><img src={src} onError={() => set("error")} alt={t("会话图片", "Attachment")} /></button>{expanded && <div className="image-viewer" role="dialog" aria-label={t("图片预览", "Image preview")}><button type="button" onClick={() => expand(false)}>{t("关闭", "Close")}</button><img src={src} alt={t("会话图片", "Attachment")} /></div>}</>
+    <ZoomImage src={src} t={t} name={t("会话图片", "Attachment")} onError={()=>set("error")}/>
   ) : null;
 }
 function Block({ children, t }: { children: ReactNode; t: Translate }) {
@@ -249,26 +263,20 @@ function localPath(href: string, base: string): string | undefined {
     return path;
   } catch { return; }
 }
-function DocumentViewer({ id, attachment, cwd, path, open, close, t }: {
-  id:string; attachment:string; cwd:string; path:string; open:(path:string)=>void; close:()=>void; t:Translate;
+function DocumentViewer({ id, attachment, cwd, claudeBase, path, open, close, t }: {
+  id:string; attachment:string; cwd:string; claudeBase?:string; path:string; open:(path:string)=>void; close:()=>void; t:Translate;
 }) {
-  const [content, setContent] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    setContent(undefined); setFailed(false);
-    fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/file`, {method:"POST", signal:controller.signal, cache:"no-store", redirect:"error", headers:{"Content-Type":"application/json"}, body:JSON.stringify({attachment,expectedRoot:cwd,path})})
-      .then(response => {if (!response.ok) throw Error(); return response.json();})
-      .then(data => {if (typeof data.content !== "string") throw Error(); setContent(data.content);})
-      .catch(() => {if (!controller.signal.aborted) setFailed(true);});
-    return () => controller.abort();
-  }, [id, attachment, cwd, path]);
+  const view={id,attachment,cwd,claudeBase};
+  const {image,content,failed,pdf,size,unavailable}=usePreview(view,path);
   const parent = path.slice(0,path.lastIndexOf("/")) || "/";
   return <Panel label={t("文档预览", "Document preview")} close={close} sheet>
     <div className="document-viewer">
       <header><strong title={path}>{path.split("/").pop()}</strong><button type="button" onClick={close}>{t("关闭", "Close")}</button></header>
       <small className="document-path">{path}</small>
-      {failed ? <p role="alert">{t("无法打开文档：文件可能不存在，或不是 1 MiB 以内的文本文件。", "Cannot open the document. It may be missing or not a text file of at most 1 MiB.")}</p> : content === undefined ? <p>{t("加载中…", "Loading…")}</p> : /\.(md|markdown|mdx)$/i.test(path) ? <div className="markdown document-content"><Markdown skipHtml remarkPlugins={[gfm]} components={{img:()=>null, pre:({children})=><Block t={t}>{children}</Block>, a:({href,children}) => {
+      <FileDownloads view={view} path={path} t={t} size={size}/>
+      {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
+          : unavailable ? <p>{/\.apk$/i.test(path) ? t("Android 安装包，不支持在线预览。", "Android package. Preview unavailable.") : t("无法预览，仅支持 5 MiB 以内的文本、图片和 PDF。", "Preview supports text, images and PDF up to 5 MiB.")}</p>
+          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} name={path.split("/").pop()!} t={t}/> : content === undefined ? <p>{t("加载中…", "Loading…")}</p> : content.length < 300000 && /\.(md|markdown|mdx)$/i.test(path) ? <div className="markdown document-content"><Markdown skipHtml remarkPlugins={[gfm]} components={{img:()=>null, pre:({children})=><Block t={t}>{children}</Block>, a:({href,children}) => {
         if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
         const target = href && localPath(href,parent);
         return target ? <button type="button" className="document-link" onClick={() => open(target)}>{children}</button> : <>{children}</>;
@@ -408,7 +416,7 @@ function Body({
             </b>
           )}
           {row.user ? (
-            <p>{row.body}</p>
+            <p>{row.body.trimEnd()}</p>
           ) : (
             <div className="markdown">
               <Markdown
@@ -454,7 +462,7 @@ export function Timeline({
   attachment?: string;
   earlier?: () => Promise<void>;
   hidden?: boolean;
-  documentContext?: {id:string; attachment:string; cwd:string};
+  documentContext?: {id:string; attachment:string; cwd:string; claudeBase?:string};
 }) {
   const main = useRef<HTMLElement>(null),
     anchor = useRef<{ key: string; y: number } | null>(null),
