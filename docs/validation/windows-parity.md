@@ -1,0 +1,44 @@
+# Windows 对齐阶段验证记录
+
+2026-12-26 · [P 台账](../tasks/windows-parity.md) · 交接 PENDING
+
+8 个单元已完成。P03 的控制适配仍在本地工作树，未进入已提交功能。Windows 的任务、附件、配额、推送、服务重启接回仍不可用。未修改防火墙，未安装或部署 JMux。
+
+## 运行条件和版本
+
+- 隔离工作树基线为 `7078030`。[来源摘要](windows-parity-source.sha256) 记录首版副本 39 项，未带入原工作树的 Android 文件。最终源码基于 `248d7cc` 加 P03 工作树，`2840801` 只调整回归测试与台账。
+- Web 修订为 `6c4eefe10518ad33324d941fb2890b961a69ae85969cde83ab321963797fded4`。WSL2 Rust 1.99.1、Node 24.22.1，Windows 11 x64 26300 普通用户 MSVC 1.97.0。两端构建档位不同，不能据此签署同版交付。
+- WSL2 release SHA-256 为 `f88267094768ba334bc662cba89b96bbb1abf667fa51b02e06a5ccd28abb463c`。Windows debug SHA-256 为 `bd1037533a7a53ad61f113b1f07f96fabb6dd6bf4947854beb48c425197fa06a`。Windows 测试副本已清理。
+- 经授权通过签名有效的 OpenAI Windows 安装器安装 Codex 0.180.0，并将 npm Claude Code 2.1.76 更新到 2.1.358。移除旧 0.130.0-alpha.5、0.167.0-alpha.4.1 的非运行 CLI 与旧辅助程序。复查新进程命令解析和隔离配置 `jmux.exe doctor`，两者都识别为 exe，分别报告目标版本。桌面应用的运行进程未中断。
+
+## Windows 11 与 P03 的实际边界
+
+| 检查 | 结果 |
+| --- | --- |
+| 升级前 | 原独立路径的 CLI 仅接受 ws/wss 远程终端。临时 App Server 可以通过官方代理读写隔离夹具。 |
+| 升级后既有端点 | `codex app-server daemon version` 连接默认 app-server-control.sock 返回系统错误 10050。独立普通 TUI 在隔离 CODEX_HOME 中生成真实线程并收到本地模型桩响应，未生成可接入的默认控制套接字。隔离目录的 `codex app-server daemon start` 明确报告 Windows 启动器限制子进程生存期，系统错误 5。未停止用户桌面、启动常驻服务或变更系统防护。 |
+| 显式共享的隔离正例 | 运行 `python -X utf8 tests/windows_control.py`。在临时私有目录启动官方 `app-server --listen unix://`，外部官方 TUI 用 `--remote unix://` 创建并完成首轮，随后 JMux Windows 适配器通过官方代理初始化、读取模型、匹配已加载线程、核对首轮、订阅同一线程的新轮次 ID、重连并再次回读。只连接本地 Responses 桩。初测空线程尚未生成 rollout，后改用外部 TUI 已完成的首轮。 |
+| 反例与缺口 | 缺端点、错误对象类型、额外 ACL、超时及不支持的方法错误映射通过。没有第二个真实登录账号证明不同所有者隔离。单独启动的测试服务只作验证，不能证明既有实例共享。P03 保持 BLOCKED。 |
+
+恢复时应在可使用既有共享端点的普通 Windows 控制台核验指定测试线程、外部轮次通知和重新接入，并验证不同所有者拒绝。不得接管未明确共享的进程。P03 当前未提交路径为 `src/codex.rs`、`src/codex/runtime.rs`、`src/codex/windows_control.rs`、`src/windows_data.rs`、`tests/windows_control.py`。这五个文件按上述顺序的 SHA-256 前 16 位为 `22a985eb66763b6b`、`f0ee8de685549a3c`、`1c01b112c862aca5`、`45a0c9cf3a90e44a`、`bdd04fb68f198c27`。
+
+## 自动化回归
+
+- Windows 原生 `cargo build --locked --offline --bin jmux` 与原生测试程序构建通过，仍有未使用和不可达代码等告警。67 项中排除 3 项 TCP 后，在独立控制台串行执行其余常规测试退出 0。另行运行真实网卡及显式 CLI 夹具。独立配置 `python -X utf8 tests/windows_setup.py target/debug/jmux.exe` 通过。
+- Windows 三个 TCP 测试 `repeated_socket_release`、`device_revocation_cancels_both_sockets`、`websocket_upgrades_fail_closed` 复测仍失败，出现 10060 超时及握手异常。独立 exe 的 `web/tests/binary.py` 也遇到回环连接超时。进程内 Upgrade 正例不能替代该结果。没有将故障归因为未经核实的防火墙规则。
+- WSL2 执行 Web 的 `npm ci --no-audit --no-fund`、`npm run build`，Vite 提示大分块。Rust 的 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --bin jmux`、`cargo build --release --locked --offline` 和 `python3 web/tests/binary.py target/release/jmux candidate` 通过。中途一次 Unix 套接字释放断言失败，未改断言，后续两次均为 64/64。内嵌资源 19 项及负例通过。
+- `JMUX_TEST_BIN` 指向 WSL2 release，`node web/tests/gate.cjs` 的 `--pty`、`--pty-restart`、`--pty-restart --systemd`、`--shared`、`--claude-chat`、`--mirrors` 分别通过。后面三组使用隔离网络和本机桩，测试账号在独立挂载命名空间内映射到空目录。另测 `python3 tests/terminal_admission.py`。共享测试首次误带额外网卡，去除后部分调试轮次在第三条流式回复超时，最终 release 原断言通过。Claude 的工作区确认首次因输入过早退出，夹具现核对临时目录和选中项后再确认。无 CLI 的共享任务入口曾误禁用，修正后启用 `JMUX_LAUNCH_TEST=1` 复测通过。
+- 分阶段证据见[Claude](windows-claude.md)、[状态](windows-status.md)、[独立宿主](windows-host.md)、[只读镜像](windows-mirrors.md)。用户会话未接入测试。
+
+## 界面对照与交接缺口
+
+独立合成报告目录 `windows-parity-final` 含 index.html、matrix.json、compare.mjs、README.md 和 288 张图。3 个尺寸、2 种语言、2 种主题、8 个场景共 96 组。37 项行为检查通过，28 组三端截图逐像素一致，含 P19 的 24 组。未报横向溢出、底栏或输入区遮挡。少量圆角边缘波动、环境名和路径差异见索引。Windows 尚缺任务、文件、配额和通知等入口。禁止将预检当作 P20 全量通过。
+
+| 环境 | 本轮覆盖 | 仍缺 |
+| --- | --- | --- |
+| Windows 11 | 原生控制台、CLI、ConPTY、路径、档案、网卡、镜像和隔离协议 | 既有共享端点、本机 TCP、真实账号与设备、休眠注销、安装回退、服务接回 |
+| Windows 10 22H2 | 无主机 | 全量 |
+| 原生 Linux | 无独立主机 | 全量 |
+| WSL2 | 构建、单测、虚拟 Passkey、共享控制、真实 tmux、PTY、Claude 及本地 HTTPS/WSS | 同版真机、登录和交付验收 |
+
+ADB 枚举到一台授权设备，未执行真实手机、第二设备、公网代理或推送验收。首版 W 台账的双 Windows 交接条件保持不变。P21 尚无可交付的四环境候选。
