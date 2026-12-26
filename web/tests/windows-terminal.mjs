@@ -26,6 +26,12 @@ await run(async ({browser,base}) => {
     assert(await missing.isDisabled());
     await page.getByLabel("名称").fill("test-"+cli);
     await page.getByLabel("初始提示").fill("测试 & 引号");
+    if (cli === "claude") {
+      // Codex 未安装且没有模型目录时，Claude 仍可使用 CLI 支持的强度。
+      await page.getByLabel("思考强度").selectOption("high");
+    } else {
+      assert.equal(await page.getByLabel("思考强度").count(),0);
+    }
     await button("选择目录").click();
     await button("项目 甲").click();
     await button("使用此目录").click();
@@ -40,6 +46,7 @@ await run(async ({browser,base}) => {
     assert.equal(post.cwd,project);
     assert.equal(post.directoryId,"selected");
     assert.equal(post.cli,cli);
+    assert.equal(post.effort,cli === "claude" ? "high" : "");
     assert.equal(post.kind,"terminal");
     assert.equal(post.fullAccess,true);
     assert(page.url().endsWith("#/dedicated/"+cli+"/terminal"));
@@ -53,6 +60,7 @@ await run(async ({browser,base}) => {
     await page.locator(".terminal-session").filter({hasText:"test-"+cli}).locator(".enter").click();
     await button("断开").waitFor();
     assert(page.url().endsWith("#/dedicated/"+cli+"/terminal"));
+    await page.locator(".terminal-pane").getByText(/已连接/).waitFor();
     assert(frames.filter(v=>v.type==="init"&&v.sessionId===cli).length>=4);
   }
   await page.goto(base+"/#/list");

@@ -295,7 +295,18 @@ pub async fn dedicated_goal(
         Ok(v) => json_response(StatusCode::OK, &v),
         Err(e) => e.into_response(),
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let terminals = state.terminals.clone();
+        let user = session.user.id;
+        let result =
+            tokio::task::spawn_blocking(move || terminals.mark_goal(user, &id, &parsed)).await;
+        match result {
+            Ok(Some(())) => json_response(StatusCode::OK, &json!({"ok":true})),
+            _ => AppError::bare(409, "Goal changed").into_response(),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (session, id, parsed);
         AppError::bare(503, "Unsupported platform").into_response()
@@ -319,7 +330,20 @@ pub async fn dedicated_skills(
         let skills = crate::transcript::discover_session_skills(detail["session"]["cwd"].as_str());
         json_response(StatusCode::OK, &json!({"skills":skills}))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let terminals = state.terminals.clone();
+        let user = session.user.id;
+        let result = tokio::task::spawn_blocking(move || terminals.skills(user, &id)).await;
+        if let Err(r) = require_auth(&state, &headers) {
+            return r;
+        }
+        match result {
+            Ok(Some(skills)) => json_response(StatusCode::OK, &json!({"skills":skills})),
+            _ => AppError::bare(404, "Session unavailable").into_response(),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = id;
         AppError::bare(503, "Unsupported platform").into_response()

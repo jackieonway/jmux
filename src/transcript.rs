@@ -849,6 +849,9 @@ pub fn read_claude_file(file: fs::File) -> Vec<NormalizedMessage> {
 pub struct ClaudeState {
     pub goal: Value,
     pub effort: Option<String>,
+    pending_setting: Option<(String, String, String)>,
+    pub setting_receipt: Value,
+    model_receipt: Value,
 }
 impl ClaudeState {
     fn observe(&mut self, row: &Value, id: &str) {
@@ -886,9 +889,39 @@ impl ClaudeState {
                 .as_str()
                 .or_else(|| row["content"].as_str())
                 .unwrap_or_default();
+            if let Some((name, value)) = parse_command_echo(text) {
+                self.pending_setting = row["uuid"]
+                    .as_str()
+                    .filter(|_| matches!(name.as_str(), "/model" | "/effort"))
+                    .map(|uuid| (uuid.to_owned(), name, value));
+            } else if let Some((parent, name, value)) = self.pending_setting.take() {
+                // Windows CLI 使用 ANSI 标注显示名。会话内原命令的父子事件才是成功回执。
+                if row["parentUuid"] == parent
+                    && row["uuid"].is_string()
+                    && ((name == "/model"
+                        && crate::tmux::is_claude_model_value(&value)
+                        && text.starts_with("<local-command-stdout>Set model to "))
+                        || (name == "/effort"
+                            && matches!(
+                                value.as_str(),
+                                "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "auto"
+                            )
+                            && text
+                                .strip_prefix("<local-command-stdout>Set effort level to ")
+                                .and_then(|s| s.split([' ', ':', '<']).next())
+                                == Some(&value)
+                            && !text.contains("Effort isn't used")))
+                {
+                    self.setting_receipt =
+                        json!({"event":row["uuid"],"command":format!("{name} {value}")});
+                    if name == "/model" {
+                        self.model_receipt = self.setting_receipt.clone();
+                    }
+                }
+            }
             if let Some(level) = text
                 .strip_prefix("<local-command-stdout>Set effort level to ")
-                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.split([' ', ':', '<']).next())
             {
                 if matches!(
                     level,
@@ -902,6 +935,8 @@ impl ClaudeState {
     }
 }
 pub fn apply_claude_state(meta: &mut Value, observed: ClaudeState) {
+    meta["settingReceipt"] = observed.setting_receipt;
+    meta["modelReceipt"] = observed.model_receipt;
     if let Some(effort) = observed.effort {
         meta["effort"] = json!(effort);
     }
@@ -970,7 +1005,18 @@ pub fn dedicated_history(
     let cwd = meta["cwd"]
         .as_str()
         .ok_or_else(|| AppError::bare(404, "Session unavailable"))?;
-    let observed_model = active_claude_model(messages);
+    let receipt = &meta["modelReceipt"];
+    let last_model = receipt["command"]
+        .as_str()
+        .and_then(|v| v.strip_prefix("/model "))
+        .filter(|_| {
+            messages
+                .iter()
+                .rev()
+                .find(|row| row.model.is_some() || row.id == receipt["event"])
+                .is_some_and(|row| row.id == receipt["event"])
+        });
+    let observed_model = last_model.or_else(|| active_claude_model(messages));
     let model = observed_model.map(str::to_owned).or_else(|| {
         meta["model"]
             .as_str()
@@ -980,7 +1026,7 @@ pub fn dedicated_history(
     let page = crate::transcript::slice_history_page(messages, 100, before);
     let (messages, has_more, total, cursor_lost) = crate::transcript::history_page_json(&page);
     Ok(
-        json!({"goal":meta["goal"],"session":{"id":id,"title":meta["title"],"provider":"claude","model":model,"effort":meta["effort"],"cwd":cwd},"messages":messages,"hasMore":has_more,"total":total,"cursorLost":cursor_lost}),
+        json!({"settingReceipt":meta["settingReceipt"],"goal":meta["goal"],"session":{"id":id,"title":meta["title"],"provider":"claude","model":model,"effort":meta["effort"],"cwd":cwd},"messages":messages,"hasMore":has_more,"total":total,"cursorLost":cursor_lost}),
     )
 }
 
@@ -1005,6 +1051,8 @@ pub fn read_claude_session(mut file: fs::File, id: &str) -> (Vec<NormalizedMessa
         if !id.is_empty()
             && (line.contains("goal_status")
                 || line.contains("commandRun")
+                || line.contains("<command-name>")
+                || line.contains("Set model to ")
                 || line.contains("Set effort level to "))
         {
             if let Ok(row) = serde_json::from_str(line) {
@@ -1677,6 +1725,7 @@ fn parse_skill_frontmatter(text: &str) -> (String, String) {
     (name, description)
 }
 
+#[cfg(not(windows))]
 fn collect_skills_from_dir(root: &Path, scope: &str, out: &mut Vec<Value>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -1711,6 +1760,25 @@ fn collect_skills_from_dir(root: &Path, scope: &str, out: &mut Vec<Value>) {
             "scope": scope,
             "trigger": "/",
         }));
+    }
+}
+
+#[cfg(windows)]
+fn collect_skills_from_dir(root: &Path, scope: &str, out: &mut Vec<Value>) {
+    for (entry, text) in
+        crate::workspace::windows::skill_metadata(root, 200usize.saturating_sub(out.len()))
+    {
+        let (name, description) = parse_skill_frontmatter(&text);
+        let fallback = entry.strip_suffix(".md").unwrap_or(&entry);
+        let name = if name.is_empty() { fallback } else { &name };
+        if !name.is_empty()
+            && name.len() <= 256
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        {
+            out.push(json!({"id":format!("{scope}:{entry}"),"name":name,"description":description,"scope":scope,"trigger":"/"}));
+        }
     }
 }
 

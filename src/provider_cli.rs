@@ -46,7 +46,7 @@ fn native(dirs: &[PathBuf], cli: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn npm(dir: &std::path::Path, cli: &str, node: &std::path::Path) -> Option<Program> {
+fn npm(dir: &std::path::Path, cli: &str, node: Option<&std::path::Path>) -> Option<Program> {
     let (name, entry) = match cli {
         "codex" => ("@openai/codex", "bin/codex.js"),
         "claude" => ("@anthropic-ai/claude-code", "cli.js"),
@@ -56,6 +56,13 @@ fn npm(dir: &std::path::Path, cli: &str, node: &std::path::Path) -> Option<Progr
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
     let bin = manifest["bin"][cli].as_str()?;
+    if manifest["name"] == name
+        && cli == "claude"
+        && bin.strip_prefix("./").unwrap_or(bin) == "bin/claude.exe"
+    {
+        let exe = package.join("bin/claude.exe");
+        return config::executable(&exe).then_some(Program { exe, script: None });
+    }
     let script = package.join(entry);
     if manifest["name"] != name
         || bin.strip_prefix("./").unwrap_or(bin) != entry
@@ -64,7 +71,7 @@ fn npm(dir: &std::path::Path, cli: &str, node: &std::path::Path) -> Option<Progr
         return None;
     }
     Some(Program {
-        exe: node.into(),
+        exe: node?.into(),
         script: Some(script),
     })
 }
@@ -78,11 +85,12 @@ fn search(cli: &str, groups: &[Vec<PathBuf>]) -> Option<Program> {
             return Some(Program { exe, script: None });
         }
         #[cfg(windows)]
-        if let Some(node) = groups.iter().find_map(|dirs| native(dirs, "node")) {
+        {
+            let node = groups.iter().find_map(|dirs| native(dirs, "node"));
             if let Some(p) = dirs
                 .iter()
                 .filter(|d| d.is_absolute())
-                .find_map(|d| npm(d, cli, &node))
+                .find_map(|d| npm(d, cli, node.as_deref()))
             {
                 return Some(p);
             }
@@ -103,6 +111,7 @@ pub fn resolve(cli: &str) -> Option<Program> {
     {
         if cli == "codex" {
             if let Some(dir) = env::var_os("LOCALAPPDATA") {
+                known.push(PathBuf::from(&dir).join("Programs/OpenAI/Codex/bin"));
                 known.push(PathBuf::from(dir).join("OpenAI/Codex/bin"))
             }
         }
@@ -340,7 +349,7 @@ fn npm_argv() {
         )
         .unwrap();
         std::fs::write(&script,r#"console.log(JSON.stringify({args:process.argv.slice(2),cwd:process.cwd(),leaked:Object.keys(process.env).some(k=>/^(JMUX_|JWT_SECRET$|DATABASE_PATH$)/i.test(k))}))"#).unwrap();
-        assert!(npm(&root, cli, &node).is_none());
+        assert!(npm(&root, cli, Some(&node)).is_none());
         std::fs::write(
             &manifest,
             serde_json::json!({"name":name,"bin":{(cli):entry}}).to_string(),
@@ -373,6 +382,35 @@ fn npm_argv() {
                 .exe,
             fake
         );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn claude_native_npm_entry() {
+    let root = env::temp_dir().join(format!("jmux-npm-{}", uuid::Uuid::new_v4()));
+    let package = root.join("node_modules/@anthropic-ai/claude-code");
+    let exe = package.join("bin/claude.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, []).unwrap();
+    for (name, bin, ok) in [
+        ("@anthropic-ai/claude-code", "bin/claude.exe", true),
+        ("@anthropic-ai/claude-code", "./bin/claude.exe", true),
+        ("@anthropic-ai/claude-code", "bin/../bin/claude.exe", false),
+        ("other", "bin/claude.exe", false),
+    ] {
+        std::fs::write(
+            package.join("package.json"),
+            serde_json::json!({"name":name,"bin":{"claude":bin}}).to_string(),
+        )
+        .unwrap();
+        let result = search("claude", &[vec![root.clone()]]);
+        assert_eq!(result.is_some(), ok);
+        if let Some(p) = result {
+            assert_eq!(p.exe, exe);
+            assert!(p.script.is_none());
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }

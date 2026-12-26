@@ -11,6 +11,7 @@ pub(super) struct Binding {
     cwd: String,
     directory_id: String,
     observed: Mutex<Option<(String, u64)>>,
+    goal_control: Mutex<Value>,
 }
 impl Binding {
     pub(super) fn new(
@@ -30,6 +31,7 @@ impl Binding {
             cwd: spec.cwd.clone(),
             directory_id: spec.directory_id.clone(),
             observed: Mutex::new(None),
+            goal_control: Mutex::new(Value::Null),
         })
     }
 
@@ -58,6 +60,7 @@ impl Binding {
             return None;
         }
         *observed = Some((identity, info.len()));
+        meta["goalControl"] = self.goal_control.lock().ok()?.clone();
         apply_claude_state(&mut meta, state);
         if probe {
             Some(Value::Null)
@@ -80,6 +83,54 @@ impl Sessions {
         }
         rows
     }
+    pub fn chat_bound(&self, user: i64, id: &str) -> bool {
+        self.read_transcript(user, id, None, true).is_some()
+    }
+
+    pub fn mark_goal(&self, user: i64, id: &str, body: &Value) -> Option<()> {
+        let terminal = self
+            .0
+            .lock()
+            .ok()?
+            .get(&(user, id.parse().ok()?))?
+            .clone()?;
+        let binding = terminal.claude.as_ref()?;
+        let previous = binding.goal_control.lock().ok()?.clone();
+        let history = self.history(user, id, None)?;
+        let goal = &history["goal"];
+        let mut saved = binding.goal_control.lock().ok()?;
+        if *saved != previous
+            || terminal.closed.load(Ordering::Acquire)
+            || !goal["event"].is_string()
+            || goal["event"] != body["event"]
+            || !matches!(
+                (goal["status"].as_str(), body["status"].as_str()),
+                (Some("cleared"), Some("paused"))
+                    | (Some("paused" | "complete" | "cleared"), Some("deleted"))
+            )
+        {
+            return None;
+        }
+        *saved = json!({"event":goal["event"],"status":body["status"]});
+        Some(())
+    }
+
+    pub fn skills(&self, user: i64, id: &str) -> Option<Vec<Value>> {
+        let terminal = self
+            .0
+            .lock()
+            .ok()?
+            .get(&(user, id.parse().ok()?))?
+            .clone()?;
+        let binding = terminal.claude.as_ref()?;
+        let _dir = windows::recheck(&binding.root, &binding.cwd, &binding.directory_id)?;
+        if !self.chat_bound(user, id) {
+            return None;
+        }
+        let skills = crate::transcript::discover_session_skills(Some(&binding.cwd));
+        (!terminal.closed.load(Ordering::Acquire)).then_some(skills)
+    }
+
     pub fn history(&self, user: i64, id: &str, before: Option<&str>) -> Option<Value> {
         self.read_transcript(user, id, before, false)
     }
@@ -124,6 +175,18 @@ mod tests {
             fs::create_dir_all(&pkg).unwrap();
             let root = tmp.join("工作区 甲");
             fs::create_dir(&root).unwrap();
+            fs::create_dir_all(root.join(".claude/skills/demo")).unwrap();
+            fs::write(
+                root.join(".claude/skills/demo/SKILL.md"),
+                "---\nname: demo\ndescription: 本地测试\n---\nfixture",
+            )
+            .unwrap();
+            fs::create_dir_all(tmp.join(".claude/commands")).unwrap();
+            fs::write(
+                tmp.join(".claude/commands/global.md"),
+                "---\nname: global\n---\nfixture",
+            )
+            .unwrap();
             fs::write(
                 pkg.join("package.json"),
                 r#"{"name":"@anthropic-ai/claude-code","bin":{"claude":"cli.js"}}"#,
@@ -137,6 +200,19 @@ mod tests {
                 const rows = Array.from({length:101}, (_,i)=>JSON.stringify({type:'user',sessionId:id,cwd,
                   uuid:id+'-'+i,message:{content:id+'-message-'+i}}));
                 fs.writeFileSync(path.join(folder,id+'.jsonl'),rows.join('\n')+'\n');
+                process.stdin.setRawMode(true);
+                let buf = '';
+                process.stdin.setEncoding('utf8');
+                process.stdin.on('data',data=>{
+                  buf += data;
+                  if (!buf.endsWith('\r'))return;
+                  const value=buf.slice(0,-1).replace('\x1b[200~','').replace('\x1b[201~','');
+                  fs.appendFileSync(path.join(folder,id+'.jsonl'),JSON.stringify({
+                    type:'user',sessionId:id,cwd,uuid:require('crypto').randomUUID(),message:{content:value}
+                  })+'\n');
+                  buf='';
+                });
+                process.stdout.write('❯ \r\n? for shortcuts');
                 setInterval(()=>{},1000);
             "#).unwrap();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -195,7 +271,13 @@ mod tests {
         let api = |url: String, body: Value, expected: u16| {
             let app = router.clone();
             let mut request = Request::builder()
-                .method(if body.is_null() { "GET" } else { "PUT" })
+                .method(if body.is_null() {
+                    "GET"
+                } else if url.ends_with("/goal") {
+                    "POST"
+                } else {
+                    "PUT"
+                })
                 .uri(url)
                 .header("host", "127.0.0.1")
                 .header("origin", "http://127.0.0.1")
@@ -231,7 +313,7 @@ mod tests {
         };
         let caps = api("/api/jmux/capabilities".into(), Value::Null, 200).await;
         assert_eq!(caps["capabilities"]["claudeHistory"], true);
-        assert_eq!(caps["capabilities"]["claudeChat"], false);
+        assert_eq!(caps["capabilities"]["claudeChat"], true);
         for id in [&a, &b] {
             while state.terminals.history(user.id, id, None).is_none() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -271,6 +353,83 @@ mod tests {
                 )
                 .join(format!("{id}.jsonl"))
         };
+        let skills = api(
+            format!("/api/providers/dedicated/{a}/skills"),
+            Value::Null,
+            200,
+        )
+        .await;
+        assert_eq!(skills["skills"][0]["name"], "demo");
+        assert_eq!(skills["skills"][1]["name"], "global");
+        let mut controller = state.terminals.connect(user.id, &a).unwrap();
+        assert!(state.terminals.connect(user.id, &a).is_none());
+        let mut screen = Vec::new();
+        while !String::from_utf8_lossy(&screen).contains("shortcuts") {
+            screen.extend(controller.read().await.unwrap());
+        }
+        for data in ["\x1b[200~中文测试\x1b[201~", "\r"] {
+            assert!(controller.send(json!({"type":"input","data":data}), Arc::new(|| true)));
+        }
+        let history = || state.terminals.history(user.id, &a, None).unwrap();
+        while history()["total"] == 101 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(controller);
+        assert!(state.terminals.connect(user.id, &a).is_some());
+        assert_eq!(history()["total"], 102);
+        assert_eq!(history()["messages"][99]["content"], "中文测试");
+        let append = |mut row: Value| {
+            row["sessionId"] = json!(a);
+            row["cwd"] = json!(root);
+            row["timestamp"] = json!("2026-01-01T00:00:00Z");
+            let mut out = fs::OpenOptions::new().append(true).open(file(&a)).unwrap();
+            writeln!(out, "{row}").unwrap();
+        };
+        for (setting, value, success) in [
+            ("model", "haiku", "Set model to \x1b[1mHaiku 4.5\x1b[22m"),
+            ("effort", "high", "Set effort level to high: Comprehensive"),
+        ] {
+            append(
+                json!({"type":"user","uuid":setting,"message":{"content":format!("<command-name>/{setting}</command-name><command-args>{value}</command-args>")}}),
+            );
+            assert_ne!(
+                history()["settingReceipt"]["command"],
+                format!("/{setting} {value}")
+            );
+            append(
+                json!({"type":"user","uuid":format!("receipt-{setting}"),"parentUuid":setting,
+                "message":{"content":format!("<local-command-stdout>{success}</local-command-stdout>")}}),
+            );
+            assert_eq!(
+                history()["settingReceipt"]["command"],
+                format!("/{setting} {value}")
+            );
+            assert_eq!(history()["session"][setting], value);
+        }
+        assert_eq!(history()["session"]["model"], "haiku");
+        let goal = |event: &str, met: bool| {
+            append(json!({"type":"attachment","uuid":event,
+            "attachment":{"type":"goal_status","condition":"fixture","met":met}}))
+        };
+        goal("active", false);
+        let mark = |event: &str, status| {
+            api(
+                format!("/api/providers/dedicated/{a}/goal"),
+                json!({"event":event,"status":"paused"}),
+                status,
+            )
+        };
+        mark("active", 409).await;
+        goal("complete", true);
+        append(
+            json!({"type":"system","uuid":"clear","commandRun":{"command":"goal","args":"clear"}}),
+        );
+        mark("wrong", 409).await;
+        mark("complete", 200).await;
+        assert_eq!(history()["goal"]["status"], "paused");
+        goal("resume", false);
+        assert_eq!(history()["goal"]["status"], "active");
+        mark("complete", 409).await;
         let original = file(&a);
         let old = original.with_extension("old");
         fs::rename(&original, &old).unwrap();

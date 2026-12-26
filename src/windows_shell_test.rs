@@ -203,6 +203,10 @@ async fn exercise() {
     assert!(
         matches!(attach(&tx,&a,"https://bad.invalid",&init).await,Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==403)
     );
+    let mut wrong = init.clone();
+    wrong["purpose"] = json!("claude");
+    let mut refused=attach(&tx,&a,origin,&wrong).await.unwrap();
+    wait_for(&mut refused,"TRANSCRIPT_UNAVAILABLE").await;
     for k in ["bootId", "assetRevision", "shellProtocolVersion"] {
         let mut stale = init.clone();
         stale[k] = json!("old");

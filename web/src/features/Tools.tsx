@@ -16,6 +16,7 @@ export type Overlay = {
 };
 export type ToolView = Pick<View, "id"|"cwd"|"attachment"|"activeTurnId"|"lastStoredTurnId"> & {
   claudeBase?:string;
+  fileRead?:boolean;
   objective?:string;
   execute?:(command:string, objective?:string)=>Promise<void>;
 };
@@ -396,7 +397,7 @@ export function Tools({
   insert: (s: string) => void;
   disabled: boolean;
 }) {
-  const files = menu.panel === "files";
+  const files = menu.panel === "files" && view.fileRead !== false;
   const palette = menu.panel === "palette" ? document.getElementById("task-palette") : null;
   useEffect(() => {
     if (!palette) return;
@@ -415,7 +416,7 @@ export function Tools({
       >
         /
       </button>
-      {view.cwd && (
+      {view.fileRead !== false && view.cwd && (
         <button
           aria-label={t("文件", "Files")}
           disabled={disabled}

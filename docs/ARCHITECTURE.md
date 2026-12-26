@@ -16,7 +16,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 ### 平台能力与新建意图
 
-`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供只读历史，禁用结构化任务、上传和共享发现。Linux 上 Codex App Server 与本地可执行程序分别判断。
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，禁用结构化任务、上传和共享发现。Linux 上 Codex App Server 与本地可执行程序分别判断。
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 仅适用于 Linux 的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
@@ -26,7 +26,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 同一 Windows 程序保留内部 `--pty-agent` 入口。代理使用独立控制台、当前用户专属的本地命名管道和双向握手，每个代理独占一棵进程树。未完成登记、接回与退出确认之前，HTTP 默认仍采用上述进程内策略，`terminalRecovery` 保持关闭。实现边界与测试命令见[独立终端宿主验证](validation/windows-host.md)。
 
-Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。点击后可分页查看只读对话记录，未绑定时仍可进入原始终端。读取历史不会连接写入通道，`claudeChat` 保持关闭。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
+Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。授权后点击已绑定的卡片进入聊天，未绑定时使用原始终端。聊天使用 `/shell` 的专用模式和 `purpose=claude`，与终端共用同一个独占名额，建连及派发输入前均校验转录绑定。模型与强度依据同会话原命令及其子事件确认，只有读取到相应的原生目标事件后才能标注暂停或删除状态。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
 
 ### Windows 本地目录契约
 
@@ -129,7 +129,8 @@ jmux/
 |terminalWrite / preferences|按配置|按配置|
 |mirrorRead / tmuxDiscovery|提供只读镜像|关闭|
 |claudeHistory|提供专用 Claude 历史|需终端授权及可靠绑定，管理归档另需偏好授权|
-|claudeChat / fileRead / upload|需可靠绑定，上传另受配置约束|关闭|
+|claudeChat|仅专用 Claude|需终端授权与存活的已绑定进程|
+|fileRead / upload|需可靠绑定，上传另受配置约束|关闭|
 |notifications / quota|可读取，修改需偏好授权|关闭|
 |terminalRecovery|支持恢复|关闭|
 

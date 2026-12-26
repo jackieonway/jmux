@@ -74,7 +74,8 @@ export async function waitForGoal(
 ) {
   for (let i = 0; i < 20; i++) {
     await new Promise((resolve) => setTimeout(resolve, 350));
-    const { goal } = await read<{ goal?: Goal }>(base + "/history", signal);
+    const { session, goal } = await read<{ session:{id:string}; goal?: Goal }>(base + "/history", signal);
+    if (encodeURIComponent(session?.id) !== base.split("/").at(-1)) throw Error();
     if (
       goal?.event &&
       goal.event !== previous?.event &&

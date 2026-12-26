@@ -462,6 +462,25 @@ async fn dedicated_loop(
     #[cfg(target_os = "linux")]
     let connection = crate::dedicated::connect(&state, session.user.id, id).await;
     #[cfg(windows)]
+    let chat = init["purpose"] == "claude";
+    #[cfg(windows)]
+    if chat {
+        let terminals = state.terminals.clone();
+        let id = id.to_owned();
+        let user = session.user.id;
+        if !tokio::task::spawn_blocking(move || terminals.chat_bound(user, &id))
+            .await
+            .unwrap_or(false)
+        {
+            let _ = sender
+                .send(text_frame(
+                    &json!({"type":"error","code":"TRANSCRIPT_UNAVAILABLE"}),
+                ))
+                .await;
+            return;
+        }
+    }
+    #[cfg(windows)]
     let connection = state.terminals.connect(session.user.id, id);
     let Some(mut pipe) = connection else {
         let _ = sender
@@ -482,10 +501,15 @@ async fn dedicated_loop(
     let permitted = {
         let weak = Arc::downgrade(&state);
         let token = token.clone();
+        let id = id.to_owned();
+        let user = session.user.id;
         Arc::new(move || {
             let Some(state) = weak.upgrade() else {
                 return false;
             };
+            if chat && !state.terminals.chat_bound(user, &id) {
+                return false;
+            }
             let _guard = state.connections.admission.read().unwrap();
             Capability::Terminal.enabled()
                 && auth::get_authenticated_session(&state, &token).is_some()

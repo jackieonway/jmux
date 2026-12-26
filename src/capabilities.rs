@@ -89,7 +89,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":linux,"codexControl":control,
         "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":linux,
-        "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux,
+        "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
@@ -157,7 +157,10 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                 || path.starts_with("/api/settings/"))
                 && !(matches!(
                     path,
-                    "/api/providers/dedicated/{id}/history" | "/api/jmux/claude/archive"
+                    "/api/providers/dedicated/{id}/history"
+                        | "/api/jmux/claude/archive"
+                        | "/api/providers/dedicated/{id}/goal"
+                        | "/api/providers/dedicated/{id}/skills"
                 ) && Terminal.enabled())
                 && !matches!(
                     path,

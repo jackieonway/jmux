@@ -301,7 +301,7 @@ export function NewSession({
               }}/>}
             {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
           </div>}
-          {(codexControl || models.length > 0) && <>
+          {(form.cli === "claude" || codexControl || models.length > 0) && <>
           <label>
             {t("模型", "Model")}{models.length > 0 && ` (${models.length})`}
             <select value={form.model} onChange={(e) => edit({ ...form, model: e.target.value, effort: "" })}>

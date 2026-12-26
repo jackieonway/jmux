@@ -20,7 +20,7 @@ export function Suggestions({
   t,
   pick,
 }: {
-  view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string };
+  view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
   initial?: {cli: string; server: Server};
   value: string;
   cursor: number;
@@ -33,7 +33,7 @@ export function Suggestions({
   const before = value.slice(0, cursor);
   const match = /(?:^|\s|[^\x00-\x7f](?=[@$/]))([@$\/])([^\s]*)$/.exec(before);
   const trigger =
-      match?.[1],
+      match?.[1] === "@" && view.fileRead === false ? undefined : match?.[1],
     query = match?.[2] || "";
   const start = match ? cursor - query.length - 1 : cursor;
   const [skills, setSkills] = useState<Skill[]>([]);

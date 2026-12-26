@@ -236,6 +236,8 @@ async function main() {
   browser = await chromium.launch({
     executablePath: chromium.executablePath(),
     args: [
+      // 配对页比较整帧字节，避免局部重绘在输入框外留下不同的边缘像素。
+      "--disable-partial-raster",
       "--host-resolver-rules=MAP jmux.test 127.0.0.1",
       "--no-proxy-server",
       "--ignore-certificate-errors-spki-list=" +

@@ -442,3 +442,51 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// 技能与命令只读取已授权项目或本机 Claude 配置内的 Markdown 元数据。
+pub fn skill_metadata(path: &Path, limit: usize) -> Vec<(String, String)> {
+    use std::io::Read;
+    let Some(root) = path.to_str().and_then(|s| local_path(s, true)) else {
+        return Vec::new();
+    };
+    let Some(pinned) = open(&root, "") else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&pinned.path) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| valid(name))
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let entry = root.join(&name);
+            let folder = pin(&entry, &mut Sha256::new());
+            let path = if folder.is_some() {
+                entry.join("SKILL.md")
+            } else if name.ends_with(".md") {
+                entry
+            } else {
+                return None;
+            };
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .ok()?;
+            identify(&file, &path, &mut Sha256::new(), false)?;
+            if !crate::windows_data::owns_file(&file) {
+                return None;
+            }
+            let mut text = String::new();
+            file.take(64 * 1024).read_to_string(&mut text).ok()?;
+            Some((name, text))
+        })
+        .take(limit)
+        .collect()
+}

@@ -26,10 +26,11 @@ function choicesOnScreen(lines:string[]): Choice[] {
   });
   return choices.length >= 2 && choices.length <= 9 && choices.filter(c => c.selected).length === 1 && new Set(choices.map(c => c.number)).size === choices.length ? choices : [];
 }
-type Pending = {text:string; seen:string[]; imageOnly:boolean; preserveDraft?:boolean};
+type Pending = {text:string; seen:string[]; imageOnly:boolean; preserveDraft?:boolean; previousEvent?:string};
 export type ClaudeDraft = Extras & {text:string; files:File[]; pending:Pending | null; refs?: Reference[]};
-type Detail = { goal?:Goal|null; session: { id: string; title: string; provider: string; model?: string; effort?:string; cwd:string }; messages: Turn[]; hasMore: boolean; cursorLost: boolean };
+type Detail = { settingReceipt?:{event:string;command:string}; goal?:Goal|null; session: { id: string; title: string; provider: string; model?: string; effort?:string; cwd:string }; messages: Turn[]; hasMore: boolean; cursorLost: boolean };
 export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: initialTerminal }: { id: string; server: Server; t: Translate; menu: Menu; drafts:Map<string, ClaudeDraft>; back:()=>void; terminal?:boolean }) {
+  const [fallback,setFallback] = useState(false);
   const [screen, setScreen] = useState<"loading" | "chat" | "terminal">(initialTerminal ? "terminal" : "loading");
   const [detail, setDetail] = useState<Detail>();
   const [title, setTitle] = useState("");
@@ -66,6 +67,9 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
   const [question, setQuestion] = useState<QuestionScreen>();
   const choicesRef = useRef<Choice[]>([]);
   const promptSignature = useRef("");
+  const painting = useRef(false);
+  const rawRef = useRef(false);
+  rawRef.current = rawPrompt;
   const [choices, setChoices] = useState<Choice[]>([]);
   const selecting = useRef(false);
   const [promptOpen, setPromptOpen] = useState(false);
@@ -102,6 +106,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       const entry = result.sessions.find(row => row.id === id);
       setTitle(entry?.title || "");
       const supported = server.capabilities.claudeHistory === true && entry?.provider === "claude" && entry.claudeSessionId === id;
+      setFallback(!supported && entry?.provider === "claude");
       setChatAvailable(supported);
       setScreen(supported && !initialTerminal ? "chat" : "terminal");
     }).catch(() => { if (!c.signal.aborted) setScreen("terminal"); });
@@ -117,7 +122,9 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         const page = await read<Detail>(base + "/history", c.signal);
         if (page.session.id !== id || page.cursorLost) throw Error();
         setDetail(old => old ? {...page, messages:[...new Map([...old.messages, ...page.messages].map(row => [row.id, row])).values()], hasMore:old.hasMore} : page); setError("");
-        if (pending && page.messages.some(m => m.role === "user" && !pending.seen.includes(m.id) && (pending.imageOnly ? !!m.userImages?.length : claudeUserText(m).trim() === pending.text.trim()))) {
+        if (pending && (pending.preserveDraft ?
+          !!page.settingReceipt?.event && page.settingReceipt.event !== pending.previousEvent && page.settingReceipt.command === pending.text :
+          page.messages.some(m => m.role === "user" && !pending.seen.includes(m.id) && (pending.imageOnly ? !!m.userImages?.length : claudeUserText(m).trim() === pending.text.trim())))) {
           if (!pending.preserveDraft) { setDraft(""); setRefs([]); setFiles([]); setSkills([]); }
           else setModelNotice("");
           setPending(null);
@@ -160,19 +167,21 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       term.open(emulator.current);
       const x = term;
       terminal.current = x;
-      x.onData(data => { if (new TextEncoder().encode(data).length <= 16384) promptKey(data); });
+      x.onData(data => { if ((rawRef.current || !promptSignature.current) && new TextEncoder().encode(data).length <= 16384) promptKey(data); });
       ws = new WebSocket(new URL("/shell", location.href.replace(/^http/, "ws")));
       ws.binaryType = "arraybuffer";
       socket.current = ws;
       const active = ws;
       timer = window.setTimeout(() => active.close(), 12000);
-      active.onopen = () => active.send(JSON.stringify({ type: "init", mode: "dedicated", shellProtocolVersion: 2, bootId: server.bootId, assetRevision: server.assetRevision, sessionId: id }));
+      active.onopen = () => active.send(JSON.stringify({ type: "init", mode: "dedicated", purpose: "claude", shellProtocolVersion: 2, bootId: server.bootId, assetRevision: server.assetRevision, sessionId: id }));
       active.onmessage = event => {
         if (event.data instanceof ArrayBuffer) {
           setInputReady(false); inputReadyRef.current = false;
+          painting.current = true;
           const revision = ++frame;
           x.write(new Uint8Array(event.data), () => {
             if (cancelled || revision !== frame) return;
+            painting.current = false;
             const buffer = x.buffer.active;
             const lines = Array.from({length:x.rows}, (_, i) => buffer.getLine(buffer.baseY + i)?.translateToString(true) || "");
             const ask = readClaudeQuestion(lines);
@@ -180,9 +189,10 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
             setQuestion(ask);
             const currentChoices = ask ? [] : choicesOnScreen(lines);
             const first = currentChoices[0];
-            setPromptText(first ? lines.slice(0, first.row).join("\n").trim() : "");
+            const title = first ? lines.slice(0, first.row).join("\n").trim() : "";
+            setPromptText(title);
             choicesRef.current = currentChoices; setChoices(currentChoices);
-            const signature = ask?.key || currentChoices.map(choice => `${choice.number}:${choice.label}`).join("|");
+            const signature = ask?.key || (first ? JSON.stringify([title,currentChoices.map(c=>[c.number,c.label])]) : "");
             if (signature && signature !== promptSignature.current) { setRawPrompt(false); setPromptOpen(true); }
             promptSignature.current = signature;
             // Claude replaces the shortcuts hint with a mode indicator in plan mode.
@@ -199,6 +209,13 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         }
         try {
           const data = JSON.parse(event.data);
+          if (data.type === "error" && data.code === "TRANSCRIPT_UNAVAILABLE") {
+            setError(t("转录绑定已失效，请切换到原终端。","Transcript changed. Open the original terminal."));
+            active.onclose = null;
+            active.close();
+            setConnected(false); setInputReady(false); inputReadyRef.current=false;
+            return;
+          }
           if (data.type === "alive") window.clearTimeout(timer);
           if (data.type === "ready" && data.sessionId === id) {
             window.clearTimeout(timer);
@@ -225,14 +242,16 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       window.removeEventListener("online", resume);
       window.removeEventListener("pageshow", resume);
       window.removeEventListener("pagehide", detach);
+      painting.current=false;
       questionRef.current = undefined; setQuestion(undefined);
       setPromptOpen(false); socket.current = undefined; setConnected(false); setInputReady(false); choicesRef.current = []; promptSignature.current = ""; setChoices([]); ws?.close(); term?.dispose(); terminal.current = undefined; };
   }, [screen, attempt, id, server]);
   function promptKey(data:string) {
     const ws = socket.current;
-    if (selecting.current) return;
+    const signature=promptSignature.current;
+    if (selecting.current || painting.current) return;
     keyQueue.current = keyQueue.current.then(async () => {
-      if (socket.current !== ws || ws?.readyState !== WebSocket.OPEN || !promptOpenRef.current) return;
+      if (socket.current !== ws || ws?.readyState !== WebSocket.OPEN || !promptOpenRef.current || document.hidden || painting.current || promptSignature.current!==signature) return;
       ws.send(JSON.stringify({type:"input",data}));
       await new Promise(resolve => setTimeout(resolve, 150));
     });
@@ -242,7 +261,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     if(!ws || !question || selecting.current) throw Error();
     selecting.current = true;
     const current = () => socket.current===ws && ws.readyState===WebSocket.OPEN &&
-      !document.hidden && promptOpenRef.current ? questionRef.current : undefined;
+      !painting.current && !document.hidden && promptOpenRef.current ? questionRef.current : undefined;
     try {
       await answerQuestion(question,selected,text,current,data=>{
         if(current()?.key!==question.key) throw Error();
@@ -254,11 +273,14 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     const ws = socket.current, initial = choicesRef.current;
     const target = initial.findIndex(c => c.number === number), selected = initial.findIndex(c => c.selected);
     if (selecting.current || !promptOpenRef.current || !ws || ws.readyState !== WebSocket.OPEN || target < 0 || selected < 0) return;
-    const signature = initial.map(c => `${c.number}:${c.label}`).join("|");
+    const signature = promptSignature.current;
+    const same = () => signature && promptSignature.current === signature && socket.current === ws &&
+      ws.readyState === WebSocket.OPEN && !painting.current && promptOpenRef.current && !document.hidden;
     selecting.current = true;
     try {
       let current = selected;
       while (current !== target) {
+        if (!same() || !choicesRef.current[current]?.selected) throw Error();
         const step = target > current ? 1 : -1;
         ws.send(JSON.stringify({type:"input",data:step > 0 ? "\x1b[B" : "\x1b[A"}));
         const expected = current + step;
@@ -266,25 +288,29 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         for (let n = 0; n < 20; n++) {
           await new Promise(resolve => setTimeout(resolve, 50));
           const now = choicesRef.current;
-          if (socket.current !== ws || ws.readyState !== WebSocket.OPEN || now.map(c => `${c.number}:${c.label}`).join("|") !== signature) throw Error();
+          if (!same()) throw Error();
           if (now[expected]?.selected) { confirmed = true; break; }
         }
         if (!confirmed) throw Error();
         current = expected;
       }
       const now = choicesRef.current;
-      if (now.map(c => `${c.number}:${c.label}`).join("|") !== signature || !now[target]?.selected) throw Error();
+      if (!same() || !now[target]?.selected) throw Error();
       ws.send(JSON.stringify({type:"input",data:"\r"}));
     } catch { setActionError(t("提示内容已变化，请重新选择。", "The prompt changed; choose again.")); }
     finally { selecting.current = false; }
   }
+  function maySubmit(ws:WebSocket) {
+    return socket.current === ws && ws.readyState === WebSocket.OPEN && !painting.current &&
+      !document.hidden && !choicesRef.current.length && !questionRef.current && !runningRef.current;
+  }
   async function command(text:string) {
     const ws=socket.current;
-    if(!ws || !inputReadyRef.current || ws.readyState!==WebSocket.OPEN || pending || uploading || sendLock.current || /[\x00-\x09\x0b-\x1f\x7f]/.test(text) || new TextEncoder().encode(text).length>12000)throw Error();
+    if(!ws || !inputReadyRef.current || !maySubmit(ws) || pending || uploading || sendLock.current || /[\x00-\x09\x0b-\x1f\x7f]/.test(text) || new TextEncoder().encode(text).length>12000)throw Error();
     inputReadyRef.current=false;setInputReady(false);
     ws.send(JSON.stringify({type:"input",data:`\x1b[200~${text}\x1b[201~`}));
     await new Promise(resolve=>setTimeout(resolve,150));
-    if(socket.current!==ws || ws.readyState!==WebSocket.OPEN || choicesRef.current.length)throw Error();
+    if(!maySubmit(ws))throw Error();
     ws.send(JSON.stringify({type:"input",data:"\r"}));
   }
   async function changeGoal(action:string, value?:string){
@@ -320,12 +346,13 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         await waitForGoal(base,goal,objective,signal);
       }
       const page=await read<Detail>(base+"/history",signal);
+      if(page.session.id!==id || socket.current!==connection)throw Error();
       setDetail(old=>old?{...old,goal:page.goal}:old);
       return true;
     }catch{setGoalError(t("目标操作未确认，请检查终端和当前任务状态。","Goal not confirmed. Check the terminal."));return false;}
     finally{goalLock.current=false;setGoalBusy(false);}
   }
-  const view:ToolView={id,cwd:detail?.session.cwd,attachment:id,activeTurnId:null,lastStoredTurnId:null,claudeBase:base,objective:goalSeed,
+  const view:ToolView={id,fileRead:server.capabilities.fileRead,cwd:detail?.session.cwd,attachment:id,activeTurnId:null,lastStoredTurnId:null,claudeBase:base,objective:goalSeed,
     execute:async(name,value)=>{
       if(name==="goal"){if(!await changeGoal("goal",value))throw Error();if(/^\/goal(?:\s|$)/.test(draft.trim())){setDraft("");setRefs([]);}return;}
       if(!["compact","review","cost","help"].includes(name))throw Error();
@@ -350,7 +377,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     const text=selection.effort?`/effort ${selection.effort}`:`/model ${option.gatewayModel || selection.model}`;
     try{
       await command(text);setStaged({});
-      setPending({text,seen:detail?.messages.map(m=>m.id)||[],imageOnly:false,preserveDraft:true});
+      setPending({text,seen:detail?.messages.map(m=>m.id)||[],imageOnly:false,preserveDraft:true,previousEvent:detail?.settingReceipt?.event});
       setModelNotice(selection.effort?t("请核对终端，强度可能同时改变 Claude 默认设置。","Check terminal; effort may change Claude defaults."):t("请核对 Claude 的设置结果。","Check Claude's response."));
       if(modelOpen)menu.back();
     }catch{setActionError(t("设置未确认，请检查终端。","Check terminal for setting status."));}
@@ -386,7 +413,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         images = stored.images; attachments = stored.attachments;
         if (!Array.isArray(images) || !Array.isArray(attachments)) throw Error();
       }
-      if (socket.current !== ws || ws.readyState !== WebSocket.OPEN || !inputReadyRef.current) throw Error();
+      if (!maySubmit(ws) || !inputReadyRef.current) throw Error();
       const manifest = attachments.map(f => `${f.name}: ${f.path}`).join("\n");
       const finalText = [text, manifest && `用户上传的附件（请按需读取）：\n${manifest}`].filter(Boolean).join("\n\n");
       inputReadyRef.current = false; setInputReady(false);
@@ -401,7 +428,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         ws.send(JSON.stringify({type:"input", data:`\x1b[200~${finalText}\x1b[201~`}));
         await new Promise(resolve => setTimeout(resolve, 100));
       }
-      if (socket.current !== ws || ws.readyState !== WebSocket.OPEN) throw Error();
+      if (!maySubmit(ws)) throw Error();
       ws.send(JSON.stringify({type:"input", data:"\r"}));
     } catch { setActionError(t("发送未确认，请检查终端；草稿和附件已保留。", "Send was not confirmed; check the terminal. Draft and attachments were kept.")); }
     finally { sendLock.current = false; setUploading(false); }
@@ -424,7 +451,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     </button> : <button type="button" aria-label={t("详情", "Details")} onClick={() => menu.open("info")}><Icon name="more" size={19} /></button>}
   </header>;
   if (screen === "loading") return <>{header}<main>{t("加载中…", "Loading…")}</main></>;
-  if (!chat) return <>{header}<TerminalPane autoConnect={initialTerminal} id={id} server={server} t={t} menu={menu} /></>;
+  if (!chat) return <>{header}<TerminalPane autoConnect={initialTerminal || fallback} id={id} server={server} t={t} menu={menu} /></>;
   if (!server.capabilities.claudeChat) return <div className="dedicated-chat conversation" data-phase="offline">
     {header}
     <small className="px-4">{t("对话记录 · 只读", "History · Read only")}</small>
@@ -437,7 +464,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     {connected && <span className="sr-only">{t("已连接 Claude", "Connected to Claude")}</span>}
     {error && <p role="alert">{error}</p>}
     {actionError && <p role="alert">{actionError}</p>}
-    {detail && <Timeline documentContext={detail.session.cwd ? {id,attachment:id,cwd:detail.session.cwd,claudeBase:base} : undefined} provider="Claude" t={t} rows={transcript(detail.messages, base, true)} earlier={detail.hasMore ? earlier : undefined} />}
+    {detail && <Timeline documentContext={server.capabilities.fileRead && detail.session.cwd ? {id,attachment:id,cwd:detail.session.cwd,claudeBase:base} : undefined} provider="Claude" t={t} rows={transcript(detail.messages, base, true).map(row=>server.capabilities.fileRead ? row : {...row,pictures:[]})} earlier={detail.hasMore ? earlier : undefined} />}
     {!detail && !error && <p>{t("正在读取对话…", "Loading conversation…")}</p>}
     <KeyboardAssist t={t} />
     <footer>
