@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::routes::status_metrics::{Interfaces, NetworkSampler};
 use crate::util::now_ms;
 
 #[derive(Debug, Clone, Copy)]
@@ -17,21 +18,15 @@ struct CpuTimes {
     total: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct NetCounters {
-    rx: f64,
-    tx: f64,
-}
-
 #[derive(Debug, Clone)]
 struct Sample {
     at: i64,
     cpu: Option<CpuTimes>,
-    network: Option<NetCounters>,
 }
 
 #[derive(Default)]
 pub struct StatusSampler {
+    network: NetworkSampler,
     previous: Mutex<Option<Sample>>,
 }
 
@@ -77,18 +72,20 @@ fn parse_meminfo(text: &str) -> Option<MemInfo> {
         map.insert(key.to_string(), num * 1024.0);
     }
     let total = *map.get("MemTotal")?;
-    let available = map.get("MemAvailable").copied().unwrap_or_else(|| {
-        map.get("MemFree").copied().unwrap_or(0.0)
-            + map.get("Buffers").copied().unwrap_or(0.0)
-            + map.get("Cached").copied().unwrap_or(0.0)
-    });
+    let available = map
+        .get("MemAvailable")
+        .copied()
+        .or_else(|| Some(map.get("MemFree")? + map.get("Buffers")? + map.get("Cached")?))?;
+    if !total.is_finite() || total <= 0.0 || !available.is_finite() || available < 0.0 {
+        return None;
+    }
     Some(MemInfo {
         total,
         available: available.min(total),
     })
 }
 
-fn parse_netdev(text: &str) -> Option<NetCounters> {
+fn parse_netdev(text: &str) -> Interfaces {
     fn virtual_iface(name: &str) -> bool {
         const PREFIXES: [&str; 13] = [
             "lo",
@@ -107,31 +104,34 @@ fn parse_netdev(text: &str) -> Option<NetCounters> {
         ];
         PREFIXES.iter().any(|p| name.starts_with(p)) || name.starts_with("zt")
     }
-    let mut rx = 0.0;
-    let mut tx = 0.0;
-    let mut seen = false;
+    let mut interfaces = Interfaces::new();
     for line in text.lines() {
-        let Some(sep) = line.find(':') else { continue };
-        let name = line[..sep].trim();
+        let Some((name, counters)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
         if name.is_empty() || name.contains('|') || virtual_iface(name) {
             continue;
         }
-        let fields: Vec<f64> = line[sep + 1..]
-            .split_whitespace()
-            .filter_map(|v| v.parse::<f64>().ok())
-            .collect();
-        if fields.len() < 9 || !fields[0].is_finite() || !fields[8].is_finite() {
-            continue;
+        let mut counters = counters.split_whitespace();
+        let rx = counters.next().and_then(|n| n.parse::<u64>().ok());
+        let tx = counters.nth(7).and_then(|n| n.parse::<u64>().ok());
+        if let (Some(rx), Some(tx)) = (rx, tx) {
+            interfaces.insert(name.to_owned(), (rx, tx));
         }
-        rx += fields[0];
-        tx += fields[8];
-        seen = true;
     }
-    if seen {
-        Some(NetCounters { rx, tx })
-    } else {
-        None
-    }
+    interfaces
+}
+
+#[test]
+fn network_linux_skips_loopback_and_malformed_counters() {
+    let counters = parse_netdev(
+        "lo: 10 0 0 0 0 0 0 0 21
+eth0: 30 0 0 0 0 0 0 0 41
+eth1: x 10 0 0 0 0 0 0 0 21
+veth2: 10 0 0 0 0 0 0 0 21",
+    );
+    assert_eq!(counters, Interfaces::from([("eth0".into(), (30, 41))]));
 }
 
 fn clamp_percent(value: f64) -> f64 {
@@ -195,11 +195,9 @@ fn device_of(_path: &str) -> Option<u64> {
 
 async fn take_sample() -> Sample {
     let stat = fs::read_to_string("/proc/stat").ok();
-    let net = fs::read_to_string("/proc/net/dev").ok();
     Sample {
         at: now_ms(),
         cpu: stat.as_deref().and_then(parse_proc_stat),
-        network: net.as_deref().and_then(parse_netdev),
     }
 }
 
@@ -215,21 +213,14 @@ impl StatusSampler {
             }
         };
         let current = take_sample().await;
-        let elapsed = current.at - base.at;
         let cpu = match (base.cpu, current.cpu) {
             (Some(a), Some(b)) => cpu_usage_percent(a, b),
             _ => None,
         };
-        let network = match (base.network, current.network) {
-            (Some(a), Some(b)) if elapsed > 0 => {
-                let seconds = elapsed as f64 / 1000.0;
-                Some(json!({
-                    "rxBytesPerSecond": ((b.rx - a.rx).max(0.0)) / seconds,
-                    "txBytesPerSecond": ((b.tx - a.tx).max(0.0)) / seconds,
-                }))
-            }
-            _ => None,
-        };
+        let interfaces = fs::read_to_string("/proc/net/dev")
+            .map(|net| parse_netdev(&net))
+            .unwrap_or_default();
+        let network = self.network.sample(interfaces);
         *self.previous.lock().unwrap() = Some(current);
         (cpu, network)
     }
@@ -286,8 +277,7 @@ impl StatusSampler {
                     .next()
                     .and_then(|v| v.parse::<f64>().ok())
             })
-            .unwrap_or(0.0)
-            .floor() as i64;
+            .map(|n| n.floor() as i64);
         let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
         let environment = if cfg!(not(target_os = "linux")) {
             "other"

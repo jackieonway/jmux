@@ -12,7 +12,7 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
-Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页只列出和新建本机 Codex 专用终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 不读取 Linux 资源、任务或 CLI 额度，也不启动 tmux、systemd 或 Linux PTY 代理。
+Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页只列出和新建本机 Codex 专用终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 不读取 Linux 资源、任务或 CLI 额度，也不启动 tmux、systemd 或 Linux PTY 代理。
 
 ### 平台能力与新建意图
 
@@ -244,7 +244,9 @@ Codex 有两种提问通道。`item/tool/requestUserInput` 使用原请求令牌
 
 ### 7.6 状态与通知
 
-- 状态页显示采样值：系统资源、会话/任务、Codex 配额、Claude 配额和本地告警；过期显示未知，不把缺项显示为 0。
+- 三端状态页分别展示系统资源、网络、专用终端容量、CLI 检测和已提供的配额窗口。资源和容量使用率达到 90% 提示临界，达到 100% 提示已用尽。样本超过 60 秒或刷新失败时标为过期。
+- Windows 从 IP Helper 的 GetIfTable2 读取工作中硬件接口，Linux 与 WSL2 从 /proc/net/dev 读取并过滤回环及常见虚拟接口。服务端按网卡身份分别计算累计字节增量再求和，首次采样、网卡变化、计数器回退、间隔不足 100 毫秒或超过 60 秒均显示未知。
+- 状态接口的 terminals 仅统计当前账号，包含存活的归档终端和任务绑定终端。Windows 计入启动预留，Linux 创建锁被占用或无法核实监听状态时返回未知。CLI 检测复用启动时的程序查找逻辑，不代表已登录或控制通道可用。
 - 资源 90% 为本地占用提示阈值，未接入推送；保存通知偏好不等于告警已投递。
 - Claude 配额通过安装 status-line 脚本采集；脚本安装失败只降级采集，不阻塞服务启动。
 - `push.rs` 使用设备订阅、公钥和 VAPID 向浏览器推送服务发送加密消息，只包含事件类型与导航 ID，不包含消息正文。只接受已知推送域名的 HTTPS 端点，不跟随重定向，404/410 移除失效订阅。发送前检查设备版本和账号偏好，退出或撤销后不再向该绑定发送。

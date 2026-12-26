@@ -29,6 +29,8 @@ pub struct AppState {
     pub events: broadcast::Sender<String>,
     #[cfg(target_os = "linux")]
     pub metrics: StatusSampler,
+    #[cfg(windows)]
+    pub(crate) network: crate::routes::status_metrics::NetworkSampler,
     pub claude_refresh: tokio::sync::Mutex<()>,
     pub claude_models: Mutex<crate::tmux::ClaudeModelCache>,
     pub switched_models: Mutex<HashMap<String, (String, i64)>>,
@@ -56,6 +58,8 @@ impl AppState {
             events,
             #[cfg(target_os = "linux")]
             metrics: StatusSampler::default(),
+            #[cfg(windows)]
+            network: Default::default(),
             claude_refresh: tokio::sync::Mutex::new(()),
             claude_models: Mutex::new(crate::tmux::ClaudeModelCache::default()),
             switched_models: Mutex::new(HashMap::new()),

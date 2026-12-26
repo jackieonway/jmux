@@ -17,7 +17,7 @@ type Quota = {
 };
 type Sample = {
   generatedAt?: number;
-  terminals?: {active:number;limit:number;codex:boolean;claude:boolean};
+  terminals?: { active?: number; limit?: number; codex?: boolean; claude?: boolean };
   quotas?: { codex?: Quota; claude?: Quota };
   system?: {
     cpu?: { usagePercent?: number };
@@ -44,7 +44,9 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
       if (document.hidden || busy) return;
       busy = true;
       try {
-        const sample = await read<Sample>("/api/jmux/status", c.signal);
+        const sample = await read<Sample>("/api/jmux/status",
+          AbortSignal.any([c.signal, AbortSignal.timeout(10000)]));
+        if (!sample || typeof sample !== "object") throw Error();
         save(sample);
         fail(false);
         tick(Date.now());
@@ -90,7 +92,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
   };
   const stale = (n: number | undefined, age: number) =>
     !stamp(n) || now - n > age || n - now > 60000;
-  const old = stale(data?.generatedAt, 60000),
+  const old = error || stale(data?.generatedAt, 60000),
     sys = data?.system;
   const alerts: { rank: number; id: string; message: string }[] = [];
   function meter(
@@ -172,7 +174,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
                 ? quotaDuration((w.resetsAt - now) / 60000)
                 : valid(w.windowMinutes) ? quotaDuration(w.windowMinutes) : w.period || w.id),
             w.usedPercent,
-            stale(q.capturedAt, 900000) ||
+            error || stale(q.capturedAt, 900000) ||
               w.expired ||
               (valid(w.resetsAt) && w.resetsAt <= now),
             w.exhausted,
@@ -208,6 +210,18 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         )
       : [meter("disk", t("磁盘", "Disk"))]),
   ];
+  const terminals = data?.terminals;
+  const occupied = terminals?.active, limit = terminals?.limit;
+  const known = valid(occupied) && Number.isSafeInteger(occupied) &&
+    valid(limit) && Number.isSafeInteger(limit) && limit > 0;
+  const capacity = terminals && meter(
+    "capacity", t("终端容量", "Capacity"),
+    known ? 100 * occupied / limit : undefined, old, false,
+    known && !old ? `${occupied} / ${limit}` : "",
+  );
+  const detected = (found?: boolean) => old ? expired
+    : typeof found !== "boolean" ? unknown
+    : found ? t("已检测到", "Detected") : t("未找到", "Not found");
   const alert = alerts.sort((a, b) => b.rank - a.rank)[0];
   const rate = (v?: number) => (valid(v) ? bytes(v) + "/s" : unknown);
   return (
@@ -248,19 +262,6 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
                 : unknown}
           </small>
           <div className="resources">{resources}</div>
-          {data.terminals ? (
-            <>
-              <h2>{t("专用终端","Dedicated terminals")}</h2>
-              {meter("capacity",t("终端容量","Capacity"), 100 * data.terminals.active / data.terminals.limit, old, false,
-                old ? "" : data.terminals.active + " / " + data.terminals.limit)}
-              <article className="card">
-                <h2>{t("命令行工具","Command line tools")}</h2>
-                {(["codex","claude"] as const).map(cli => <p key={cli}>
-                  {cli === "codex" ? "Codex" : "Claude"} · {old ? expired : data.terminals?.[cli] ? t("已检测到","Detected") : t("未找到","Not found")}
-                </p>)}
-              </article>
-            </>
-          ) : <>
           <article className="card">
             <h2>{t("网络", "Network")}</h2>
             {old ? (
@@ -272,8 +273,18 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
               </p>
             )}
           </article>
-          <h2>{t("配额窗口", "Quota windows")}</h2>
-          {quota}
+          {terminals && <>
+            <h2>{t("专用终端", "Dedicated terminals")}</h2>
+            {capacity}
+            <article className="card">
+              <h2>{t("命令行工具", "Command line tools")}</h2>
+              <p>Codex · {detected(terminals.codex)}</p>
+              <p>Claude · {detected(terminals.claude)}</p>
+            </article>
+          </>}
+          {data.quotas && <>
+            <h2>{t("配额窗口", "Quota windows")}</h2>
+            {quota}
           </>}
         </>
       )}

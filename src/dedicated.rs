@@ -69,30 +69,42 @@ fn stale_socket_does_not_consume_session_slot() {
     fs::remove_file(path).unwrap();
 }
 
+static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn list(state: &AppState, user: i64) -> Vec<Value> {
-    let Ok(dir) = root().and_then(fs::read_dir) else {
-        return vec![];
-    };
-    let active = fs::read_to_string("/proc/net/unix")
-        .ok()
-        .map(|table| listening_sessions(&table));
-    dir.flatten()
-        .filter_map(|item| {
-            if !item.file_type().ok()?.is_socket() {
-                return None;
-            }
-            let id = item
-                .file_name()
-                .to_str()?
-                .strip_suffix(".sock")?
-                .parse::<Uuid>()
-                .ok()?;
-            if active.as_ref().is_some_and(|ids| !ids.contains(&id)) {
-                return None;
-            }
-            entry(state, user, id)
-        })
-        .collect()
+    let table = fs::read_to_string("/proc/net/unix").ok();
+    list_from_table(state, user, table.as_deref()).unwrap_or_default()
+}
+
+pub fn occupied(state: &AppState, user: i64) -> Option<usize> {
+    // 启动期间可能尚未创建套接字，无法确定占用量时不能宣称尚有空位。
+    let _guard = LAUNCH.try_lock().ok()?;
+    let table = fs::read_to_string("/proc/net/unix").ok()?;
+    Some(list_from_table(state, user, Some(&table))?.len())
+}
+
+fn list_from_table(state: &AppState, user: i64, table: Option<&str>) -> Option<Vec<Value>> {
+    let dir = root().and_then(fs::read_dir).ok()?;
+    let active = table.map(listening_sessions);
+    Some(
+        dir.flatten()
+            .filter_map(|item| {
+                if !item.file_type().ok()?.is_socket() {
+                    return None;
+                }
+                let id = item
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".sock")?
+                    .parse::<Uuid>()
+                    .ok()?;
+                if active.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    return None;
+                }
+                entry(state, user, id)
+            })
+            .collect(),
+    )
 }
 fn failed() -> AppError {
     AppError::new(
@@ -189,7 +201,6 @@ pub async fn launch(
         None
     };
     let model = resolved.as_deref().unwrap_or(model);
-    static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LAUNCH.lock().await;
     let sessions = list(state, user);
     if let Some(thread) = thread {

@@ -87,3 +87,81 @@ await run(
   },
   (path) => (path === "/api/jmux/status" ? sample : undefined),
 );
+
+let platform, failed;
+const renderings = new Map();
+await run(async ({ browser, base, state }) => {
+  for (platform of ["windows", "linux", "wsl"]) {
+    const page = await browser.newPage({
+      locale: "zh-CN", timezoneId: "UTC", viewport: { width: 390, height: 844 },
+    });
+    page.setDefaultTimeout(5000);
+    await page.clock.install({ time: now });
+    const main = page.locator(".metrics");
+    const refresh = () => main.getByText("刷新", { exact: true }).click();
+    failed = false;
+    sample = {
+      generatedAt: now,
+      system: {
+        environment: platform, cpu: { usagePercent: 89.9 }, memory: { usedPercent: 90 },
+        disks: [{ id: "work", usedPercent: 10 }], network: null,
+      },
+      terminals: { active: 0, limit: 16, codex: false, claude: false },
+      quotas: { claude: { state: "disabled" }, codex: { state: "waiting" } },
+    };
+    await page.goto(base + "/#/status");
+    await main.locator("#capacity").waitFor();
+    const first = await main.innerText();
+    assert.match(first, /↓ 未知 · ↑ 未知/);
+    assert.match(first, /0 \/ 16/);
+    assert.match(first, /Codex · 未找到\s+Claude · 未找到/);
+    assert.match(await main.locator("#cpu").innerText(), /正常/);
+    assert.match(await main.locator("#memory").innerText(), /临界/);
+    const headings = await main.locator("h2").allTextContents();
+    assert.deepEqual(headings, [
+      "系统 · " + platform, "CPU", "内存", "磁盘 · work", "网络",
+      "专用终端", "终端容量", "命令行工具", "配额窗口",
+    ]);
+    for (const active of [2, 16]) {
+      sample.system.network = { rxBytesPerSecond: 1024, txBytesPerSecond: 1048576 };
+      sample.terminals = { active, limit: 16, codex: true, claude: false };
+      await refresh();
+      await main.getByText(active + " / 16", { exact: true }).waitFor();
+      const body = await main.innerText();
+      assert.match(body, /↓ 1.0 KiB\/s · ↑ 1.0 MiB\/s/);
+      assert.match(body, /Codex · 已检测到\s+Claude · 未找到/);
+      const readings = await main.locator("article").allInnerTexts();
+      if (renderings.has(active)) assert.deepEqual(readings, renderings.get(active));
+      else renderings.set(active, readings);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
+    await main.locator("button[data-state=error]").click();
+    assert.equal(await page.evaluate(() => document.activeElement.id), "capacity");
+    failed = true;
+    await refresh();
+    await main.getByText("无法刷新").waitFor();
+    assert.match(await main.innerText(), /Codex · 已过期/);
+    assert.equal(await main.locator("progress").count(), 0);
+    assert.doesNotMatch(await main.innerText(), /已检测到|未找到|KiB|正常|16 \/ 16/);
+    failed = false;
+    sample.terminals = { limit: 16 };
+    sample.system = {};
+    await refresh();
+    await main.getByText("Codex · 未知", { exact: true }).last().waitFor();
+    await main.getByText("无法刷新").waitFor({state:"hidden"});
+    assert.match(await main.locator("#capacity").innerText(), /未知/);
+    assert.doesNotMatch(await main.innerText(), /已检测到|未找到|undefined|0 \/ 16|NaN/);
+    await page.close();
+  }
+  assert.equal(state.writes.length, 0);
+  console.log("三平台模拟通过，资源与容量并列，CLI 缺失、0/2/16 个终端、告警、失败与恢复");
+}, (path, req, res, state) => {
+  if (path === "/api/jmux/capabilities") return {
+    platform: platform === "wsl" ? "linux" : platform,
+    protocolVersion: 2, bootId: "test", assetRevision: state.revision,
+    capabilities: { contractVersion: 1, quota: true },
+  };
+  if (path !== "/api/jmux/status") return;
+  if (failed) { res.writeHead(503); res.end(); return false; }
+  return sample;
+});

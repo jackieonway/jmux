@@ -219,6 +219,16 @@ impl Sessions {
         Ok(Reservation(Arc::downgrade(&self.0), key))
     }
 
+    // 与 reserve 采用相同口径，正在创建以及尚未释放的名额都不可复用。
+    pub fn occupied(&self, user: i64) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(owner, _)| *owner == user)
+            .count()
+    }
+
     pub fn list(&self, user: i64) -> Vec<Value> {
         self.0
             .lock()
@@ -375,11 +385,14 @@ mod tests {
             .filter_map(|j| j.join().unwrap().ok())
             .collect();
         assert_eq!(slots.len(), 16);
+        assert_eq!(sessions.occupied(7), 16);
+        assert_eq!(sessions.occupied(8), 0);
         let e = sessions.reserve(7).err().unwrap();
         assert_eq!(e.status, 409);
         assert_eq!(e.extra["active"], 16);
         assert!(sessions.reserve(8).is_ok());
         drop(slots);
+        assert_eq!(sessions.occupied(7), 0);
         assert!(sessions.reserve(7).is_ok());
     }
     #[test]

@@ -12,6 +12,8 @@ pub mod status;
 #[cfg(windows)]
 #[path = "windows_status.rs"]
 pub mod status;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod status_metrics;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub mod status {
     use crate::{auth, errors::AppError, state::AppState};

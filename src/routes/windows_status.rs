@@ -1,5 +1,6 @@
 //! 只读的 Windows 主机采样，不读取 CLI 历史、代理密钥或终端内容。
-use crate::{auth, errors::AppError, provider_cli, state::AppState};
+use super::status_metrics::{terminals, Interfaces, NetworkSampler};
+use crate::{auth, errors::AppError, state::AppState};
 use axum::{
     extract::State,
     http::HeaderMap,
@@ -10,6 +11,13 @@ use serde_json::{json, Value};
 use std::{os::windows::ffi::OsStrExt, sync::Arc, time::Duration};
 use windows_sys::Win32::{
     Foundation::FILETIME,
+    NetworkManagement::{
+        IpHelper::{
+            FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
+            MIB_IF_TABLE2,
+        },
+        Ndis::IfOperStatusUp,
+    },
     Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{
         SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -56,7 +64,36 @@ fn workspace_disk() -> Option<Value> {
     Some(disk)
 }
 
-fn sample() -> Value {
+fn interfaces() -> Interfaces {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: 成功时 IP Helper 分配包含 NumEntries 行的表，复制完计数即释放。
+    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+        return Interfaces::new();
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let mut result = Interfaces::new();
+    for row in rows {
+        // 只计算正在工作的硬件接口，避免把虚拟交换机或隧道的流量再次累加。
+        if row.OperStatus != IfOperStatusUp
+            || matches!(row.Type, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL)
+            || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+        {
+            continue;
+        }
+        // SAFETY: NET_LUID_LH 的 Value 表示完整的 64 位联合体。
+        let luid = unsafe { row.InterfaceLuid.Value };
+        result.insert(luid.to_string(), (row.InOctets, row.OutOctets));
+    }
+    unsafe { FreeMibTable(table.cast()) };
+    result
+}
+
+fn sample(network: &NetworkSampler) -> Value {
     let start = cpu_times();
     std::thread::sleep(Duration::from_millis(200));
     let percent = start.zip(cpu_times()).and_then(|((i, t), (idle, total))| {
@@ -74,7 +111,7 @@ fn sample() -> Value {
     };
     let uptime = unsafe { GetTickCount64() } / 1000;
     json!({"environment":"Windows x64","uptimeSeconds":uptime,"cpu":{"usagePercent":percent},
-        "memory":memory,"disks":workspace_disk().into_iter().collect::<Vec<_>>()})
+        "network":network.sample(interfaces()),"memory":memory,"disks":workspace_disk().into_iter().collect::<Vec<_>>()})
 }
 
 pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -82,11 +119,11 @@ pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMa
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Ok((system, codex, claude)) = tokio::task::spawn_blocking(|| {
+    let host = state.clone();
+    let Ok((system, capacity)) = tokio::task::spawn_blocking(move || {
         (
-            sample(),
-            provider_cli::resolve("codex").is_some(),
-            provider_cli::resolve("claude").is_some(),
+            sample(&host.network),
+            terminals(Some(host.terminals.occupied(session.user.id))),
         )
     })
     .await
@@ -97,10 +134,22 @@ pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMa
         return AppError::bare(401, "设备登录已失效").into_response();
     }
     Json(json!({"system":system,"generatedAt":crate::util::now_ms(),
-        "terminals":{"active":state.terminals.list(session.user.id).len(),"limit":super::providers::TERMINAL_LIMIT,"codex":codex,"claude":claude}})).into_response()
+        "terminals":capacity}))
+    .into_response()
 }
 
 pub async fn claude_quota() -> Response {
     AppError::new(403, "CONTROL_DISABLED", "当前平台不支持额度采集").into_response()
 }
 pub use claude_quota as update_claude_quota;
+
+#[test]
+#[ignore = "需要工作中的 Windows 物理网卡"]
+fn windows_live_network() {
+    let network = NetworkSampler::default();
+    assert!(sample(&network)["network"].is_null());
+    let second = sample(&network);
+    for key in ["rxBytesPerSecond", "txBytesPerSecond"] {
+        assert!(second["network"][key].as_f64().is_some_and(|n| n >= 0.0));
+    }
+}
