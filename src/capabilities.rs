@@ -85,18 +85,13 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return r;
     }
     let linux = cfg!(target_os = "linux");
-    let control = if linux {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(600),
-            state.codex.rpc("model/list", json!({"limit":1})),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok())
-    } else {
-        false
-    };
+    let transport = state.codex.control_status().await;
+    if let Err(r) = auth::require_auth(&state, &headers) {
+        return r;
+    }
+    let control = linux && transport == "ready";
     let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), linux);
-    Json(json!({"platform":std::env::consts::OS,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
+    Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":linux,"codexControl":control,
         "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":mirror_read(),

@@ -28,6 +28,10 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。授权后点击已绑定的卡片进入聊天，未绑定时使用原始终端。聊天使用 `/shell` 的专用模式和 `purpose=claude`，与终端共用同一个独占名额，建连及派发输入前均校验转录绑定。模型与强度依据同会话原命令及其子事件确认，只有读取到相应的原生目标事件后才能标注暂停或删除状态。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
 
+### Windows Codex 控制端点
+
+Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。JMux 不代启服务，不接管独立 Desktop 实例。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+
 ### Windows 本地目录契约
 
 `GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。

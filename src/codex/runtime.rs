@@ -51,6 +51,8 @@ struct Call {
     result: oneshot::Sender<Result<Value, AppError>>,
 }
 pub struct Runtime {
+    // 账户归属与连接同时确定。无账号探针不能创建用户视图或接收完成通知。
+    owner: Option<i64>,
     pub thread: String,
     pub events: tokio::sync::broadcast::Sender<Value>,
     pub subscribed: OnceCell<()>,
@@ -89,8 +91,13 @@ impl Registry {
             }
             tasks.entry(key).or_default().clone()
         };
-        let rt = cell.get_or_try_init(|| Runtime::connect(path, id)).await?;
-        if !rt.live() {
+        let rt = cell
+            .get_or_try_init(|| async {
+                let ws = Runtime::handshake(path).await?;
+                Ok::<_, AppError>(Runtime::attach(ws, id, Some(session.user.id)))
+            })
+            .await?;
+        if !rt.live() || rt.owner != Some(session.user.id) || rt.thread != id {
             return Err(stale());
         }
         Ok(rt.clone())
@@ -181,7 +188,7 @@ impl Registry {
             .ok_or_else(stale)?
             .to_string();
         validate_thread_id(&id)?;
-        let rt = Runtime::attach(ws, &id);
+        let rt = Runtime::attach(ws, &id, Some(session.user.id));
         rt.watch_completion(state, session.user.id, false);
         let _ = rt.subscribed.set(());
         {
@@ -255,12 +262,18 @@ impl Registry {
             .get(&(session.user.id, id.to_string()))
             .and_then(|v| v.get())
             .ok_or_else(stale)?;
+        if rt.thread != id {
+            return Err(stale());
+        }
         rt.verify(session, view)?;
         Ok(rt.clone())
     }
 }
 impl Runtime {
     pub fn watch_completion(&self, state: &Arc<crate::state::AppState>, user: i64, active: bool) {
+        if self.owner != Some(user) {
+            return;
+        }
         let _ = self.recipient.set((Arc::downgrade(state), user));
         if active {
             self.snapshot
@@ -274,7 +287,7 @@ impl Runtime {
         !self.disconnected.load(Ordering::Acquire) && !self.tx.is_closed()
     }
     pub fn bind(&self, session: &Session) -> Result<String, AppError> {
-        if !self.live() {
+        if self.owner != Some(session.user.id) || !self.live() {
             return Err(stale());
         }
         let mut s = self.snapshot.lock().unwrap();
@@ -294,7 +307,7 @@ impl Runtime {
         Ok(view)
     }
     pub fn verify(&self, session: &Session, view: &str) -> Result<(), AppError> {
-        if !self.live() {
+        if self.owner != Some(session.user.id) || !self.live() {
             return Err(stale());
         }
         let mut s = self.snapshot.lock().unwrap();
@@ -358,22 +371,17 @@ impl Runtime {
             .map_err(|_| timeout())?
             .map_err(|_| codex_offline())?
     }
-    #[cfg(not(unix))]
-    async fn connect(_: &std::path::Path, _: &str) -> Result<Arc<Self>, AppError> {
-        Err(codex_offline())
+    #[cfg(all(windows, test))]
+    pub(super) async fn connect(path: &std::path::Path, id: &str) -> Result<Arc<Self>, AppError> {
+        Ok(Self::attach(Self::handshake(path).await?, id, None))
     }
-    #[cfg(unix)]
-    async fn connect(path: &std::path::Path, id: &str) -> Result<Arc<Self>, AppError> {
-        Ok(Self::attach(Self::handshake(path).await?, id))
-    }
-    #[cfg(unix)]
     async fn handshake(
         path: &std::path::Path,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, AppError> {
+    ) -> Result<tokio_tungstenite::WebSocketStream<ControlStream>, AppError> {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
         tokio::time::timeout(WAIT,async{
-            let socket=tokio::net::UnixStream::connect(path).await.map_err(|_|codex_offline())?;
+            let socket=connect_control(path).await?;
             let (mut ws,_)=tokio_tungstenite::client_async("ws://localhost/",socket).await.map_err(|_|codex_offline())?;
             let init=json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"jmux","version":RUNNING_VERSION},"capabilities":{"experimentalApi":true}}});
             ws.send(Message::text(init.to_string())).await.map_err(|_|codex_offline())?;
@@ -409,7 +417,7 @@ impl Runtime {
         if id == self.thread || slots.contains_key(&key) || slots.len() >= 32 {
             return Err(AppError::new(409, "OUTCOME_UNKNOWN", "Refresh task list."));
         }
-        let rt = Self::attach(ws, id);
+        let rt = Self::attach(ws, id, Some(permit.session.user.id));
         rt.watch_completion(&permit.state, permit.session.user.id, false);
         let _ = rt.subscribed.set(());
         slots.insert(key, Arc::new(OnceCell::new_with(Some(rt))));
@@ -419,13 +427,14 @@ impl Runtime {
     pub(super) async fn fresh(&self, _: &str, _: actions::Permit) -> Result<Value, AppError> {
         Err(codex_offline())
     }
-    #[cfg(unix)]
     fn attach(
-        mut ws: tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        mut ws: tokio_tungstenite::WebSocketStream<ControlStream>,
         id: &str,
+        owner: Option<i64>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(32);
         let rt = Arc::new(Self {
+            owner,
             thread: id.to_owned(),
             events: tokio::sync::broadcast::channel(64).0,
             tx,
@@ -457,7 +466,13 @@ impl Runtime {
     fn observe(&self, packet: Value) -> bool {
         let method = packet["method"].as_str().unwrap_or_default();
         let p = &packet["params"];
-        if p["threadId"] != self.thread || method == "item/tool/call" {
+        if p["threadId"] != self.thread
+            || p["thread"].get("id").is_some_and(|id| id != &self.thread)
+            || p["turn"]
+                .get("threadId")
+                .is_some_and(|id| id != &self.thread)
+            || method == "item/tool/call"
+        {
             return true;
         }
         let mut s = self.snapshot.lock().unwrap();
@@ -514,10 +529,9 @@ impl Runtime {
         }
         true
     }
-    #[cfg(unix)]
     async fn drive(
         handle: &std::sync::Weak<Self>,
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        ws: &mut tokio_tungstenite::WebSocketStream<ControlStream>,
         mut rx: mpsc::Receiver<Call>,
     ) {
         use futures_util::{SinkExt, StreamExt};
@@ -669,5 +683,101 @@ mod tests {
         assert!(next.verify(&b, &v2).is_err());
         mock.abort();
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod isolation {
+    use super::*;
+    use crate::codex::events::Subscription;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{
+        tungstenite::{protocol::Role, Message},
+        WebSocketStream,
+    };
+
+    async fn pair(id: &str, user: Option<i64>) -> (Arc<Runtime>, WebSocketStream<ControlStream>) {
+        #[cfg(unix)]
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        #[cfg(windows)]
+        let (client, server) = tokio::io::duplex(4096);
+        let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        (Runtime::attach(ws, id, user), peer)
+    }
+
+    #[tokio::test]
+    async fn same_thread_distinct_accounts() {
+        let (state, dir) = crate::tests::test_state();
+        let a = Session {
+            user: state.db.ensure_owner_user(),
+            credential_id: Some("same".into()),
+            expires_at_seconds: i64::MAX,
+            version: 1,
+        };
+        let b = Session {
+            user: state
+                .db
+                .create_user("other", "disabled:passkey-only")
+                .unwrap(),
+            ..a.clone()
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (first, mut peer_a) = pair(&id, Some(a.user.id)).await;
+        let (second, mut peer_b) = pair(&id, Some(b.user.id)).await;
+        let (probe, _) = pair(&id, None).await;
+        assert!(probe.bind(&a).is_err());
+        assert!(first.bind(&b).is_err());
+        first.watch_completion(&state, b.user.id, true);
+        assert!(first.recipient.get().is_none());
+        assert!(first.snapshot.lock().unwrap().active_since.is_none());
+        let registry = &state.codex.registry;
+        for (session, rt) in [(&a, &first), (&b, &second)] {
+            registry.0.lock().unwrap().insert(
+                (session.user.id, id.clone()),
+                Arc::new(OnceCell::new_with(Some(rt.clone()))),
+            );
+        }
+        let view_a = first.bind(&a).unwrap();
+        let view_b = second.bind(&b).unwrap();
+        assert!(first.verify(&b, &view_a).is_err());
+        assert!(second.verify(&b, &view_a).is_err());
+        let request =
+            |view: &str| json!({"threadId":id,"attachment":view,"protocolVersion":1,"revision":0});
+        assert!(Subscription::open(&state, b.clone(), &request(&view_a)).is_err());
+        assert!(Subscription::open(&state, a.clone(), &request(&view_b)).is_err());
+        let (mut sub_a, _) = Subscription::open(&state, a.clone(), &request(&view_a)).unwrap();
+        let (mut sub_b, _) = Subscription::open(&state, b.clone(), &request(&view_b)).unwrap();
+        let delta = |thread: &str, text: &str| {
+            Message::text(json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"delta":text}}).to_string())
+        };
+        peer_a.send(delta("other-thread", "wrong")).await.unwrap();
+        peer_a.send(Message::text(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"hidden","threadId":"other-thread"}}}).to_string())).await.unwrap();
+        peer_b.send(Message::text(json!({"method":"item/commandExecution/requestApproval","id":3,"params":{"threadId":"other-thread"}}).to_string())).await.unwrap();
+        peer_a.send(delta(&id, "first")).await.unwrap();
+        peer_b.send(delta(&id, "second")).await.unwrap();
+        let (fa, fb) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(sub_a.next(), sub_b.next())
+        })
+        .await
+        .unwrap();
+        assert_eq!(fa["delta"], "first");
+        assert_eq!(fb["delta"], "second");
+        assert_eq!(fa["revision"], 1);
+        assert_eq!(fb["revision"], 1);
+        assert!(second.snapshot.lock().unwrap().prompts.is_empty());
+        first
+            .events
+            .send(json!({"threadId":"wrong","revision":2,"delta":"wrong"}))
+            .unwrap();
+        assert_eq!(
+            sub_a.next().await,
+            json!({"kind":"task.resync_required","threadId":id})
+        );
+        first.release(&view_a);
+        assert!(!sub_a.valid());
+        assert!(sub_b.valid());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

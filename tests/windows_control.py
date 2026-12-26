@@ -1,0 +1,162 @@
+"""在 Windows 原生普通账号运行 python -X utf8 tests/windows_control.py。
+
+仅在临时 CODEX_HOME 启动单独服务，不连接日常控制端点或在线模型。
+"""
+import argparse
+import csv
+import http.server
+import threading
+import uuid
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+def candidate():
+    result = subprocess.check_output([
+        "cargo", "test", "--offline", "--locked", "--bin", "jmux",
+        "--no-run", "--message-format=json",
+    ], text=True)
+    return next(row["executable"] for row in map(json.loads, result.splitlines())
+                if row.get("executable") and row["target"]["name"] == "jmux")
+
+
+class Responses(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", "0")))
+        if not self.path.startswith("/v1/responses"):
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def send(kind, **values):
+            data = json.dumps(dict(values, type=kind))
+            self.wfile.write(f"event: {kind}\ndata: {data}\n\n".encode())
+            self.wfile.flush()
+
+        rid = str(uuid.uuid4())
+        item = dict(type="message", id=rid, role="assistant",
+                    content=[dict(type="output_text", text="fixture")])
+        send("response.created", response=dict(id=rid, status="in_progress", output=[]))
+        send("response.output_item.added", output_index=0, item=dict(item, content=[]))
+        send("response.output_text.delta", output_index=0, content_index=0, item_id=rid, delta="fixture")
+        send("response.output_item.done", output_index=0, item=item)
+        send("response.completed", response=dict(id=rid, status="completed", output=[item]))
+
+
+def run(binary, cli, trusted):
+    base = Path(tempfile.mkdtemp(prefix="jp"))
+    home = base / "h"
+    home.mkdir()
+    sock = home / "app-server-control" / "app-server-control.sock"
+    server = terminal = None
+    model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    port = model.server_port
+    try:
+        assert len(str(sock).encode()) < 108, "请使用较短的本地临时目录"
+        sid = next(csv.reader(subprocess.check_output(
+            ["whoami", "/user", "/fo", "csv", "/nh"], text=True
+        ).splitlines()))[-1]
+        acl = ["icacls", str(home), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"]
+        subprocess.run(acl, check=True, stdout=subprocess.DEVNULL)
+        (home / "config.toml").write_text(f"""model_provider = "fixture"
+model = "gpt-5"
+check_for_update_on_startup = false
+approval_policy = "never"
+sandbox_mode = "read-only"
+[analytics]
+enabled = false
+[projects.'{home}']
+trust_level = "trusted"
+[model_providers.fixture]
+name = "fixture"
+base_url = "http://127.0.0.1:{port}/v1"
+requires_openai_auth = false
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+""", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k.upper() in {
+            "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "PATH", "TEMP", "TMP",
+        }}
+        env.update(CODEX_HOME=str(home), USERPROFILE=str(home), HOME=str(home),
+                   OPENAI_BASE_URL=f"http://127.0.0.1:{port}/v1", NO_PROXY="127.0.0.1,localhost",
+                   HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
+        server = subprocess.Popen([cli, "app-server", "--listen", "unix://"],
+                                  env=env, cwd=home, stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if sock.exists() or server.poll() is not None:
+                break
+            time.sleep(.1)
+        assert sock.exists() and server.poll() is None, "隔离控制端点启动失败"
+        env.update(JMUX_TEST_CODEX_SOCKET=str(sock), JMUX_CLI_PATH=str(cli.parent))
+        if not trusted:
+            # 新版启动时重设控制目录 ACL。在临时端点就绪后增加校验器未接受的
+            # OWNER RIGHTS 项，仍然仅限所有者，无需授权其他账号。
+            assert not sock.parent.is_symlink() and not sock.parent.is_junction()
+            subprocess.run(["icacls", str(sock.parent), "/grant", "*S-1-3-4:R"],
+                           check=True, stdout=subprocess.DEVNULL)
+            env["JMUX_TEST_UNTRUSTED"] = "1"
+        else:
+            # 必须先由独立的官方 TUI 创建线程并完成首轮。JMux 不参与创建。
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = 0
+            terminal = subprocess.Popen(
+                [cli, "--remote", "unix://", "--no-alt-screen", "fixture-seed"],
+                env=env, cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                startupinfo=startup,
+            )
+            for _ in range(200):
+                assert terminal.poll() is None, "外部 CLI 提前退出"
+                files = list(home.glob("sessions/*/*/*/*.jsonl"))
+                if len(files) == 1 and b'task_complete' in files[0].read_bytes():
+                    break
+                time.sleep(.1)
+            assert len(files) == 1, "没有可核对的外部线程"
+            env["JMUX_TEST_CODEX_THREAD"] = str(uuid.UUID(files[0].stem[-36:]))
+            print("外部 CLI 已创建线程", flush=True)
+        subprocess.run([binary, "--ignored", "--exact",
+                        "codex::windows_control::isolated_control", "--nocapture"],
+                       env=env, cwd=home, check=True, timeout=75)
+    finally:
+        if terminal is not None:
+            terminal.terminate()
+            terminal.wait(timeout=10)
+        model.shutdown()
+        model.server_close()
+        if server is not None:
+            server.terminate()
+            server.wait(timeout=10)
+            server.stdin.close()
+        for attempt in range(30):
+            try:
+                shutil.rmtree(base)
+                break
+            except PermissionError:
+                if attempt == 29:
+                    raise
+                time.sleep(.2)
+
+
+if __name__ == "__main__":
+    assert os.name == "nt"
+    exe = candidate()
+    args = argparse.ArgumentParser()
+    args.add_argument("--cli", type=Path,
+                      default=Path(os.environ["LOCALAPPDATA"]) / "Programs/OpenAI/Codex/bin/codex.exe")
+    codex = args.parse_args().cli.resolve(strict=True)
+    assert codex.name.lower() == "codex.exe"
+    subprocess.run([exe, "missing_or_untrusted"], check=True)
+    run(exe, codex, False)
+    run(exe, codex, True)

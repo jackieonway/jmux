@@ -2,7 +2,7 @@
 
 2026-12-26 · [P 台账](../tasks/windows-parity.md) · 交接 PENDING
 
-8 个单元已完成。P03 的控制适配仍在本地工作树，未进入已提交功能。Windows 的任务、附件、配额、推送、服务重启接回仍不可用。未修改防火墙，未安装或部署 JMux。
+本页保留按时间分轮的证据，当前各项状态见台账汇总。未修改防火墙，未安装或部署 JMux。
 
 ## 运行条件和版本
 
@@ -18,7 +18,7 @@
 | 升级前 | 原独立路径的 CLI 仅接受 ws/wss 远程终端。临时 App Server 可以通过官方代理读写隔离夹具。 |
 | 升级后首次探测 | `codex app-server daemon version` 连接默认 app-server-control.sock 返回系统错误 10050。独立普通 TUI 在隔离 CODEX_HOME 中生成真实线程并收到本地模型桩响应，未生成可接入的默认控制套接字。隔离目录的 `codex app-server daemon start` 明确报告 Windows 启动器限制子进程生存期，系统错误 5。未停止用户桌面、启动常驻服务或变更系统防护。 |
 | 显式共享的隔离正例 | 运行 `python -X utf8 tests/windows_control.py`。在临时私有目录启动官方 `app-server --listen unix://`，外部官方 TUI 用 `--remote unix://` 创建并完成首轮，随后 JMux Windows 适配器通过官方代理初始化、读取模型、匹配已加载线程、核对首轮、订阅同一线程的新轮次 ID、重连并再次回读。只连接本地 Responses 桩。初测空线程尚未生成 rollout，后改用外部 TUI 已完成的首轮。 |
-| 反例与缺口 | 缺端点、错误对象类型、额外 ACL、超时及不支持的方法错误映射通过。没有第二个真实登录账号证明不同所有者隔离。单独启动的测试服务只作验证，不能证明既有实例共享。P03 保持 BLOCKED。 |
+| 反例与缺口 | 缺端点、错误对象类型、额外 ACL、超时及不支持的方法错误映射通过。没有第二个真实登录账号证明不同所有者隔离。单独启动的测试服务只作验证，不能证明既有实例共享。当轮 P03 保持 BLOCKED。 |
 
 ### 当前用户守护进程复测
 
@@ -36,7 +36,13 @@ codex app-server daemon version
 - `local_daemon_readonly` 在临时线程测试前后分别运行，单轮两次独立握手。每次 `model/list` 返回 36 项，`thread/loaded/list` 在前后均为 0。
 - `shared_ephemeral_readonly` 在同一守护进程创建临时空线程，通过两个新连接分别核对加载列表和 `thread/read` 的线程标识。2/2 成功，没有启动轮次，未生成历史文件路径。测试副本已清理，守护进程继续运行。
 
-现有 Desktop 使用独立 App Server 进程。下一步仍需核验既有外部线程的轮次通知、重连和不同所有者拒绝。不得接管未明确共享的进程。P03 当前未提交路径为 `src/codex.rs`、`src/codex/runtime.rs`、`src/codex/windows_control.rs`、`src/windows_data.rs`、`tests/windows_control.py`。这五个文件按上述顺序的 SHA-256 前 16 位为 `22a985eb66763b6b`、`f0ee8de685549a3c`、`1c01b112c862aca5`、`45a0c9cf3a90e44a`、`bdd04fb68f198c27`。
+### 已运行守护进程与外部轮次
+
+2026-12-26，Windows 11 普通账号再次确认 `codex app-server daemon version` 为 running，官方独立 CLI 和守护进程均为 0.180.0。使用此前启动且仍在运行的默认端点。没有另起 App Server，也没有接管 Desktop 内置实例。
+
+- 独立探针客户端先通过官方代理建立本机连接，使用随机提供方名称，仅指向临时回环 Responses 桩。在本轮专用目录创建合成线程，发出合成首轮并等待完成。临时无历史线程不支持 resume，首次返回缺少 rollout。改用具有已完成首轮的可回收线程，核验提供方与线程标识后才继续。
+- JMux 通过另一个连接读到相同线程并订阅。外部客户端触发第二轮，JMux 收到同一线程与轮次的开始、完成通知。断开后重新连接，按第二轮 ID 和 completed 状态验证。首次重连断言错用第一轮索引，修正后完整复测通过，回环桩确实收到了两次请求。两次测试均仅对本次新建且标识、目录、提供方匹配的线程执行归档及删除，随后确认无法再读取。未使用日常提示词或在线模型。
+- 常规回归可执行 `python -X utf8 tests/windows_control.py`。该脚本使用隔离 HOME、独立官方 TUI 和回环桩。通过 `cargo test --offline --locked --bin jmux -- codex::windows_control windows_contract same_thread_distinct_accounts` 检查 ACL、不同所有者、超时、版本和不同账号的事件隔离。Windows 端用系统所有者文件、附加 Guests 限制 SID 的令牌验证实际拒绝，用不同 JMux 账号、相同设备标识和线程测试视图隔离。未创建额外 Windows 登录账号。
 
 ## 自动化回归
 

@@ -87,12 +87,17 @@ impl Subscription {
         json!({"kind":"task.invalidated","threadId":self.rt.thread})
     }
     pub async fn next(&mut self) -> Value {
+        if !self.valid() {
+            return self.invalid();
+        }
         let frame = self.rx.recv().await;
         if !self.valid() {
             return self.invalid();
         }
         if let Ok(frame) = frame {
-            if frame["revision"].as_u64() == Some(self.revision + 1) {
+            if frame["threadId"] == self.rt.thread
+                && frame["revision"].as_u64() == Some(self.revision + 1)
+            {
                 self.revision += 1;
                 return frame;
             }

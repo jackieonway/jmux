@@ -7,9 +7,21 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-#[cfg(unix)]
 use crate::config::RUNNING_VERSION;
 use crate::errors::AppError;
+
+#[cfg(windows)]
+mod windows_control;
+#[cfg(windows)]
+use windows_control::{connect_control, ControlStream};
+#[cfg(unix)]
+type ControlStream = tokio::net::UnixStream;
+#[cfg(unix)]
+async fn connect_control(path: &std::path::Path) -> Result<ControlStream, AppError> {
+    ControlStream::connect(path)
+        .await
+        .map_err(|_| codex_offline())
+}
 
 pub mod actions;
 pub mod events;
@@ -22,9 +34,6 @@ use crate::auth::Session;
 
 pub struct CodexTasks {
     pub registry: runtime::Registry,
-    // Read by the Unix control socket path; unused on non-Unix builds where
-    // rpc() degrades to CODEX_OFFLINE.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) socket_path: PathBuf,
 }
 
@@ -51,73 +60,90 @@ impl CodexTasks {
         }
     }
 
+    pub async fn control_status(&self) -> &'static str {
+        match self
+            .rpc_before(
+                "model/list",
+                json!({"limit":1}),
+                std::time::Duration::from_millis(if cfg!(windows) { 2000 } else { 600 }),
+            )
+            .await
+        {
+            Ok(value) if value["data"].is_array() => "ready",
+            Ok(_) => "unsupported",
+            Err(e) => match e.code.as_deref() {
+                Some("CODEX_OFFLINE") => "offline",
+                Some("CODEX_TIMEOUT") => "timeout",
+                Some("CODEX_UNTRUSTED_ENDPOINT") => "untrusted",
+                Some("CODEX_UNSUPPORTED") => "unsupported",
+                _ => "failed",
+            },
+        }
+    }
+
     /// Performs one JSON-RPC round trip on a dedicated control connection:
     /// `initialize` -> `initialized` -> request -> close.
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, AppError> {
-        #[cfg(not(unix))]
-        {
-            let _ = (method, params);
-            return Err(codex_offline());
-        }
-        #[cfg(unix)]
-        {
-            if !self.socket_path.exists() {
-                return Err(codex_offline());
-            }
-            let path = self.socket_path.clone();
-            let method = method.to_string();
-            let fut = async move {
-                use futures_util::SinkExt;
-                use tokio_tungstenite::tungstenite::Message;
+        self.rpc_before(method, params, std::time::Duration::from_secs(15))
+            .await
+    }
 
-                let stream = tokio::net::UnixStream::connect(&path)
-                    .await
-                    .map_err(|_| codex_offline())?;
-                let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
-                    .await
-                    .map_err(|_| codex_offline())?;
+    async fn rpc_before(
+        &self,
+        method: &str,
+        params: Value,
+        wait: std::time::Duration,
+    ) -> Result<Value, AppError> {
+        let path = self.socket_path.clone();
+        let method = method.to_string();
+        let fut = async move {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message;
 
-                let initialize = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "clientInfo": {
-                            "name": "jmux",
-                            "title": "JMux",
-                            "version": RUNNING_VERSION
-                        }
+            let stream = connect_control(&path).await?;
+            let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+                .await
+                .map_err(|_| codex_offline())?;
+
+            let initialize = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "jmux",
+                        "title": "JMux",
+                        "version": RUNNING_VERSION
                     }
-                });
-                ws.send(Message::Text(initialize.to_string().into()))
-                    .await
-                    .map_err(|_| codex_offline())?;
-                let _ = read_response(&mut ws, 1).await?;
-                let initialized =
-                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-                let _ = ws.send(Message::Text(initialized.to_string().into())).await;
+                }
+            });
+            ws.send(Message::Text(initialize.to_string().into()))
+                .await
+                .map_err(|_| codex_offline())?;
+            let _ = read_response(&mut ws, 1).await?;
+            let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+            let _ = ws.send(Message::Text(initialized.to_string().into())).await;
 
-                let request = json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": method,
-                    "params": params
-                });
-                ws.send(Message::Text(request.to_string().into()))
-                    .await
-                    .map_err(|_| codex_offline())?;
-                let value = read_response(&mut ws, 2).await?;
-                let _ = ws.close(None).await;
-                Ok::<Value, AppError>(value)
-            };
-            match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
-                Ok(result) => result,
-                Err(_) => Err(AppError::new(
-                    502,
-                    "CODEX_FAILED",
-                    "Codex request timed out.",
-                )),
-            }
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": params
+            });
+            ws.send(Message::Text(request.to_string().into()))
+                .await
+                .map_err(|_| codex_offline())?;
+            let value = read_response(&mut ws, 2).await?;
+            let _ = ws.close(None).await;
+            Ok::<Value, AppError>(value)
+        };
+        match tokio::time::timeout(wait, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(AppError::new(
+                502,
+                "CODEX_TIMEOUT",
+                "Codex request timed out.",
+            )),
         }
     }
 
@@ -204,7 +230,6 @@ fn codex_offline() -> AppError {
     AppError::new(503, "CODEX_OFFLINE", "Codex control socket is unavailable.")
 }
 
-#[cfg(unix)]
 async fn read_response<S>(
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
     expected_id: i64,
@@ -243,7 +268,6 @@ where
     }
 }
 
-#[cfg(unix)]
 fn map_rpc_error(error: &Value) -> AppError {
     let code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
     let message = error

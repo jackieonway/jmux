@@ -726,7 +726,9 @@ mod tests {
             client_ip_header: ClientIpHeader::None,
             proxy_hops: 1,
         };
-        (Arc::new(AppState::new(db, boot_config)), dir)
+        let mut state = AppState::new(db, boot_config);
+        state.codex.socket_path = dir.join("control.sock");
+        (Arc::new(state), dir)
     }
 
     fn request(method: &str, uri: &str) -> Request<Body> {
@@ -848,6 +850,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
             if path.ends_with("capabilities") {
                 assert_eq!(v["platform"], "windows");
+                assert_eq!(v["codexTransport"], "offline");
                 for flag in [
                     "taskRead",
                     "mirrorRead",

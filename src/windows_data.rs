@@ -380,3 +380,62 @@ pub fn owns_file(file: &fs::File) -> bool {
         !owner.is_null() && EqualSid(owner, user.sid()) != 0
     }
 }
+
+/// Codex 控制目录与 AF_UNIX 对象须同时归当前用户独占。沿用固定句柄，
+/// 不通过路径重新打开可能已被替换的对象，也不改写上游 ACL。
+pub(crate) fn verify_private_control(file: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let user = User::current()?;
+    // SAFETY: owner、ACL 和 ACE 均由同一个自相对描述符持有，作用域结束时释放。
+    unsafe {
+        let (mut owner, mut acl, mut sd) = (null_mut(), null_mut(), null_mut());
+        let result = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut sd,
+        );
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let _sd = Local(sd);
+        if owner.is_null()
+            || EqualSid(owner, user.sid()) == 0
+            || acl.is_null()
+            || IsValidAcl(acl) == 0
+        {
+            return Err(denied());
+        }
+        let mut granted = 0u32;
+        for index in 0..(*acl).AceCount {
+            let mut ace = null_mut();
+            check(GetAce(acl, index.into(), &mut ace))?;
+            let header = &*ace.cast::<ACE_HEADER>();
+            if header.AceType != 0 || (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                return Err(denied());
+            }
+            let entry = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+            if EqualSid((&raw const entry.SidStart).cast_mut().cast(), user.sid()) == 0 {
+                return Err(denied());
+            }
+            if header.AceFlags as u32 & INHERIT_ONLY_ACE == 0 {
+                granted |= entry.Mask;
+            }
+        }
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
+        let required = FILE_READ_DATA | FILE_WRITE_DATA;
+        if granted & required != required {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_current_sid() -> io::Result<String> {
+    User::current()?.sid_text()
+}
