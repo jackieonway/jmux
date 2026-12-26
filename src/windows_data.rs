@@ -43,14 +43,14 @@ fn denied() -> io::Error {
 struct User(Vec<usize>);
 impl User {
     fn current() -> io::Result<Self> {
+        // SAFETY: 伪句柄仅作本进程令牌查询，不交给关闭句柄的代码。
+        Self::process(unsafe { GetCurrentProcess() })
+    }
+    fn process(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Self> {
         // SAFETY: 只请求查询权限，按 TokenUser 返回的长度分配对齐的存储。
         unsafe {
             let mut token = null_mut();
-            check(OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY,
-                &mut token,
-            ))?;
+            check(OpenProcessToken(handle, TOKEN_QUERY, &mut token))?;
             let _token = OwnedHandle::from_raw_handle(token);
             let mut len = 0;
             GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
@@ -352,6 +352,15 @@ pub fn running_marker() -> io::Result<OwnedHandle> {
         }
         Ok(OwnedHandle::from_raw_handle(h))
     }
+}
+
+pub(crate) fn same_user(handle: &OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let (Ok(me), Ok(peer)) = (User::current(), User::process(handle.as_raw_handle())) else {
+        return false;
+    };
+    // SAFETY: 两侧的令牌缓冲区均保留至比较完成。
+    unsafe { EqualSid(me.sid(), peer.sid()) != 0 }
 }
 
 /// 使用已经打开的文件句柄核对所有者，不按路径二次查询。

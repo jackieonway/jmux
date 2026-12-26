@@ -137,6 +137,10 @@ fn show_help() {
     #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
     #[cfg(windows)]
+    println!(
+        "  codex-desktop              打开 Windows 桌面版，优先连接已就绪的本机 Codex 共享服务\n  codex-desktop serve        使用桌面包内置 Codex 在前台提供本地共享端点"
+    );
+    #[cfg(windows)]
     println!("  mirror start codex|claude  新建本机终端并明确接入只读镜像\n  mirror list                查看接入标识\n  mirror remove <UUID>       撤销只读镜像并保留本机终端");
     println!("  doctor                     Check the local installation");
     println!("  pair                       Create a Passkey pairing code");
@@ -732,6 +736,24 @@ pub async fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        #[cfg(windows)]
+        "codex-desktop" => {
+            let result = match args {
+                [_] => crate::codex::desktop::launch().await,
+                [_, mode] if mode == "serve" => crate::codex::desktop::serve().await,
+                _ => {
+                    eprintln!("用法：jmux codex-desktop [serve]");
+                    return 2;
+                }
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("桌面启动失败，{error}");
+                    1
+                }
+            }
+        }
         #[cfg(windows)]
         "mirror" => match open_db().and_then(|db| {
             crate::windows_mirror::command(&db, &parsed).map_err(|e| {

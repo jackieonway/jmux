@@ -43,6 +43,8 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 `python -X utf8 tests/windows_tasks.py` 默认还会让官方 Windows CLI 先发起任务，分别在执行、等待提问和等待审批时通过 JMux 加入。只接受同一线程和轮次，验证错轮拒绝、追问、中断、回答回读、取消审批和重放拒绝。此时 JMux 的终端写入关闭。测试不操作日常桌面，不自动批准命令。
 
+桌面共享专项在 Windows 原生运行 `cargo test --locked --bin jmux desktop_` 和 `python -X utf8 tests/windows_desktop.py`。前者核对启动协商、不可用端点和 JSONL 消息边界，后者隔离 PATH 和用户目录，验证桌面包内置服务、重复启动和非桌面管道拒绝。`--gui` 需要允许首次桌面设置的独立 Windows 测试账号及英文可交互桌面，使用系统可访问性控件在临时窗口提交合成请求。详见[桌面共享验证](validation/windows-desktop-share.md)。
+
 Windows 手机能读历史但一直显示「同步中」时，先检查 `/ws` 是否在 `server_hello` 后为当前视图的 `task.subscribe` 返回 `task.snapshot`。只有 HTTP 成功不能证明可发送。运行 `python -X utf8 tests/windows_tasks.py --long-idle`，用隔离 App Server 和真实 Axum WebSocket 路由验证过期视图拒绝、历史线程首发和空白会话保持订阅 310 秒后的发送、追问与中断。默认模式等待 11 秒，覆盖前端 10 秒的订阅超时。测试通过内存传输完成 Upgrade，不占用系统 TCP 端口。
 
 Windows 项目列表在前台每 5 秒刷新。桌面端与 JMux 控制端可能使用不同实例。只有控制端报告未加载、当前账号及工作区均可见、本机 thread_history_1.sqlite 最新轮次仍在执行且线程在 15 分钟内更新时，才显示「外部运行中」。该状态只读，不能给外部任务发消息或代为操作。索引版本不匹配、缺少 WAL / SHM 或长期没有更新时可能漏报。活动索引最多检查 50 条，运行 `cargo test --locked --bin jmux last_turn_only` 及任务、历史回归。

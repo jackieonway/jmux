@@ -1,0 +1,283 @@
+//! 仅供 Windows 本机用户启动。网页和手机不能调用此入口。
+use super::CodexTasks;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::{
+    ffi::OsString,
+    io,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+};
+
+fn unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "无法确认当前用户安装的官方 Codex 桌面包。",
+    )
+}
+
+// 从当前登录用户的 MSIX 包注册信息获取目录，不信任当前工作目录或 PATH 中的同名程序。
+pub(crate) fn package_dir() -> io::Result<PathBuf> {
+    let family: Vec<u16> = "OpenAI.Codex_2p2nqsd0c76g0\0".encode_utf16().collect();
+    let (mut count, mut size) = (0, 0);
+    // SAFETY: 首次查询长度，随后按 UTF-16 单元数提供缓冲区。只接受单个已注册包。
+    unsafe {
+        let code = GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+        );
+        if code != ERROR_INSUFFICIENT_BUFFER || count != 1 || !(2..=32768).contains(&size) {
+            return Err(unavailable());
+        }
+        let mut buffer = vec![0u16; size as usize];
+        let mut name = std::ptr::null_mut();
+        if GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            &mut name,
+            &mut size,
+            buffer.as_mut_ptr(),
+        ) != ERROR_SUCCESS
+            || count != 1
+            || name != buffer.as_mut_ptr()
+        {
+            return Err(unavailable());
+        }
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if GetPackagePathByFullName(name, &mut len, path.as_mut_ptr()) != ERROR_SUCCESS
+            || !(2..=32768).contains(&len)
+        {
+            return Err(unavailable());
+        }
+        let app = PathBuf::from(OsString::from_wide(&path[..len as usize - 1])).join("app");
+        if !app.is_absolute() || !app.join("ChatGPT.exe").is_file() {
+            return Err(unavailable());
+        }
+        Ok(app)
+    }
+}
+
+const LINK: &str = "JMUX_DESKTOP_LINK";
+
+fn program(path: PathBuf) -> std::process::Command {
+    let mut cmd = crate::provider_cli::Program {
+        exe: path,
+        script: None,
+    }
+    .command();
+    cmd.env_remove("CODEX_APP_SERVER_WS_URL")
+        .env_remove("CODEX_CLI_PATH");
+    cmd
+}
+
+// 两条标准流都必须来自同一个登录用户的官方桌面宿主。不会在回环接口上开放原始 RPC。
+fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
+        System::{
+            Pipes::GetNamedPipeServerProcessId,
+            Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+    let mut peer = 0;
+    for pipe in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()] {
+        let mut pid = 0;
+        // SAFETY: 只查询进程启动时已继承的管道句柄，不移交所有权。
+        if unsafe { GetFileType(pipe) } != FILE_TYPE_PIPE
+            || unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) } == 0
+            || pid == 0
+            || (peer != 0 && pid != peer)
+        {
+            return Err(unavailable());
+        }
+        peer = pid;
+    }
+    // SAFETY: 查询权限，仅在非空时取得所有权，核验期间保持引用。
+    let process = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, peer);
+        if handle.is_null() {
+            return Err(unavailable());
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: 传入有效的进程句柄、缓冲区和 UTF-16 容量。
+    if !crate::windows_data::same_user(&process)
+        || unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
+        } == 0
+        || len as usize > path.len()
+    {
+        return Err(unavailable());
+    }
+    let image = String::from_utf16(&path[..len as usize]).map_err(|_| unavailable())?;
+    if !image.eq_ignore_ascii_case(&app.join("ChatGPT.exe").to_string_lossy()) {
+        return Err(unavailable());
+    }
+    Ok(process)
+}
+
+fn session(args: &[String]) -> bool {
+    args.iter().any(|a| a == "app-server")
+        && !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--startup-oauth"
+                    | "--print-startup-config"
+                    | "--version"
+                    | "--help"
+                    | "--startup-sign-out"
+                    | "proxy"
+                    | "daemon"
+                    | "generate-ts"
+                    | "generate-json-schema"
+            )
+        })
+}
+
+fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
+    let app = package_dir()?;
+    let _peer = desktop_pipes(&app)?;
+    let exe = app.join("resources/codex.exe");
+    if !session(args) {
+        // 专用启动协商和认证走桌面包自己的 CLI，不经过通用 RPC 转换。
+        let status = program(exe).args(args).status()?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    if args
+        .iter()
+        .any(|s| s == "--listen" || s.starts_with("--listen="))
+    {
+        return Err(unavailable());
+    }
+    // 子进程尚未创建线程。只固定此进程调用的官方代理，防止 PATH 递归指回自身。
+    std::env::set_var("JMUX_CLI_PATH", exe.parent().ok_or_else(unavailable)?);
+    std::env::remove_var("CODEX_CLI_PATH");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(super::desktop_bridge::forward(gen))?;
+    Ok(0)
+}
+
+pub(crate) fn child(args: &[String]) -> Option<i32> {
+    let link = std::env::var_os(LINK)?;
+    Some(
+        link.to_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .and_then(|g| run_child(args, g).ok())
+            .unwrap_or(1),
+    )
+}
+
+async fn preferred(client: &CodexTasks) -> Option<[u32; 5]> {
+    let (_pins, generation) = client.resume_endpoint().ok()?;
+    if client.control_status().await != "ready" {
+        return None;
+    }
+    let (_, current) = client.resume_endpoint().ok()?;
+    (current == generation).then_some(generation)
+}
+
+/// 用户显式请求的前台服务。只调用桌面包内置程序，既不安装托管包，也不接管已有服务。
+pub(crate) async fn serve() -> io::Result<()> {
+    let client = CodexTasks::new();
+    if client.socket_path.try_exists()? || client.resume_endpoint().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "已有控制端点，请直接运行 jmux codex-desktop。",
+        ));
+    }
+    let cli = package_dir()?.join("resources/codex.exe");
+    let mut child = tokio::process::Command::from(program(cli))
+        .args(["app-server", "--listen", "unix://"])
+        .kill_on_drop(true)
+        .spawn()?;
+    eprintln!("已请求启动桌面包内置的本地服务。请保留此窗口，结束前先确认任务已完成。");
+    if !child.wait().await?.success() {
+        return Err(io::Error::other("本地服务已异常退出。"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn launch() -> io::Result<()> {
+    let app = package_dir()?;
+    let mut cmd = program(app.join("ChatGPT.exe"));
+    let client = CodexTasks::new();
+    let generation = preferred(&client).await;
+    if let Some(generation) = generation {
+        cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
+            .env(LINK, serde_json::to_string(&generation)?);
+        println!("本机控制端点已就绪，正在请求共享桌面会话。已经打开的窗口不会切换。");
+    } else {
+        eprintln!("共享服务未就绪，按原桌面模式打开。手机不能控制这些运行中的任务。");
+    }
+    if let Some(profile) = std::env::var_os("CODEX_ELECTRON_USER_DATA_PATH") {
+        let path = Path::new(&profile);
+        if !path.is_absolute() {
+            return Err(unavailable());
+        }
+        let mut arg = OsString::from("--user-data-dir=");
+        arg.push(path);
+        cmd.arg(arg);
+    }
+    cmd.current_dir(&app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = tokio::process::Command::from(cmd).spawn()?;
+    println!("桌面启动进程 PID={}", child.id().ok_or_else(unavailable)?);
+    if let Ok(status) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+        if !status?.success() {
+            return Err(io::Error::other("启动进程异常退出。"));
+        }
+        eprintln!("桌面进程已退出或已有窗口。若要切换共享，请在保存工作并完全退出后重新打开。");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn desktop_fallback() {
+        let mut client = CodexTasks::new();
+        client.socket_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(preferred(&client).await.is_none());
+    }
+    #[test]
+    fn desktop_startup_helpers() {
+        let main = [
+            "-c",
+            "features.code_mode_host=true",
+            "app-server",
+            "--analytics-default-enabled",
+        ]
+        .map(str::to_owned);
+        assert!(session(&main));
+        for flag in [
+            "--startup-oauth",
+            "--print-startup-config",
+            "--startup-sign-out",
+            "--help",
+            "proxy",
+            "daemon",
+        ] {
+            let mut args = main.to_vec();
+            args.push(flag.to_owned());
+            assert!(!session(&args));
+        }
+        assert!(!session(&["--version".into()]));
+    }
+}

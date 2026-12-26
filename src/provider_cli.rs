@@ -131,7 +131,16 @@ pub fn resolve(cli: &str) -> Option<Program> {
             codex_home.join("packages/standalone/current/bin"),
         ]);
     }
-    search(cli, &[paths("JMUX_CLI_PATH"), paths("PATH"), known])
+    let found = search(cli, &[paths("JMUX_CLI_PATH"), paths("PATH"), known]);
+    #[cfg(windows)]
+    if cli == "codex" && found.is_none() {
+        // 仅在未安装独立 CLI 时使用当前用户注册的官方桌面包。保留原有显式路径优先级。
+        let exe = crate::codex::desktop::package_dir()
+            .ok()?
+            .join("resources/codex.exe");
+        return exe.is_file().then_some(Program { exe, script: None });
+    }
+    found
 }
 
 #[cfg(windows)]

@@ -11,6 +11,10 @@ use crate::config::RUNNING_VERSION;
 use crate::errors::AppError;
 
 #[cfg(windows)]
+pub(crate) mod desktop;
+#[cfg(windows)]
+mod desktop_bridge;
+#[cfg(windows)]
 mod windows_control;
 #[cfg(windows)]
 use windows_control::{connect_control, ControlStream};

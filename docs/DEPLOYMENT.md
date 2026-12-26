@@ -17,6 +17,12 @@ JMUX_WORKSPACE_ROOTS=["D:\\项目 甲","C:\\其他工作区"]
 
 Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex app-server daemon version` 核对运行状态，需要时由该用户在 Windows Terminal 运行 `codex app-server daemon start`。已单独启动的桌面实例不会自动接入。仅显式设置 `JMUX_TASK_WRITE=1` 才允许任务发送与中断，新建还需 `JMUX_TERMINAL_WRITE=1`。撤销开关并重启 JMux 可关闭相应写入，`JMUX_READ_ONLY=1` 优先。
 
+**优先使用桌面共享模式**。手机需要接续图形窗口里的新任务时，请保存工作并完全退出普通桌面窗口，然后在 Windows Terminal 运行 `jmux.exe codex-desktop`。JMux 和桌面端应为同一 Windows 用户，使用相同的 `CODEX_HOME`。服务、桌面程序和 JMux 必须保持可访问，任务目录应在授权工作区内。在手机上核对同一项目和会话。处理审批或工具提问另需 `JMUX_APPROVAL=1`。
+
+已有可信控制服务时直接复用。若尚未启动服务，也可以先在另一个终端运行 `jmux.exe codex-desktop serve`，它调用当前用户注册的官方桌面包内置程序，使用同一私有套接字。保持该终端开启，确认任务结束后再停止。此命令不安装 CLI、注册后台服务或开放 TCP 端口。启动 JMux HTTP 服务仍用原来的 `jmux.exe start`。
+
+启动器仅在启动时选择连接。控制端未就绪时按普通桌面模式打开。已有的独立窗口不会自动切换，运行中的私有轮次不能从另一实例接管。服务更换后请核对任务再重开，避免重复发送。桌面版的启动环境变量兼容性可能随版本变化，请勿全局设置。回退时保存工作并退出共享窗口，从原图标重新打开即可。
+
 **从 Windows 电脑发起，离开后用手机继续**。在已授权的项目目录用同一 Windows 用户、相同 `CODEX_HOME` 打开 Windows Terminal，运行 `codex --remote unix://`。启动任务后保持电脑唤醒、JMux 和守护进程在线。在已配对的手机上打开「Codex」，选中同一会话即可追问或中断。处理待审批或工具提问还需 `JMUX_APPROVAL=1`，选项以控制端实际返回为准。
 
 若显示「外部运行中」，说明当前控制端没有该活动轮次。此时可查看进度，等原客户端完成或在原客户端停止后，再从手机继续会话。不要在另一实例上同时恢复同一线程。

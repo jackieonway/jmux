@@ -64,6 +64,11 @@ use util::json_response;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Desktop 的专属子进程不读取 JMux 的服务配置，标准输出只承载官方协议。
+    #[cfg(windows)]
+    if let Some(status) = codex::desktop::child(&args) {
+        std::process::exit(status);
+    }
     #[cfg(windows)]
     if args.first().is_some_and(|s| s == "--claude-quota") {
         // 状态栏仅处理本次 stdin，不加载服务环境或凭据。
