@@ -1,0 +1,288 @@
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::Request,
+};
+use std::{env, fs, net::SocketAddr};
+use tower::ServiceExt;
+
+fn operation() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn turns(client: &CodexTasks, id: &str) -> Vec<Value> {
+    client
+        .rpc(
+            "thread/turns/list",
+            json!({"threadId":id,"itemsView":"full","limit":10,"sortDirection":"desc"}),
+        )
+        .await
+        .unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn wait_for(client: &CodexTasks, id: &str, status: &str, count: usize) -> Value {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let rows = turns(client, id).await;
+            if rows.len() == count && rows[0]["status"] == status {
+                return rows[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .expect("轮次状态未按预期改变")
+}
+
+#[tokio::test]
+#[ignore = "仅在 tests/windows_tasks.py 创建的临时端点与本地模型桩中执行"]
+async fn write_contract() {
+    let (mut state, db) = crate::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().codex = CodexTasks::new();
+    let client = &state.codex;
+    assert_eq!(
+        client.socket_path,
+        PathBuf::from(env::var_os("JMUX_TEST_CODEX_SOCKET").unwrap())
+    );
+    assert!(env::var_os("JMUX_TEST_STORED").is_some());
+    let root = crate::config::workspace_home();
+    let directory = crate::workspace::windows::page(&root, "~", 0, false, "").unwrap();
+    let owner = state.db.ensure_owner_user();
+    let (code, _, _) = state.db.create_pairing_token(60_000);
+    state
+        .db
+        .consume_pairing_token_and_create_credential(
+            &code,
+            "fixture-device",
+            b"fixture",
+            0,
+            "device",
+            &[],
+        )
+        .unwrap();
+    let token = crate::auth::generate_token(&state, &owner, Some("fixture-device".into()));
+    let session = crate::auth::get_authenticated_session(&state, &token).unwrap();
+    let router = crate::build_router(state.clone());
+    let api = |path: &str, body: Value, expected: u16| {
+        let app = router.clone();
+        let mut req = Request::builder()
+            .method(if body.is_null() { "GET" } else { "POST" })
+            .uri(path)
+            .header("host", "127.0.0.1")
+            .header("origin", "http://127.0.0.1")
+            .header("cookie", format!("jmux_auth={token}"))
+            .header("x-jmux-boot", &state.boot_id)
+            .header("x-jmux-assets", crate::asset_revision())
+            .header("x-jmux-protocol", "2")
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+        let endpoint = path.to_owned();
+        async move {
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let data = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let value = serde_json::from_slice::<Value>(&data).unwrap_or_default();
+            assert_eq!(
+                status,
+                expected,
+                "{} 返回 {:?}",
+                endpoint.split('/').next_back().unwrap(),
+                value["code"]
+            );
+            value
+        }
+    };
+    let new_task = |prompt: &str| json!({"operationId":operation(),"kind":"codex","cli":"codex","name":"fixture-task","prompt":prompt,"cwd":root,"directoryId":directory["directoryId"],"permission":"restricted"});
+    let create = "/api/providers/dedicated";
+    let base = "/api/jmux/codex-tasks";
+    let saved = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
+    let saved_path = format!("{base}/{saved}");
+    let snapshot = api(&saved_path, Value::Null, 200).await;
+    assert_eq!(snapshot["status"], "notLoaded");
+    let write = |v: &Value, text: &str| {
+        json!({"operationId":operation(),"attachment":v["attachment"],
+        "expectedTurnId":v["activeTurnId"],"lastStoredTurnId":v["lastStoredTurnId"],"text":text})
+    };
+    let caps = api("/api/jmux/capabilities", Value::Null, 200).await;
+    if caps["capabilities"]["taskWrite"] != true || caps["capabilities"]["terminalWrite"] != true {
+        api(create, new_task("forbidden"), 403).await;
+        if caps["capabilities"]["taskWrite"] != true {
+            api(
+                &format!("{saved_path}/messages"),
+                write(&snapshot, "forbidden"),
+                403,
+            )
+            .await;
+        }
+        assert_eq!(turns(client, &saved).await.len(), 1);
+        drop((router, state));
+        fs::remove_dir_all(db).unwrap();
+        return;
+    }
+    let mut invalid = new_task("");
+    invalid["model"] = json!("fixture-missing");
+    assert_eq!(api(create, invalid, 409).await["code"], "MODEL_UNAVAILABLE");
+    let mut invalid = new_task("demo");
+    invalid["skillIds"] = json!(vec!["missing"; 9]);
+    api(create, invalid, 400).await;
+    let mut invalid = new_task("demo");
+    invalid["skillIds"] = json!(["missing"]);
+    assert_eq!(api(create, invalid, 400).await["code"], "SKILL_CHANGED");
+    let mut invalid = new_task("demo");
+    invalid["directoryId"] = json!("stale");
+    api(create, invalid, 409).await;
+    assert!(api(base, Value::Null, 200).await["tasks"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let request = new_task("");
+    let blank = api(create, request.clone(), 201).await;
+    assert_eq!(api(create, request, 201).await, blank);
+    let empty = blank["data"]["id"].as_str().unwrap();
+    assert_ne!(empty, saved);
+    assert_eq!(blank["data"]["kind"], "codex");
+    assert_eq!(state.terminals.occupied(owner.id), 0);
+    let empty_path = format!("{base}/{empty}");
+    let first = api(&empty_path, Value::Null, 200).await;
+    assert!(first["lastStoredTurnId"].is_null());
+    assert!(first["messages"].as_array().unwrap().is_empty());
+    assert!(api(base, Value::Null, 200).await["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == empty));
+    api(
+        &format!("{empty_path}/release"),
+        json!({"attachment":first["attachment"]}),
+        204,
+    )
+    .await;
+    client
+        .registry
+        .0
+        .lock()
+        .unwrap()
+        .remove(&(owner.id, empty.into()));
+    let fresh = api(&empty_path, Value::Null, 200).await;
+    assert_ne!(first["attachment"], fresh["attachment"]);
+    let path = format!("{empty_path}/messages");
+    api(&path, write(&first, "old"), 409).await;
+    let mut wrong = write(&fresh, "wrong");
+    wrong["expectedRoot"] = json!("C:\\other");
+    api(&path, wrong, 409).await;
+    let mut invalid = write(&fresh, "bad-model");
+    invalid["model"] = json!("fixture-removed");
+    assert_eq!(api(&path, invalid, 409).await["code"], "MODEL_UNAVAILABLE");
+    assert!(turns(client, empty).await.is_empty());
+    println!("空白任务、重复创建、重连与拒绝用例通过");
+
+    for i in 0..8 {
+        let folder = root.join("skills").join(format!("p05-skill-{i}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            format!(
+                "---\nname: p05-skill-{i}\ndescription: isolated smoke fixture {i}\n---\nfixture"
+            ),
+        )
+        .unwrap();
+    }
+    let catalog = api(
+        "/api/providers/initial/skills",
+        json!({"cli":"codex","expectedRoot":root,"directoryId":directory["directoryId"]}),
+        200,
+    )
+    .await;
+    let skills: Vec<_> = catalog["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("p05-skill-"))
+        })
+        .map(|s| s["id"].clone())
+        .collect();
+    assert_eq!(skills.len(), 8);
+    let mut prompted = new_task("fixture-first");
+    prompted["skillIds"] = json!(skills);
+    let models = api("/api/providers/models", Value::Null, 200).await;
+    let model = models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["default"] == true)
+        .unwrap();
+    prompted["model"] = model["model"].clone();
+    prompted["effort"] = model["defaultEffort"].clone();
+    let result = api(create, prompted.clone(), 201).await;
+    assert_eq!(api(create, prompted, 201).await, result);
+    let created = result["data"]["id"].as_str().unwrap();
+    let first_turn = wait_for(client, created, "completed", 1).await;
+    assert_eq!(
+        first_turn["items"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["text"] == "fixture-first")
+            .count(),
+        1
+    );
+    let send = format!("{saved_path}/messages");
+    let first_send = write(&snapshot, "fixture-resume");
+    for _ in 0..2 {
+        api(&send, first_send.clone(), 204).await;
+    }
+    let second_turn = wait_for(client, &saved, "completed", 2).await;
+    assert_eq!(
+        second_turn["items"][0]["content"][0]["text"],
+        "fixture-resume"
+    );
+    println!("带提示任务和已保存线程原 ID 上单次发起通过");
+
+    let pending = write(&fresh, "fixture-wait-for-interrupt");
+    api(&path, pending, 204).await;
+    let active = wait_for(client, empty, "inProgress", 1).await;
+    let current = api(&empty_path, Value::Null, 200).await;
+    assert_eq!(current["activeTurnId"], active["id"]);
+    let mut bad = write(&current, "wrong-turn");
+    bad["expectedTurnId"] = json!(operation());
+    api(&path, bad, 409).await;
+    let steer = write(&current, "fixture-steer");
+    for _ in 0..2 {
+        api(&path, steer.clone(), 204).await;
+    }
+    let steering = turns(client, empty).await;
+    assert_eq!(steering.len(), 1);
+    assert_eq!(steering[0]["id"], active["id"]);
+    let interrupt = format!("{empty_path}/interrupt");
+    let stop = write(&current, "");
+    for _ in 0..2 {
+        api(&interrupt, stop.clone(), 204).await;
+    }
+    let interrupted = wait_for(client, empty, "interrupted", 1).await;
+    assert_eq!(interrupted["id"], active["id"]);
+    assert!(state
+        .db
+        .revoke_credential("fixture-device")
+        .unwrap()
+        .is_some());
+    api(&path, write(&current, "revoked"), 401).await;
+    assert_eq!(turns(client, empty).await.len(), 1);
+    assert_eq!(state.terminals.occupied(owner.id), 0);
+    println!("追问、轮次中断、撤销与防重复通过");
+    drop((router, state));
+    fs::remove_dir_all(db).unwrap();
+}

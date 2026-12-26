@@ -5,6 +5,9 @@ export type Extras = {
   effort?: string;
 };
 export class Rejected extends Error {}
+export function blockedTaskCommand(text: string, enabled?: boolean) {
+  return !enabled && /^\/(goal|review|compact|clear)(?:\s|$)/.test(text.trimStart());
+}
 export function validFiles(files: File[]) {
   return (
     files.length <= 4 &&

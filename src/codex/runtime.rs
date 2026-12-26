@@ -30,8 +30,37 @@ fn timeout() -> AppError {
 const TTL: Duration = Duration::from_secs(300);
 const WAIT: Duration = Duration::from_secs(15);
 type Slot = Arc<OnceCell<Arc<Runtime>>>;
+#[cfg(windows)]
+pub(super) struct Created {
+    directory: String,
+    timestamp: i64,
+    provider: String,
+    pub(super) name: String,
+    indexed: AtomicBool,
+}
+#[cfg(windows)]
+impl Created {
+    pub(super) fn matches(&self, id: &str, thread: &Value) -> bool {
+        !self.indexed.load(Ordering::Acquire)
+            && thread["id"] == id
+            && thread["createdAt"] == self.timestamp
+            && thread["modelProvider"] == self.provider
+            && matches!(thread["status"]["type"].as_str(), Some("idle" | "active"))
+            && thread["cwd"]
+                .as_str()
+                .and_then(crate::workspace::windows::open_thread)
+                .is_some_and(|d| d.id == self.directory)
+    }
+    pub(super) fn indexed(&self) {
+        self.indexed.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
-pub struct Registry(Mutex<HashMap<(i64, String), Slot>>);
+pub struct Registry(
+    Mutex<HashMap<(i64, String), Slot>>,
+    #[cfg(windows)] Mutex<HashMap<(i64, String), Arc<Created>>>,
+);
 #[derive(Default)]
 pub struct Snapshot {
     pub control: u64,
@@ -55,6 +84,8 @@ pub struct Runtime {
     owner: Option<i64>,
     #[cfg(windows)]
     workspace: std::sync::OnceLock<(String, String)>,
+    #[cfg(windows)]
+    pub(super) created: std::sync::OnceLock<Arc<Created>>,
     pub thread: String,
     pub events: tokio::sync::broadcast::Sender<Value>,
     pub subscribed: OnceCell<()>,
@@ -74,6 +105,16 @@ pub struct StartTask<'a> {
     pub effort: &'a str,
 }
 impl Registry {
+    #[cfg(windows)]
+    pub(super) fn created(&self, user: i64, id: &str) -> Option<Arc<Created>> {
+        self.1
+            .lock()
+            .unwrap()
+            .get(&(user, id.to_owned()))
+            .filter(|r| !r.indexed.load(Ordering::Acquire))
+            .cloned()
+    }
+
     pub async fn open(
         &self,
         path: &std::path::Path,
@@ -96,7 +137,12 @@ impl Registry {
         let rt = cell
             .get_or_try_init(|| async {
                 let ws = Runtime::handshake(path).await?;
-                Ok::<_, AppError>(Runtime::attach(ws, id, Some(session.user.id)))
+                let rt = Runtime::attach(ws, id, Some(session.user.id));
+                #[cfg(windows)]
+                if let Some(created) = self.created(session.user.id, id) {
+                    let _ = rt.created.set(created);
+                }
+                Ok::<_, AppError>(rt)
             })
             .await?;
         if !rt.live() || rt.owner != Some(session.user.id) || rt.thread != id {
@@ -104,7 +150,6 @@ impl Registry {
         }
         Ok(rt.clone())
     }
-    #[cfg(unix)]
     pub async fn start_task(
         &self,
         state: &Arc<crate::state::AppState>,
@@ -127,6 +172,25 @@ impl Registry {
         {
             return Err(stale());
         }
+        #[cfg(windows)]
+        let project = {
+            if !crate::capabilities::can_read_tasks(state, session.user.id) {
+                return Err(stale());
+            }
+            let dir = crate::workspace::windows::open_thread(cwd).ok_or_else(stale)?;
+            if !skill_ids.is_empty() {
+                state.codex.validate_initial_skills(cwd, skill_ids).await?;
+            }
+            let mut tasks = self.0.lock().unwrap();
+            tasks.retain(|_, slot| {
+                slot.get()
+                    .map_or_else(|| Arc::strong_count(slot) > 1, |rt| rt.live())
+            });
+            if tasks.len() >= 32 {
+                return Err(busy());
+            }
+            dir
+        };
         let mut ws = Runtime::handshake(&state.codex.socket_path).await?;
         if state
             .db
@@ -191,6 +255,33 @@ impl Registry {
             .to_string();
         validate_thread_id(&id)?;
         let rt = Runtime::attach(ws, &id, Some(session.user.id));
+        #[cfg(windows)]
+        {
+            // thread/start 的空白线程在首轮落盘前可能不在 thread/list 中。
+            // 仅保留本实例本账号实际创建的 UUID、工作区与来源，重连也要重新核验。
+            let thread = &result["thread"];
+            if rt
+                .pin_workspace(thread["cwd"].as_str().ok_or_else(stale)?)?
+                .id
+                != project.id
+            {
+                return Err(stale());
+            }
+            let created = Arc::new(Created {
+                directory: project.id.clone(),
+                timestamp: thread["createdAt"].as_i64().ok_or_else(stale)?,
+                provider: thread["modelProvider"]
+                    .as_str()
+                    .ok_or_else(stale)?
+                    .to_owned(),
+                name: name.to_owned(),
+                indexed: AtomicBool::new(false),
+            });
+            if !created.matches(&id, thread) {
+                return Err(stale());
+            }
+            let _ = rt.created.set(created);
+        }
         rt.watch_completion(state, session.user.id, false);
         let _ = rt.subscribed.set(());
         {
@@ -202,6 +293,21 @@ impl Registry {
                     "OUTCOME_UNKNOWN",
                     "Task created; check the Codex task list before retrying.",
                 ));
+            }
+            #[cfg(windows)]
+            {
+                let mut local = self.1.lock().unwrap();
+                local.retain(|_, v| !v.indexed.load(Ordering::Acquire));
+                if local.len() >= 512 {
+                    if let Some(oldest) = local
+                        .iter()
+                        .min_by_key(|(_, v)| v.timestamp)
+                        .map(|(key, _)| key.clone())
+                    {
+                        local.remove(&oldest);
+                    }
+                }
+                local.insert(key.clone(), rt.created.get().ok_or_else(stale)?.clone());
             }
             slots.insert(key, Arc::new(OnceCell::new_with(Some(rt.clone()))));
         }
@@ -248,16 +354,6 @@ impl Registry {
         rt.release(&view);
         Ok(json!({"id":id,"kind":"codex"}))
     }
-    #[cfg(not(unix))]
-    pub async fn start_task(
-        &self,
-        _: &Arc<crate::state::AppState>,
-        _: &Session,
-        _: StartTask<'_>,
-    ) -> Result<Value, AppError> {
-        Err(codex_offline())
-    }
-
     pub fn bound(&self, session: &Session, id: &str, view: &str) -> Result<Arc<Runtime>, AppError> {
         let tasks = self.0.lock().unwrap();
         let rt = tasks
@@ -471,6 +567,8 @@ impl Runtime {
             owner,
             #[cfg(windows)]
             workspace: Default::default(),
+            #[cfg(windows)]
+            created: Default::default(),
             thread: id.to_owned(),
             events: tokio::sync::broadcast::channel(64).0,
             tx,
@@ -595,6 +693,14 @@ impl Runtime {
                     use std::pin::Pin;
                     let ready=std::future::poll_fn(|cx|Pin::new(&mut *ws).poll_ready(cx));
                     if !matches!(tokio::time::timeout(Duration::from_secs(3),ready).await,Ok(Ok(()))){break;}
+                    #[cfg(windows)]
+                    let _pin = if call.permit.is_some() {
+                        let Some(rt)=handle.upgrade() else {break};
+                        match rt.verify_workspace(){
+                            Ok(dir)=>Some(dir),
+                            Err(err)=>{let _=call.result.send(Err(err)); continue;}
+                        }
+                    } else {None};
                     {
                         let _guard=call.permit.as_ref().map(|p|p.state.connections.admission.read().unwrap());
                         if let Some(p)=&call.permit {
@@ -841,3 +947,7 @@ mod isolation {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "windows_tasks.rs"]
+mod windows_tasks;

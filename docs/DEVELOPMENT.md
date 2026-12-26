@@ -39,6 +39,8 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 运行 `python -X utf8 tests/windows_setup.py target/release/jmux.exe` 验证私有数据目录、重复配置和错误退出码。运行 `cargo test --locked --bin jmux windows_` 验证进程表、启动限额和双设备协议。后者使用进程内 Axum Listener 做 WebSocket 握手，不经过系统 TCP。另运行 `node web/tests/windows-terminal.mjs` 测试模拟平台和目录响应。
 
+在 Windows 普通账号依次执行 `python -X utf8 tests/windows_control.py`、`python -X utf8 tests/windows_history.py` 和 `python -X utf8 tests/windows_tasks.py`。各脚本在临时工作区和 CODEX_HOME 启动独立官方控制端点及回环模型桩。最后一项分别测试写入开启、全局只读、仅终端写关闭、仅任务写关闭。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

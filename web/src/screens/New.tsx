@@ -1,4 +1,5 @@
 import { canStartTask, hasTerminal } from "../transport/read";
+import { blockedTaskCommand, validSkills } from "../features/input";
 import { Suggestions } from "../features/Suggestions";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
@@ -30,7 +31,7 @@ export function NewSession({
   const taskMode = !terminalOnly && !!server.capabilities.taskWrite;
   const available = (cli:string) => cli === "codex" && taskMode
     ? canStartTask(server) : hasTerminal(server, cli);
-  const { claudeChat, taskRead, fileRead } = server.capabilities;
+  const { claudeChat, fileRead } = server.capabilities;
   const codexControl = server.capabilities.codexControl && server.capabilities.taskModels;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
@@ -57,6 +58,12 @@ export function NewSession({
   const [selectedSkills,setSelectedSkills] = useState<{id:string;name:string}[]>([]);
   const [models, setModels] = useState<{model: string; displayName?: string; efforts: string[]; default?: boolean; defaultEffort?: string}[]>([]);
   const [modelError, setModelError] = useState(false);
+  const [modelStale, setModelStale] = useState(false);
+  const [modelRetry, refreshModels] = useState(0);
+  function chooseModel(model: string, effort = "") {
+    setModelStale(false);
+    edit(previous => ({...previous, model, effort}));
+  }
   useEffect(() => {
     const c = new AbortController();
     setModels([]); setModelError(false);
@@ -66,7 +73,7 @@ export function NewSession({
       .then(r => { if (c.signal.aborted) return; setModelError(!r.models?.length); setModels((r.models || []).flatMap(m => { const model = m.model || m.value; return model ? [{model, displayName: form.cli === "claude" ? m.displayName : undefined, efforts: m.efforts ?? (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : []), default: m.default ?? (model === "default"), defaultEffort: m.defaultEffort}] : []; })); })
       .catch(() => { if (!c.signal.aborted) setModelError(true); });
     return () => c.abort();
-  }, [form.cli,allowed,codexControl,server.providers]);
+  }, [form.cli,allowed,codexControl,server.providers,modelRetry]);
   type Directory = {name:string;path:string};
   type Workspace = {id:string; path:string};
   type DirectoryPage = {home:string;roots?:Workspace[];rootId?:string;suggestions:string[];hasMore?:boolean;exact?:boolean;current?:string;parent?:string|null;entries?:Directory[];directoryId?:string};
@@ -89,11 +96,13 @@ export function NewSession({
   const [retry, reload] = useState(0);
   const cwd = form.cwd ?? home;
   const directoryId = form.cwd ? form.directoryId : homeId;
-  const canCreate = !!cwd && available(form.cli) && (!windows || !!directoryId);
+  const ready = !!cwd && available(form.cli) && (!windows || !!directoryId);
+  const blockedCommand = task && blockedTaskCommand(form.prompt, server.capabilities.taskGoal);
+  const canCreate = ready && !modelStale && !blockedCommand && validSkills(selectedSkills.map(s=>s.id));
   const folderName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "";
   const name = form.name.trim() || (/^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,63}$/u.test(folderName) && !/^company$/i.test(folderName) ? folderName : form.cli);
-  const missingGoal = task && form.prompt.trim()==="/goal";
-  useEffect(() => { setSelectedSkills([]); setLaunchError(""); }, [cwd,form.cli]);
+  const missingGoal = task && !blockedCommand && form.prompt.trim()==="/goal";
+  useEffect(() => { setSelectedSkills([]); setLaunchError(""); }, [cwd,directoryId,form.cli]);
   const [browse, setBrowse] = useState("~");
   const [query, search] = useState("");
   const browsing = menu.panel === "directory";
@@ -143,7 +152,7 @@ export function NewSession({
   const current = absolute.replace(/\/+/g, "/").replace(/\/+$/, "");
   const parent = windows ? page?.parent : current ? current.slice(0, current.lastIndexOf("/")) || "/" : undefined;
   async function create() {
-    if (locked.current || !allowed || !canCreate) return;
+    if (locked.current || !allowed || !canCreate || missingGoal) return;
     locked.current = true;
     setLaunchError("");
     set("busy");
@@ -163,9 +172,17 @@ export function NewSession({
           operationId: crypto.randomUUID(),
         }),
       });
+      if (r.status === 401) {
+        window.dispatchEvent(new Event("jmux:revoked"));
+        return;
+      }
       if (r.status === 409 || r.status === 503) {
         const reason = await r.json();
-        if (reason.code === "PTY_LIMIT_REACHED") setLaunchError(terminalLimitMessage(t,reason));
+        if (reason.code === "MODEL_UNAVAILABLE") {
+          setModelStale(true);
+          refreshModels(n=>n+1);
+        }
+        else if (reason.code === "PTY_LIMIT_REACHED") setLaunchError(terminalLimitMessage(t,reason));
         else if (reason.code === "CODEX_CLI_NOT_FOUND") setLaunchError(codexCliMissing(t));
         else if (reason.code === "WORKSPACE_CHANGED") setLaunchError(t("目录已变化，请重新选择。","Folder changed. Select it again."));
         else if (reason.code === "CLI_NOT_FOUND" || reason.code === "PTY_START_FAILED") setLaunchError(t("启动失败，请检查主机控制台和所选 CLI。","Check the host console and CLI."));
@@ -181,7 +198,8 @@ export function NewSession({
       }
       if (r.status !== 201) throw Error();
       const { data } = await r.json();
-      if (!data?.id || (!taskRead && data.kind !== "terminal")) throw Error();
+      if (!data?.id || (data.kind && (data.kind === "codex") !== task) ||
+          (server.capabilities.contractVersion && data.kind !== (task ? "codex" : "terminal"))) throw Error();
       if (!life.signal.aborted) finish({id:data.id, kind:data.kind || "dedicated"});
     } catch {
       if (!life.signal.aborted) set("unknown");
@@ -238,7 +256,7 @@ export function NewSession({
                   disabled={!available(cli)}
                   type="button"
                   aria-pressed={form.cli === cli}
-                  onClick={() => edit({ ...form, cli, model: "", effort: "" })}
+                  onClick={() => { setModelStale(false); edit({ ...form, cli, model: "", effort: "" }); }}
                 >
                   <span className="logo">
                     <Icon name={cli === "claude" ? "terminal" : "code"} />
@@ -249,6 +267,10 @@ export function NewSession({
               ))}
             </div>
           </div>}
+          {taskMode && !canStartTask(server) && hasTerminal(server, "codex") &&
+            <button type="button" onClick={() => go("new/codex-terminal")}>
+              {t("新建独立 Codex 终端", "New standalone Codex terminal")}
+            </button>}
           <label>
             {t("名称", "Name")}
             <input
@@ -265,25 +287,28 @@ export function NewSession({
               <Icon name="folder" size={18} /><span>{cwd || t("选择目录", "Choose a directory")}</span><Icon name="next" size={16} />
             </button>
           </div>
-          {(!terminalOnly || !taskRead || !fileRead) && <div className="initial-prompt">
+          <div className="initial-prompt">
             <label>
               {t("初始提示", "Initial prompt")}
               <textarea
                 ref={promptInput}
                 maxLength={16000}
-                placeholder={!fileRead ? t("可选，作为启动参数发送","Optional CLI prompt") : t("$ 技能 · / 命令 · @ 文件", "$ skills · / commands · @ files")}
+                placeholder={terminalOnly || (!task && !fileRead) ? t("可选，作为启动参数发送","Optional CLI prompt")
+                  : [t("$ 技能", "$ skills"), (!task || server.capabilities.taskGoal) && t("/ 命令", "/ commands"), fileRead && t("@ 文件", "@ files")].filter(Boolean).join(" · ")}
                 value={form.prompt}
                 onSelect={e=>setCursor(e.currentTarget.selectionStart)}
                 onChange={e=>{
                   const prompt=e.target.value;
+                  setLaunchError("");
                   edit({...form,prompt});
                   setCursor(e.target.selectionStart);
                   setSelectedSkills(old=>old.filter(s=>prompt.split(/\s+/).includes("$"+s.name)));
                 }}
               />
             </label>
-            {fileRead && cwd && !menu.panel && <Suggestions
-              view={{id:"new",cwd}} initial={{cli:form.cli,server}}
+            {!terminalOnly && (task || fileRead) && ready && !menu.panel && <Suggestions
+              view={{id:"new",cwd,fileRead}} initial={{cli:form.cli,server,rootId,directoryId}}
+              commands={!task || !!server.capabilities.taskGoal}
               value={form.prompt} cursor={cursor} t={t}
               pick={(start,end,item)=>{
                 const before=form.prompt.slice(0,start);
@@ -292,7 +317,13 @@ export function NewSession({
                 if (item.skill && form.cli==="claude" && !before.trim()) value="/"+item.skill.name+" ";
                 if (item.skill && task) {
                   const skill=item.skill;
-                  setSelectedSkills(old=>[...old.filter(s=>s.name!==skill.name),skill]);
+                  const next=[...selectedSkills.filter(s=>s.name!==skill.name && s.id!==skill.id),skill];
+                  if (next.length > 8) {
+                    setLaunchError(t("最多选择 8 项技能，请先移除一项。","Choose up to 8 skills. Remove one first."));
+                    return;
+                  }
+                  setLaunchError("");
+                  setSelectedSkills(next);
                 }
                 const pos=start+value.length;
                 edit({...form,prompt:before+value+form.prompt.slice(end)});
@@ -303,24 +334,30 @@ export function NewSession({
                 });
               }}/>}
             {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
-          </div>}
+            {blockedCommand && <small role="alert">{t("当前服务未启用这条命令。","This command is disabled on the server.")}</small>}
+          </div>
           {(form.cli === "claude" || codexControl || models.length > 0) && <>
           <label>
             {t("模型", "Model")}{models.length > 0 && ` (${models.length})`}
-            <select value={form.model} onChange={(e) => edit({ ...form, model: e.target.value, effort: "" })}>
+            <select value={form.model} onChange={(e) => chooseModel(e.target.value)}>
+              {form.model && !models.some(m=>m.model===form.model) && <option value={form.model} disabled>{form.model}</option>}
               <option value="">{t("CLI 默认", "CLI default")}{models.find(m => m.default) ? ` · ${models.find(m => m.default)?.model}` : ""}</option>
               {models.map(m => <option key={m.model} value={m.model}>{m.displayName || m.model}</option>)}
             </select>
           </label>
           <label>
             {t("思考强度", "Reasoning effort")}
-            <select value={form.effort} onChange={(e) => edit({ ...form, effort: e.target.value })}>
+            <select value={form.effort} onChange={(e) => chooseModel(form.model,e.target.value)}>
               <option value="">{t("默认强度", "Default effort")}</option>
               {(models.find(m => m.model === form.model || (!form.model && m.default))?.efforts || (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : [])).map(e => <option key={e} value={e}>{e === "ultra" ? "Ultra" : e}</option>)}
               {!models.find(m => m.model === form.model || (!form.model && m.default))?.efforts.includes("ultra") && <option disabled value="ultra">Ultra · {t("不支持", "Unavailable")}</option>}
             </select>
           </label>
           </>}
+          {modelStale && <div role="alert">
+            {t("模型或强度已失效，草稿已保留。请重新选择。","Model or effort unavailable. Draft kept. Choose again.")}
+            <button type="button" onClick={()=>chooseModel("")}>{t("使用默认模型","Use default model")}</button>
+          </div>}
           {modelError && <p role="status">{t("模型列表暂不可用，可使用 CLI 默认模型。", "Model list unavailable; CLI default remains available.")}</p>}
           <label>
             {t("权限", "Permissions")}
@@ -357,7 +394,7 @@ export function NewSession({
                 task ? form.prompt.trim() ? "Creates a Codex task and submits your prompt." : "Creates a blank Codex task without sending a message." : "Starts a dedicated terminal process; disconnecting leaves it running.",
               )}
             </p>
-            {server.capabilities.terminalRecovery === false && <p>{t("主机退出、升级或注销后，终端将结束。","Exiting, upgrading or signing out ends these terminals.")}</p>}
+            {!task && server.capabilities.terminalRecovery === false && <p>{t("主机退出、升级或注销后，终端将结束。","Exiting, upgrading or signing out ends these terminals.")}</p>}
             {form.permission === "full" && <p role="alert">{t("完全访问允许 CLI 以当前账号权限修改工作区外的文件并运行命令。","Full access allows commands and changes outside the workspace with your account permissions.")}</p>}
             {state === "ready" && (
               <button className="primary" onClick={create}>

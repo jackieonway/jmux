@@ -15,6 +15,8 @@ JMUX_WORKSPACE_ROOTS=["D:\\项目 甲","C:\\其他工作区"]
 
 运行 `doctor` 核对工作区数量，重启后在「新建 → 选择目录 → 工作区」切换。手动输入完整路径前先选目标工作区。未指定默认根时不能浏览或启动专用终端。附加根必须是目录，不能使用整个盘符、重复目录、网络路径或设备路径，所有根及子目录都拒绝联接和符号链接。附加配置无效时拒绝保存或启动。根或目录被替换后旧选择失效，需核实路径、重启并重新选择。移除附加配置或设为 `[]` 后重启即可恢复单根。目录设置约束 JMux 的浏览和启动范围，CLI 仍按实际账号和所选权限运行。
 
+Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex app-server daemon version` 核对运行状态，需要时由该用户在 Windows Terminal 运行 `codex app-server daemon start`。已单独启动的桌面实例不会自动接入。仅显式设置 `JMUX_TASK_WRITE=1` 才允许任务发送与中断，新建还需 `JMUX_TERMINAL_WRITE=1`。撤销开关并重启 JMux 可关闭相应写入，`JMUX_READ_ONLY=1` 优先。
+
 Windows 只读镜像默认关闭。需要时在私有 `jmux.env` 设置 `JMUX_MIRROR_READ=1`，按原有终端退出规则重新启动服务，再通过本机 `jmux mirror start codex` 或 `jmux mirror start claude` 明确启动共享来源。用 `jmux mirror list` 查询标识，`jmux mirror remove <UUID>` 只撤销共享。详见[本地接入、权限和回退](validation/windows-mirrors.md)。
 
 ### Windows 单实例验证步骤

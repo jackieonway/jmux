@@ -16,9 +16,9 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 ### 平台能力与新建意图
 
-`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，任务浏览仅向实例所有者的授权设备开放，上传和自动共享发现关闭。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 为可用 CLI 声明 terminal，为获准访问工作区的实例所有者声明 codex 任务，可核验的专用 Claude 终端提供历史和对话，任务浏览仅向实例所有者的授权设备开放，上传和自动共享发现关闭。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
 
-`POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 仅适用于 Linux 的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
+`POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
 ### Windows 专用终端
 
@@ -33,6 +33,8 @@ Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程�
 Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。JMux 不代启服务，不接管独立 Desktop 实例。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
 任务浏览要求实例所有者和已配置的工作区。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。服务离线时保留终端入口，不自动启动替代服务。
+
+Windows 的任务创建和轮次写入需显式开启 `JMUX_TASK_WRITE=1`，新建另需 `JMUX_TERMINAL_WRITE=1`。空白任务不分配终端，首轮落盘前仅凭本次创建的线程标识、账号、创建时间、提供方与目录身份核验。模型、思考强度和最多八项技能在服务端复核，模型失效后保留草稿。已保存线程发送前重新确认原目录和末轮。
 
 ### Windows 本地目录契约
 

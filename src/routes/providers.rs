@@ -409,7 +409,11 @@ pub async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match state.codex.models().await {
+    let result = state.codex.models().await;
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match result {
         Ok(models) => json_response(StatusCode::OK, &json!({"models":models})),
         Err(e) => e.into_response(),
     }
@@ -419,12 +423,12 @@ fn wants_task(
     kind: Option<&serde_json::Value>,
     cli: &str,
     prompt: bool,
-    linux: bool,
+    infer_legacy: bool,
 ) -> Result<bool, AppError> {
     match kind {
-        None => Ok(linux && cli == "codex" && prompt),
+        None => Ok(infer_legacy && cli == "codex" && prompt),
         Some(v) if v == "terminal" => Ok(false),
-        Some(v) if v == "codex" && linux && cli == "codex" => Ok(true),
+        Some(v) if v == "codex" && cli == "codex" => Ok(true),
         _ => Err(AppError::new(
             400,
             "INVALID_KIND",
@@ -437,20 +441,20 @@ fn wants_task(
 fn dispatch_matrix() {
     let terminal = json!("terminal");
     let task = json!("codex");
-    for linux in [false, true] {
+    for infer_legacy in [false, true] {
         for cli in ["codex", "claude"] {
             for prompt in [false, true] {
-                assert!(!wants_task(Some(&terminal), cli, prompt, linux).unwrap());
+                assert!(!wants_task(Some(&terminal), cli, prompt, infer_legacy).unwrap());
                 assert_eq!(
-                    wants_task(None, cli, prompt, linux).unwrap(),
-                    linux && cli == "codex" && prompt
+                    wants_task(None, cli, prompt, infer_legacy).unwrap(),
+                    infer_legacy && cli == "codex" && prompt
                 );
                 assert_eq!(
-                    wants_task(Some(&task), cli, prompt, linux).ok(),
-                    (linux && cli == "codex").then_some(true)
+                    wants_task(Some(&task), cli, prompt, infer_legacy).ok(),
+                    (cli == "codex").then_some(true)
                 );
                 for invalid in [json!("unknown"), json!(null), json!(false)] {
-                    assert!(wants_task(Some(&invalid), cli, prompt, linux).is_err());
+                    assert!(wants_task(Some(&invalid), cli, prompt, infer_legacy).is_err());
                 }
             }
         }
@@ -535,7 +539,15 @@ pub async fn spawn_external(
     if cli == "codex" && effort == "max" || cli == "claude" && effort == "minimal" {
         return AppError::bare(400, "Invalid effort").into_response();
     }
-    if effort == "ultra" {
+    let explicit_task = parsed["kind"] == "codex" && cli == "codex";
+    #[cfg(windows)]
+    if explicit_task
+        && (!crate::capabilities::can_read_tasks(&state, session.user.id)
+            || !crate::capabilities::Capability::Task.enabled())
+    {
+        return AppError::new(403, "CONTROL_DISABLED", "未获准创建任务。").into_response();
+    }
+    if effort == "ultra" && !explicit_task {
         let supported = if cli == "codex" {
             state
                 .codex
@@ -611,8 +623,20 @@ pub async fn spawn_external(
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
-    if task && !crate::capabilities::Capability::Task.enabled() {
+    if task
+        && (!crate::capabilities::Capability::Task.enabled()
+            || !crate::capabilities::can_read_tasks(&state, session.user.id))
+    {
         return AppError::new(403, "CONTROL_DISABLED", "未启用任务写入。").into_response();
+    }
+    #[cfg(windows)]
+    if task
+        && matches!(
+            prompt.as_deref().and_then(|s| s.split_whitespace().next()),
+            Some("/goal" | "/review")
+        )
+    {
+        return AppError::new(403, "CONTROL_DISABLED", "任务命令未开启。").into_response();
     }
     if task && prompt.as_deref() == Some("/goal") {
         return AppError::bare(400, "Goal requires an objective").into_response();
@@ -660,6 +684,16 @@ pub async fn spawn_external(
                 return Err(AppError::bare(403, "Disabled"));
             }
             if task {
+                #[cfg(windows)]
+                let _pin = crate::workspace::windows::recheck(
+                    &home.path,
+                    &cwd,
+                    parsed["directoryId"].as_str().unwrap_or_default(),
+                )
+                .ok_or_else(|| AppError::new(409, "WORKSPACE_CHANGED", "请重新选择工作目录。"))?;
+                if body_obj.get("skillIds").is_some_and(|v| !v.is_array()) {
+                    return Err(AppError::bare(400, "Invalid skills"));
+                }
                 let skill_ids = parsed
                     .get("skillIds")
                     .and_then(|s| s.as_array())
@@ -667,6 +701,22 @@ pub async fn spawn_external(
                     .unwrap_or_default();
                 if skill_ids.len() > 8 || skill_ids.iter().any(|v| !v.is_string()) {
                     return Err(AppError::bare(400, "Invalid skills"));
+                }
+                if !model.is_empty() || !effort.is_empty() {
+                    let options = state.codex.models().await?;
+                    if !options.iter().any(|m| {
+                        (m["model"] == model || (model.is_empty() && m["default"] == true))
+                            && (effort.is_empty()
+                                || m["efforts"]
+                                    .as_array()
+                                    .is_some_and(|levels| levels.iter().any(|v| v == effort)))
+                    }) {
+                        return Err(AppError::new(
+                            409,
+                            "MODEL_UNAVAILABLE",
+                            "所选模型或强度已不可用，请重新选择。",
+                        ));
+                    }
                 }
                 return state
                     .codex
@@ -752,6 +802,27 @@ pub async fn initial_suggestions(
     let result: Result<serde_json::Value, AppError> = async {
         let data = parse_json_body(&body)?;
         let invalid = || AppError::bare(400, "Invalid suggestion request");
+        #[cfg(windows)]
+        let (_pin, cwd) = {
+            if kind != "skills"
+                || data["cli"] != "codex"
+                || !crate::capabilities::Capability::Task.enabled()
+            {
+                return Err(AppError::new(403, "CONTROL_DISABLED", "该功能尚未开启。"));
+            }
+            let cwd = data["expectedRoot"].as_str().ok_or_else(invalid)?;
+            let root = crate::workspace::windows::workspaces()
+                .and_then(|v| v.select(data.get("rootId").map(|v| v.as_str().unwrap_or_default())))
+                .ok_or_else(invalid)?;
+            let dir = crate::workspace::windows::recheck(
+                &root.path,
+                cwd,
+                data["directoryId"].as_str().ok_or_else(invalid)?,
+            )
+            .ok_or_else(|| AppError::new(409, "WORKSPACE_CHANGED", "请重新选择工作目录。"))?;
+            (dir, cwd.to_owned())
+        };
+        #[cfg(not(windows))]
         let cwd = validate_cwd(
             data["expectedRoot"].as_str().ok_or_else(invalid)?,
             &crate::config::workspace_home(),
@@ -789,6 +860,9 @@ pub async fn initial_suggestions(
         }
     }
     .await;
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
     match result {
         Ok(data) => json_response(StatusCode::OK, &data),
         Err(e) => e.into_response(),

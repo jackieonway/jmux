@@ -42,7 +42,7 @@ impl Capability {
     }
     fn allowed(self, global: Option<&std::ffi::OsStr>, setting: Option<&std::ffi::OsStr>) -> bool {
         if global.is_some_and(|v| v != "0")
-            || (cfg!(windows) && !matches!(self, Terminal | Preferences))
+            || (cfg!(windows) && !matches!(self, Terminal | Preferences | Task))
         {
             return false;
         }
@@ -58,12 +58,12 @@ impl Capability {
     }
 }
 
-fn provider(cli: &str, available: bool, linux: bool) -> serde_json::Value {
+fn provider(cli: &str, available: bool, tasks: bool) -> serde_json::Value {
     let mut kinds = vec![];
     if available {
         kinds.push("terminal");
     }
-    if linux && cli == "codex" {
+    if tasks && cli == "codex" {
         kinds.push("codex");
     }
     json!({"available":available,"kinds":kinds})
@@ -80,7 +80,7 @@ fn mirror_read() -> bool {
     }
 }
 
-fn can_read_tasks(state: &AppState, user: i64) -> bool {
+pub(crate) fn can_read_tasks(state: &AppState, user: i64) -> bool {
     #[cfg(windows)]
     {
         state
@@ -104,6 +104,12 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/{id}"
             | "/api/jmux/codex-tasks/{id}/history"
             | "/api/jmux/codex-tasks/{id}/release"
+            | "/api/jmux/codex-tasks/{id}/models"
+            | "/api/jmux/codex-tasks/{id}/skills"
+            | "/api/jmux/codex-tasks/{id}/messages"
+            | "/api/jmux/codex-tasks/{id}/interrupt"
+            | "/api/providers/models"
+            | "/api/providers/initial/{kind}"
     )
 }
 
@@ -123,15 +129,15 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return r;
     }
     let control = read && transport == "ready";
-    let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), linux);
+    let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), read);
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,
-        "taskTerminal":linux,"taskModels":linux,"taskGoal":linux,"taskArchive":linux,
+        "taskTerminal":linux,"taskModels":read,"taskGoal":linux,"taskArchive":linux,
         "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
-        "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
+        "taskWrite":read && Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
     }})).into_response()
 }

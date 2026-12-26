@@ -153,7 +153,25 @@ impl Runtime {
         #[cfg(windows)]
         let _pin = {
             if row["id"] != self.thread {
-                return Err(AppError::new(404, "TASK_NOT_FOUND", "Unknown task."));
+                let unavailable = || AppError::new(404, "TASK_NOT_FOUND", "Unknown task.");
+                let Some(created) = self.created.get() else {
+                    return Err(unavailable());
+                };
+                let mut thread = self
+                    .call("thread/read", json!({"threadId":self.thread}))
+                    .await?["thread"]
+                    .take();
+                if !created.matches(&self.thread, &thread) {
+                    return Err(unavailable());
+                }
+                self.pin_workspace(thread["cwd"].as_str().ok_or_else(stale)?)?;
+                if !thread["name"].is_string() {
+                    thread["name"] = json!(created.name);
+                }
+                return Ok(thread);
+            }
+            if let Some(created) = self.created.get() {
+                created.indexed();
             }
             self.pin_workspace(row["cwd"].as_str().ok_or_else(stale)?)?
         };
@@ -212,7 +230,12 @@ impl Runtime {
 }
 impl CodexTasks {
     #[cfg(windows)]
-    pub async fn list(&self, cursor: Option<&str>, limit: usize) -> Result<Value, AppError> {
+    pub async fn list_for(
+        &self,
+        session: &Session,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AppError> {
         let limit = limit.min(100);
         let page = self
             .rpc("thread/loaded/list", json!({"limit":limit,"cursor":cursor}))
@@ -226,7 +249,7 @@ impl CodexTasks {
             .take(limit)
             .collect();
         // 同一页只做一次带账号约束的批量元数据请求，不逐条回读未授权线程。
-        let tasks = if ids.is_empty() {
+        let mut tasks = if ids.is_empty() {
             Vec::new()
         } else {
             let mut params = scope(None);
@@ -236,11 +259,34 @@ impl CodexTasks {
             let visible = self.rpc("thread/list", params).await?;
             authorized_rows(&visible, Some(&ids))?
         };
+        for id in ids {
+            let Some(created) = self.registry.created(session.user.id, id) else {
+                continue;
+            };
+            if tasks.iter().any(|t| t["id"] == id) {
+                created.indexed();
+                continue;
+            }
+            let read = self.rpc("thread/read", json!({"threadId":id})).await?;
+            let thread = &read["thread"];
+            if created.matches(id, thread) {
+                let mut row = summary(thread);
+                if !row["title"].is_string() {
+                    row["title"] = json!(created.name);
+                }
+                tasks.push(row);
+            }
+        }
         Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
     }
 
     #[cfg(not(windows))]
-    pub async fn list(&self, cursor: Option<&str>, limit: usize) -> Result<Value, AppError> {
+    pub async fn list_for(
+        &self,
+        _session: &Session,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AppError> {
         let value = self
             .rpc("thread/loaded/list", json!({"limit":limit,"cursor":cursor}))
             .await?;

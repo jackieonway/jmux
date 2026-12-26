@@ -55,7 +55,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
         send("response.completed", response=dict(id=rid, status="completed", output=outputs))
 
 
-def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1):
+def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1, extra_env=None):
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
@@ -141,9 +141,13 @@ stream_max_retries = 0
                 server.wait(timeout=10)
                 server.stdin.close()
                 server = None
+                # 上次进程退出后 AF_UNIX 文件可能仍在，不能用旧文件判断新服务就绪。
+                sock.unlink(missing_ok=True)
                 start()
                 env["JMUX_TEST_STORED"] = "1"
         env["JMUX_WORKSPACE_HOME"] = str(home)
+        if extra_env:
+            env.update(extra_env)
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture"],

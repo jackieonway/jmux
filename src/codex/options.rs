@@ -89,6 +89,18 @@ where
 }
 
 impl super::CodexTasks {
+    #[cfg(windows)]
+    pub(super) async fn validate_initial_skills(
+        &self,
+        cwd: &str,
+        ids: &[Value],
+    ) -> Result<(), AppError> {
+        let page = self
+            .rpc("skills/list", json!({"cwds":[cwd],"forceReload":true}))
+            .await?;
+        resolve(ids, &skills(&page, cwd)?)?;
+        Ok(())
+    }
     pub async fn models(&self) -> Result<Vec<Value>, AppError> {
         model_catalog(|params| self.rpc("model/list", params)).await
     }
@@ -138,7 +150,11 @@ impl Runtime {
                     && (effort.is_null()
                         || m["efforts"].as_array().is_some_and(|v| v.contains(effort)))
             }) {
-                return Err(invalid());
+                return Err(AppError::new(
+                    409,
+                    "MODEL_UNAVAILABLE",
+                    "所选模型或强度已不可用，请重新选择。",
+                ));
             }
             Some((model.clone(), effort.clone()))
         };

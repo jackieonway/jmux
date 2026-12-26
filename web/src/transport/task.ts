@@ -77,6 +77,8 @@ export async function mutate(
     },
   );
   if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
+  if (response.status === 409 && (await response.json()).code === "MODEL_UNAVAILABLE")
+    throw new Rejected("MODEL_UNAVAILABLE");
   if ([400, 413, 422].includes(response.status)) throw new Rejected();
   if (response.status !== 204) throw Error();
 }

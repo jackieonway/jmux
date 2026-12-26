@@ -5,7 +5,7 @@ import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
-import type { Server } from "../transport/read";
+import { canStartTask, type Server } from "../transport/read";
 // Keep the leaf visible on narrow screens. Include parents only for namesakes.
 function projectLabels(paths:string[]) {
   const suffixes = paths.map(path=>{
@@ -136,6 +136,10 @@ export function Projects({
               : archiveMode ? t("按项目 · 已归档", "By project · Archived") : t("按项目 · 未归档", "By project · Unarchived")}
           </div>
         </div>
+        {server.capabilities.terminalWrite && canStartTask(server) &&
+          <button type="button" aria-label={t("新建 Codex 任务", "New Codex task")} onClick={() => go("new")}>
+            <Icon name="plus" />
+          </button>}
         <button
           onClick={() => {
             if (!online) { window.location.reload(); return; }

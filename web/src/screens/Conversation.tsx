@@ -6,7 +6,7 @@ import { ReloadButton } from "./StartupNotice";
 import { KeyboardAssist } from "../features/KeyboardAssist";
 import { Prompts } from "../features/Prompts";
 import { Suggestions } from "../features/Suggestions";
-import { prepare, Rejected, type Extras } from "../features/input";
+import { blockedTaskCommand, prepare, Rejected, type Extras } from "../features/input";
 import { AttachmentPicker, Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
 import { TaskHistory } from "../features/Timeline";
 import { useEffect, useRef, useState } from "react";
@@ -21,7 +21,7 @@ import {
 } from "../transport/task";
 import { Icon } from "../design/kit";
 import type { Translate } from "../app/shell";
-export type Draft = Extras & { text: string; target: string; unknown: boolean; refs?: Reference[] };
+export type Draft = Extras & { text: string; target: string; unknown: boolean; modelStale?:boolean; refs?: Reference[] };
 export function Conversation({
   id,
   t,
@@ -48,6 +48,7 @@ export function Conversation({
   const [acked, setAcked] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOptions>();
   const [modelNotice, setModelNotice] = useState("");
+  const blockedCommand = blockedTaskCommand(draft.text, taskGoal);
   useEffect(() => {
     if (!view || !taskModels) { setModelOptions(undefined); return; }
     const c = new AbortController();
@@ -181,6 +182,7 @@ export function Conversation({
     save({
       ...draft,
       ...part,
+      modelStale: part.model !== undefined || part.effort !== undefined ? false : draft.modelStale,
       refs: part.refs ?? (part.text === undefined ? draft.refs : rebaseReferences(draft.text, part.text, draft.refs)),
       target:
         draft.text || draft.files?.length || draft.skills?.length || draft.model
@@ -212,7 +214,7 @@ export function Conversation({
         )
       )
         return;
-    } else if (!hasInput || stale || (running && !!draft.model)) return;
+    } else if (!hasInput || stale || draft.modelStale || blockedCommand || (running && !!draft.model)) return;
     const c = new AbortController();
     flight.current = c;
     report("pending");
@@ -238,9 +240,10 @@ export function Conversation({
     } catch (err) {
       if (!c.signal.aborted) {
         if (err instanceof Rejected) {
-          save(draft);
+          const modelStale = err.message === "MODEL_UNAVAILABLE";
+          save({...draft, modelStale});
           report("");
-          warn(true);
+          warn(!modelStale);
           return;
         }
         save({ ...draft, unknown: true });
@@ -315,7 +318,7 @@ export function Conversation({
       )}
       <KeyboardAssist t={t} />
       <footer>
-        {view && (approval || taskWrite) && (
+        {view && (approval || (taskWrite && taskGoal)) && (
           <Prompts
             t={t}
             view={view}
@@ -369,6 +372,11 @@ export function Conversation({
             </button>
           </div>
         )}
+        {blockedCommand && <small role="alert">{t("当前服务未启用这条命令。","This command is disabled on the server.")}</small>}
+        {draft.modelStale && <small role="alert">
+          {t("模型或强度已失效，草稿已保留。请重新选择。","Model or effort unavailable. Draft kept. Choose again.")}
+          <button type="button" onClick={()=>change({model:"",effort:""})}>{t("沿用当前模型","Use current model")}</button>
+        </small>}
         {warning && (
           <small role="alert">
             {t(
@@ -386,7 +394,7 @@ export function Conversation({
         {view && taskGoal && goal && <GoalBar goal={goal} view={{...view, fileRead}} t={t} goalBusy={goalBusy || !taskWrite} changeGoal={changeGoal}/>}
         {goalError && <small role="alert">{goalError}</small>}
         <Selection t={t} extra={draft} change={change} disabled={frozen} />
-        {view && taskWrite && !frozen && <Suggestions view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
+        {view && taskWrite && !frozen && <Suggestions commands={!!taskGoal} view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
           if (item.command) { change({text:draft.text.slice(0,start) + draft.text.slice(end)}); menu.open("commands:" + item.command); return; }
           const skills = draft.skills ?? [];
           if (item.skill && !skills.some(s => s.id === item.skill!.id) && skills.length >= 8) { warn(true); return; }
@@ -485,7 +493,7 @@ export function Conversation({
               id="send"
               className="primary"
               disabled={
-                !allowed || stale || !hasInput || (running && !!draft.model)
+                !allowed || stale || draft.modelStale || blockedCommand || !hasInput || (running && !!draft.model)
               }
               onClick={() => act(false)}
             >

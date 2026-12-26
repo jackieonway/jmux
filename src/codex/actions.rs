@@ -68,6 +68,12 @@ impl Runtime {
         mut permit: Permit,
     ) -> Result<(&'static str, Permit), AppError> {
         let thread = self.current().await?;
+        if body
+            .get("expectedRoot")
+            .is_some_and(|cwd| cwd != &thread["cwd"])
+        {
+            return Err(stale());
+        }
         let method = validate_turn(body, &thread, &self.latest().await?)?;
         if !self.snapshot.lock().unwrap().prompts.is_empty() {
             return Err(stale());
@@ -83,6 +89,8 @@ impl Runtime {
             if res["thread"]["id"] != self.thread {
                 return Err(stale());
             }
+            #[cfg(windows)]
+            let _pin = self.pin_workspace(res["thread"]["cwd"].as_str().ok_or_else(stale)?)?;
             let _ = self.subscribed.set(());
             permit.revision = self.revision();
             let resumed = self.current().await?;
@@ -254,7 +262,7 @@ impl Runtime {
         let image_paths = files.0.clone();
         let stored = files.add_files(&bucket, &attachments)?;
         if !text.trim().is_empty() {
-            input.push(json!({"type":"text","text":text}));
+            input.push(json!({"type":"text","text":text,"text_elements":[]}));
         }
         for path in &image_paths {
             input.push(json!({"type":"localImage","path":path}));

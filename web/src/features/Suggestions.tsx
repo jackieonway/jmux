@@ -15,13 +15,15 @@ type Item = {
 export function Suggestions({
   view,
   initial,
+  commands = true,
   value,
   cursor,
   t,
   pick,
 }: {
   view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
-  initial?: {cli: string; server: Server};
+  initial?: {cli: string; server: Server; rootId?:string; directoryId?:string};
+  commands?: boolean;
   value: string;
   cursor: number;
   t: Translate;
@@ -33,7 +35,7 @@ export function Suggestions({
   const before = value.slice(0, cursor);
   const match = /(?:^|\s|[^\x00-\x7f](?=[@$/]))([@$\/])([^\s]*)$/.exec(before);
   const trigger =
-      match?.[1] === "@" && view.fileRead === false ? undefined : match?.[1],
+      (match?.[1] === "@" && view.fileRead === false) || (match?.[1] === "/" && !commands) ? undefined : match?.[1],
     query = match?.[2] || "";
   const start = match ? cursor - query.length - 1 : cursor;
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -70,11 +72,15 @@ export function Suggestions({
           const body = {
             expectedRoot: view.cwd,
             cli: initialCli,
-            page,
-            query: needle || undefined,
-            ...(view.claudeBase
-              ? { path: directory }
-              : { attachment: view.attachment, directory }),
+            rootId: initial?.rootId,
+            directoryId: initial?.directoryId,
+            ...(trigger === "@" ? {
+              page,
+              query: needle || undefined,
+              ...(view.claudeBase
+                ? { path: directory }
+                : { attachment: view.attachment, directory }),
+            } : {}),
           };
           const response = await fetch(
             base + (trigger === "@" ? "/files" : "/skills"),
@@ -91,6 +97,7 @@ export function Suggestions({
                 : {}),
             },
           );
+          if (response.status === 401 && !c.signal.aborted) window.dispatchEvent(new Event("jmux:revoked"));
           if (!response.ok) throw Error();
           const data = await response.json();
           if (c.signal.aborted) return;
@@ -129,6 +136,8 @@ export function Suggestions({
     view.cwd,
     view.claudeBase,
     initialCli,
+    initial?.rootId,
+    initial?.directoryId,
     server,
   ]);
   if (!trigger) return null;

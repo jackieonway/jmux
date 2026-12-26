@@ -59,14 +59,15 @@ pub async fn list_tasks(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers) {
-        return resp;
-    }
+    let session = match require_auth(&state, &headers) {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
     let params = query_params(&uri);
     let Ok(cursor) = validate_cursor(query_string(&params, "cursor").as_deref()) else {
         return bare_bad_request();
     };
-    match state.codex.list(cursor.as_deref(), 50).await {
+    match state.codex.list_for(&session, cursor.as_deref(), 50).await {
         Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
@@ -288,7 +289,7 @@ pub async fn task_skills(
         .await
         .and_then(|v| rt.verify(&session, view).map(|_| v))
     {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
 }
@@ -315,7 +316,7 @@ pub async fn task_models(
         .await
         .and_then(|v| rt.verify(&session, view).map(|_| v))
     {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
 }

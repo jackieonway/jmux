@@ -230,7 +230,9 @@ function Options({
   paletteClose?: () => void;
   openCommand?: (command:string) => void;
 }) {
-  const [tab, setTab] = useState<"skills" | "commands">("skills");
+  const canCommand = !!view.claudeBase || !!server.capabilities.taskGoal;
+  const [selectedTab, setTab] = useState<"skills" | "commands">("skills");
+  const tab = canCommand ? selectedTab : "skills";
   const [query, search] = useState("");
   const [objective, setObjective] = useState(view.objective || "");
   const [objectiveCursor, setObjectiveCursor] = useState(0);
@@ -265,10 +267,10 @@ function Options({
     return <section className="command-palette" aria-label={t("技能与命令", "Skills and commands")}>
       <div className="palette-head">
         <button type="button" aria-pressed={tab === "skills"} onClick={() => setTab("skills")}>{t("技能", "Skills")} <b>{skills.length}</b></button>
-        <button type="button" aria-pressed={tab === "commands"} onClick={() => setTab("commands")}>{t("内置命令", "Commands")} <b>{commands.length}</b></button>
+        {canCommand && <button type="button" aria-pressed={tab === "commands"} onClick={() => setTab("commands")}>{t("内置命令", "Commands")} <b>{commands.length}</b></button>}
         <button type="button" aria-label={t("关闭", "Close")} onClick={paletteClose}>×</button>
       </div>
-      <label className="palette-search"><Icon name="search" size={16}/><input type="search" value={query} onChange={e => search(e.target.value)} placeholder={t("搜索技能或内置命令…", "Search skills or commands…")} aria-label={t("搜索技能或内置命令", "Search skills or commands")} /></label>
+      <label className="palette-search"><Icon name="search" size={16}/><input type="search" value={query} onChange={e => search(e.target.value)} placeholder={canCommand ? t("搜索技能或内置命令…", "Search skills or commands…") : t("搜索技能…", "Search skills…")} aria-label={canCommand ? t("搜索技能或内置命令", "Search skills or commands") : t("搜索技能","Search skills")} /></label>
       <div className="palette-results">
         {tab === "skills" ? filteredSkills.map(s => {
           const chosen = extra.skills || [], on = chosen.some(x => x.id === s.id);
@@ -405,11 +407,12 @@ export function Tools({
     document.addEventListener("keydown", close);
     return () => document.removeEventListener("keydown", close);
   }, [palette, menu.back]);
-  const commandPanel = menu.panel === "commands" || !!menu.panel?.startsWith("commands:");
+  const canCommand = !!view.claudeBase || !!server.capabilities.taskGoal;
+  const commandPanel = canCommand && (menu.panel === "commands" || !!menu.panel?.startsWith("commands:"));
   return (
     <>
       <button
-        aria-label={t("技能与命令", "Skills and commands")}
+        aria-label={canCommand ? t("技能与命令", "Skills and commands") : t("技能", "Skills")}
         aria-expanded={!!palette}
         disabled={disabled}
         onClick={() => palette ? menu.back() : menu.open("palette")}
