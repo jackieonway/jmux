@@ -31,6 +31,24 @@ pub fn parse_json_body(bytes: &Bytes) -> Result<Value, AppError> {
         .map_err(|_| AppError::new(400, "INVALID_REQUEST", "Invalid JSON body."))
 }
 
+// Browser-native downloads submit one URL-encoded JSON field, keeping paths
+// and attachment credentials out of URLs and access logs.
+fn parse_file_body(bytes: &Bytes) -> Result<Value, AppError> {
+    if let Some(encoded) = bytes.strip_prefix(b"download=") {
+        let invalid = || AppError::new(400, "INVALID_REQUEST", "Invalid download.");
+        let payload = std::str::from_utf8(encoded)
+            .ok()
+            .and_then(url_decode)
+            .ok_or_else(invalid)?;
+        let parsed = parse_json_body(&Bytes::from(payload))?;
+        if parsed["download"] != true || parsed["kind"] != "file" {
+            return Err(invalid());
+        }
+        return Ok(parsed);
+    }
+    parse_json_body(bytes)
+}
+
 pub fn parse_json_object(bytes: &Bytes) -> Result<serde_json::Map<String, Value>, AppError> {
     match parse_json_body(bytes)? {
         Value::Object(map) => Ok(map),

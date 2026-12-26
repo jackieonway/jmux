@@ -343,6 +343,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .nest("/api/jmux", jmux_api)
         .nest("/api/settings", settings_api)
         .nest("/api/providers", providers_api)
+        .route(
+            "/api/jmux/downloads/{ticket}/{name}",
+            get(workspace::download),
+        )
         .route("/ws", get(ws::event_stream))
         .route("/shell", get(ws::shell))
         .route("/api/system/{*rest}", any(removed_route))

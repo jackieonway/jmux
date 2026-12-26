@@ -130,7 +130,7 @@ impl CodexTasks {
         session: &Session,
         id: &str,
         body: &Value,
-    ) -> Result<Value, AppError> {
+    ) -> Result<axum::response::Response, AppError> {
         let view = body["attachment"].as_str().ok_or_else(runtime::stale)?;
         let rt = self.registry.bound(session, id, view)?;
         let detail = rt.current().await?;
@@ -141,12 +141,12 @@ impl CodexTasks {
             return Err(runtime::stale());
         }
         let relative = path.strip_prefix('/').ok_or_else(actions::invalid)?;
-        let content = crate::workspace::read_text("/", "/", relative)?;
+        let response = crate::workspace::file_response(cwd, relative, body["download"] == true)?;
         if rt.current().await?["cwd"] != detail["cwd"] {
             return Err(runtime::stale());
         }
         rt.verify(session, view)?;
-        Ok(json!({"path": path, "content": content}))
+        Ok(response)
     }
 
     /// Workspace file listing for a task's working directory. The daemon owns

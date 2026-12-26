@@ -256,7 +256,7 @@ pub async fn dedicated_files(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let parsed = match parse_json_body(&body) {
+    let parsed = match super::parse_file_body(&body) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -276,7 +276,9 @@ pub async fn dedicated_files(
             return AppError::bare(400, "Invalid path").into_response();
         };
         let result = if parsed["kind"] == "file" {
-            crate::workspace::read_text("/", "/", path).map(|content| json!({"content":content}))
+            let response = crate::workspace::file_response(cwd, path, parsed["download"] == true)
+                .unwrap_or_else(|e| e.into_response());
+            return state.downloads.prepare(&session, &parsed, response);
         } else if let Some(query) = parsed["query"].as_str().filter(|q| !q.is_empty()) {
             crate::transcript::search_files(path, query).await
         } else {

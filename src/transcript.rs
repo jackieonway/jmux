@@ -1282,13 +1282,13 @@ pub fn list_workspace_files(
         .map_err(|_| AppError::new(404, "DIRECTORY_UNAVAILABLE", "Directory unavailable."))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !crate::workspace::allowed(&name) {
+        if name != ".env" && !crate::workspace::allowed(&name) {
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_dir() {
+        if file_type.is_dir() && name != ".env" {
             items.push((true, name, 0));
         } else if file_type.is_file() {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);

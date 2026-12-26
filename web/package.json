@@ -9,6 +9,8 @@
     "@tailwindcss/vite": "4.3.3",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
+    "fflate": "0.8.4",
+    "pdfjs-dist": "6.5.438",
     "playwright": "1.66.0-alpha-2026-11-18",
     "prettier": "3.10.1",
     "react": "19.3.0",

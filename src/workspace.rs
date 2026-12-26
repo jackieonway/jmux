@@ -81,39 +81,136 @@ pub fn open_child(parent: &File, name: &str) -> Result<File, AppError> {
     // SAFETY: openat returned a unique, owned fd.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-pub fn read_text(root: &str, expected: &str, relative: &str) -> Result<String, AppError> {
-    use std::io::Read;
-    if root != expected
-        || !Path::new(root).is_absolute()
+const PREVIEW_LIMIT: u64 = 5 * 1024 * 1024;
+
+fn regular_file(root: &str, relative: &str) -> Result<(File, u64), AppError> {
+    let path = Path::new(relative);
+    if !Path::new(root).is_absolute()
         || relative.is_empty()
         || relative.len() > 4096
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(unavailable());
     }
-    let path = Path::new(relative);
-    if !path
-        .components()
-        .all(|c| matches!(c, Component::Normal(n) if n.to_str().is_some_and(allowed)))
+    let full = Path::new(root).join(path);
+    // Only the final regular file may be .env, never a parent directory.
+    let env = full.ends_with(".env");
+    if env
+        && full
+            .parent()
+            .is_none_or(|p| p.components().any(|c| c.as_os_str() == ".env"))
     {
         return Err(unavailable());
     }
-    let f = open(&Path::new(root).join(path), false)?;
+    let f = pinned(&full, false, env.then_some(".env"))?;
     let meta = f.metadata().map_err(|_| unavailable())?;
     #[cfg(unix)]
     if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
         return Err(unavailable());
     }
-    if !meta.is_file() || meta.len() > 1_048_576 {
+    if !meta.is_file() {
+        return Err(unavailable());
+    }
+    Ok((f, meta.len()))
+}
+
+fn preview(f: File, len: u64) -> Result<Vec<u8>, AppError> {
+    use std::io::Read;
+    if len > PREVIEW_LIMIT {
         return Err(unavailable());
     }
     let mut bytes = Vec::new();
-    f.take(1_048_577)
+    f.take(PREVIEW_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| unavailable())?;
-    if bytes.len() > 1_048_576 || bytes.contains(&0) {
+    if bytes.len() as u64 > PREVIEW_LIMIT {
         return Err(unavailable());
     }
-    String::from_utf8(bytes).map_err(|_| unavailable())
+    Ok(bytes)
+}
+
+// Release artifacts may be built outside the current repository. Only APKs
+// under explicitly configured directories are eligible for this exception.
+fn artifact_allowed(path: &Path, roots: &std::ffi::OsStr) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+        && std::env::split_paths(roots)
+            .any(|root| root.is_absolute() && root.parent().is_some() && path.starts_with(root))
+}
+
+pub fn file_response(
+    cwd: &str,
+    relative: &str,
+    download: bool,
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
+    let full = Path::new("/").join(relative);
+    let in_workspace = Path::new(cwd).is_absolute() && full.starts_with(cwd);
+    let can_download = in_workspace
+        || std::env::var_os("JMUX_APK_ROOTS").is_some_and(|roots| artifact_allowed(&full, &roots));
+    if (download && !can_download) || (full.ends_with(".env") && !in_workspace) {
+        return Err(unavailable());
+    }
+    let (f, len) = regular_file("/", relative)?;
+    let mut response = if download {
+        let name = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(unavailable)?
+            .to_owned();
+        let asset = Asset {
+            file: Arc::new(f),
+            name,
+            len,
+        };
+        let mut response = asset.send(None)?;
+        response.extensions_mut().insert(asset);
+        response
+    } else if len > PREVIEW_LIMIT
+        || full
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+    {
+        axum::Json(serde_json::json!({"previewUnavailable":true})).into_response()
+    } else {
+        let bytes = preview(f, len)?;
+        let mime = match image::guess_format(&bytes) {
+            Ok(image::ImageFormat::Png) => Some("image/png"),
+            Ok(image::ImageFormat::Jpeg) => Some("image/jpeg"),
+            Ok(image::ImageFormat::Gif) => Some("image/gif"),
+            Ok(image::ImageFormat::WebP) => Some("image/webp"),
+            _ => None,
+        };
+        if bytes.starts_with(b"%PDF-") {
+            (
+                [
+                    ("Content-Type", "application/pdf"),
+                    ("Content-Disposition", "attachment"),
+                ],
+                bytes,
+            )
+                .into_response()
+        } else if let Some(mime) = mime {
+            ([("Content-Type", mime)], bytes).into_response()
+        } else {
+            match String::from_utf8(bytes) {
+                Ok(content) if !content.contains('\0') => {
+                    axum::Json(serde_json::json!({"path":full,"content":content})).into_response()
+                }
+                _ => axum::Json(serde_json::json!({"previewUnavailable":true})).into_response(),
+            }
+        }
+    };
+    if !download && can_download {
+        response
+            .headers_mut()
+            .insert("x-jmux-download-size", len.into());
+    }
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -142,27 +239,10 @@ fn replace_after_open() {
     );
     assert!(list_workspace_files(base.to_str(), base.to_str(), Some("safe"), None).is_err());
     assert!(list_workspace_files(base.to_str(), other.to_str(), Some(""), None).is_err());
-    assert_eq!(
-        read_text(
-            base.to_str().unwrap(),
-            base.to_str().unwrap(),
-            "old/fixture"
-        )
-        .unwrap(),
-        "ok"
-    );
-    assert!(read_text(
-        base.to_str().unwrap(),
-        base.to_str().unwrap(),
-        "../outside/foreign"
-    )
-    .is_err());
-    assert!(read_text(
-        base.to_str().unwrap(),
-        base.to_str().unwrap(),
-        "safe/foreign"
-    )
-    .is_err());
+    let root = base.to_str().unwrap();
+    assert!(regular_file(root, "old/fixture").is_ok());
+    assert!(regular_file(root, "../outside/foreign").is_err());
+    assert!(regular_file(root, "safe/foreign").is_err());
     assert!(list_workspace_files(base.to_str(), base.to_str(), Some(".."), None).is_err());
     assert_eq!(
         list_workspace_files(base.to_str(), base.to_str(), Some("old"), Some(i64::MAX)).unwrap()
@@ -215,4 +295,273 @@ fn recursive_search_finds_nested_entries() {
     );
     assert!(search_workspace_files(root, "", "..", 10).is_err());
     fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn workspace_preview_download_limits_and_private_files() {
+    use std::{fs, os::unix::fs::symlink};
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&base).unwrap();
+    let cwd = base.to_str().unwrap();
+    let get = |name: &str, download| {
+        file_response(
+            cwd,
+            &format!("{}/{name}", cwd.trim_start_matches('/')),
+            download,
+        )
+    };
+    fs::write(base.join(".env"), "STAGE=test").unwrap();
+    let response = get(".env", false).unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(file_response(
+        "/other",
+        &format!("{}/.env", cwd.trim_start_matches('/')),
+        false
+    )
+    .is_err());
+    fs::create_dir(base.join(".ssh")).unwrap();
+    fs::write(base.join(".ssh/.env"), "hidden").unwrap();
+    assert!(get(".ssh/.env", false).is_err());
+    symlink(base.join(".env"), base.join("link")).unwrap();
+    assert!(get("link", true).is_err());
+    fs::hard_link(base.join(".env"), base.join("alias")).unwrap();
+    assert!(get("alias", true).is_err());
+    let mut bytes = vec![b'x'; PREVIEW_LIMIT as usize];
+    fs::write(base.join("report"), &bytes).unwrap();
+    assert!(get("report", false).is_ok());
+    bytes.push(0);
+    fs::write(base.join("report"), &bytes).unwrap();
+    let meta = get("report", false).unwrap();
+    assert_eq!(
+        meta.headers()["x-jmux-download-size"],
+        bytes.len().to_string()
+    );
+    assert_eq!(
+        axum::body::to_bytes(meta.into_body(), 128).await.unwrap(),
+        r#"{"previewUnavailable":true}"#
+    );
+    assert!(artifact_allowed(&base.join("out.apk"), base.as_os_str()));
+    assert!(!artifact_allowed(&base.join(".env"), base.as_os_str()));
+    assert!(!artifact_allowed(
+        &base.join("out.apk"),
+        Path::new("/").as_os_str()
+    ));
+    assert!(!artifact_allowed(
+        &base.join("out.apk"),
+        base.join("sub").as_os_str()
+    ));
+    assert!(file_response(
+        "/other",
+        &format!("{}/report", cwd.trim_start_matches('/')),
+        true
+    )
+    .is_err());
+    let response = get("report", true).unwrap();
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"report\"; filename*=UTF-8''report"
+    );
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), bytes.len())
+            .await
+            .unwrap(),
+        bytes
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+use crate::{auth::Session, state::AppState};
+use axum::{
+    body::Body,
+    extract::{Path as RoutePath, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+struct Asset {
+    file: Arc<File>,
+    name: String,
+    len: u64,
+}
+struct Ticket {
+    asset: Asset,
+    owner: i64,
+    device: Option<String>,
+    version: i64,
+    expires: Instant,
+}
+#[derive(Default)]
+pub struct Downloads(Arc<Mutex<HashMap<uuid::Uuid, Ticket>>>);
+
+fn encoded(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        use std::fmt::Write;
+        if byte.is_ascii_alphanumeric() || b".-_".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            write!(out, "%{byte:02X}").unwrap();
+        }
+    }
+    out
+}
+impl Downloads {
+    pub fn prepare(
+        &self,
+        session: &Session,
+        body: &serde_json::Value,
+        mut response: Response,
+    ) -> Response {
+        if body["ticket"] != true {
+            return response;
+        }
+        let Some(asset) = response.extensions_mut().remove::<Asset>() else {
+            return response;
+        };
+        let mut tickets = self.0.lock().unwrap();
+        let now = Instant::now();
+        tickets.retain(|_, item| item.expires > now);
+        if tickets.len() >= 128 {
+            return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        let id = uuid::Uuid::new_v4();
+        let url = format!("/api/jmux/downloads/{id}/{}", encoded(&asset.name));
+        let len = asset.len;
+        tickets.insert(
+            id,
+            Ticket {
+                asset,
+                owner: session.user.id,
+                device: session.credential_id.clone(),
+                version: session.version,
+                expires: now + Duration::from_secs(300),
+            },
+        );
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            if let Some(map) = weak.upgrade() {
+                map.lock().unwrap().remove(&id);
+            }
+        });
+        axum::Json(serde_json::json!({"url":url,"size":len})).into_response()
+    }
+}
+
+pub async fn download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    RoutePath((id, name)): RoutePath<(String, String)>,
+) -> Response {
+    let Ok(id) = uuid::Uuid::parse_str(&id) else {
+        return unavailable().into_response();
+    };
+    let session = match crate::auth::require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let mut tickets = state.downloads.0.lock().unwrap();
+    tickets.retain(|_, item| item.expires > Instant::now());
+    let Some(t) = tickets.get(&id).filter(|t| {
+        t.owner == session.user.id
+            && t.device == session.credential_id
+            && t.version == session.version
+            && t.asset.name == name
+    }) else {
+        return unavailable().into_response();
+    };
+    let asset = t.asset.clone();
+    drop(tickets);
+    asset
+        .send(headers.get("range").and_then(|v| v.to_str().ok()))
+        .unwrap_or_else(|e| e.into_response())
+}
+
+fn byte_range(value: &str, len: u64) -> Option<(u64, u64)> {
+    let (left, right) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let (start, end) = if left.is_empty() {
+        (len.saturating_sub(right.parse().ok()?), len)
+    } else {
+        (
+            left.parse().ok()?,
+            if right.is_empty() {
+                len
+            } else {
+                right.parse::<u64>().ok()?.saturating_add(1).min(len)
+            },
+        )
+    };
+    (start < end).then_some((start, end))
+}
+impl Asset {
+    fn send(&self, range: Option<&str>) -> Result<Response, AppError> {
+        let len = self.len;
+        let mut builder = Response::builder()
+            .header("Accept-Ranges", "bytes")
+            .header("Cache-Control", "private, no-store")
+            .header("X-Accel-Buffering", "no");
+        let (start, end) = if let Some(value) = range {
+            let Some((start, end)) = byte_range(value, len) else {
+                return Ok(builder
+                    .status(416)
+                    .header("Content-Range", format!("bytes */{len}"))
+                    .body(Body::empty())
+                    .unwrap());
+            };
+            builder = builder
+                .status(206)
+                .header("Content-Range", format!("bytes {start}-{}/{len}", end - 1));
+            (start, end)
+        } else {
+            (0, len)
+        };
+        let ascii: String = self
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let disposition = format!(
+            "attachment; filename=\"{ascii}\"; filename*=UTF-8''{}",
+            encoded(&self.name)
+        );
+        // A system downloader may probe, retry or request concurrent segments.
+        // Positional reads never share a seek cursor between these requests.
+        let stream = futures_util::stream::try_unfold(
+            (self.file.clone(), start),
+            move |(file, pos)| async move {
+                if pos == end {
+                    return Ok::<_, io::Error>(None);
+                }
+                tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0; (end - pos).min(256 * 1024) as usize];
+                    #[cfg(unix)]
+                    std::os::unix::fs::FileExt::read_exact_at(&*file, &mut buf, pos)?;
+                    #[cfg(not(unix))]
+                    return Err(io::Error::from(io::ErrorKind::Unsupported));
+                    let next = pos + buf.len() as u64;
+                    Ok(Some((buf, (file, next))))
+                })
+                .await?
+            },
+        );
+        builder
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Disposition", disposition)
+            .header("Content-Length", end - start)
+            .body(Body::from_stream(stream))
+            .map_err(|_| unavailable())
+    }
 }

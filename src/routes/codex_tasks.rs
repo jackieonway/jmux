@@ -367,12 +367,12 @@ pub async fn task_file(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let parsed = match parse_body(&body) {
+    let parsed = match super::parse_file_body(&body) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
     match state.codex.file_text(&session, &id, &parsed).await {
-        Ok(v) => json_response(StatusCode::OK, &v),
+        Ok(v) => state.downloads.prepare(&session, &parsed, v),
         Err(e) => e.into_response(),
     }
 }

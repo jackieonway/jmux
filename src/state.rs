@@ -14,6 +14,7 @@ use crate::security::{is_forwarded_https, ProxyTrust};
 use crate::status::StatusSampler;
 
 pub struct AppState {
+    pub downloads: crate::workspace::Downloads,
     pub approvals: crate::tmux::approval::Approvals,
     pub launches: crate::operations::Operations,
     pub hub: crate::realtime::Hub,
@@ -37,6 +38,7 @@ impl AppState {
         let jwt_secret = db.ensure_jwt_secret();
         let (events, _) = broadcast::channel::<String>(64);
         Self {
+            downloads: Default::default(),
             approvals: Default::default(),
             launches: Default::default(),
             hub: Default::default(),
