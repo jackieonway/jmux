@@ -1,3 +1,4 @@
+import { ReferenceTags, useDraftReferences } from "../features/references";
 import { canStartTask, hasTerminal } from "../transport/read";
 import { blockedTaskCommand, validSkills } from "../features/input";
 import { Suggestions } from "../features/Suggestions";
@@ -96,13 +97,21 @@ export function NewSession({
   const [retry, reload] = useState(0);
   const cwd = form.cwd ?? home;
   const directoryId = form.cwd ? form.directoryId : homeId;
+  const references=useDraftReferences(form.prompt);
   const ready = !!cwd && available(form.cli) && (!windows || !!directoryId);
   const blockedCommand = task && blockedTaskCommand(form.prompt, server.capabilities.taskGoal);
-  const canCreate = ready && !modelStale && !blockedCommand && validSkills(selectedSkills.map(s=>s.id));
+  const canCreate = ready && references.expanded.length <= 16000 && !modelStale && !blockedCommand && validSkills(selectedSkills.map(s=>s.id));
   const folderName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "";
   const name = form.name.trim() || (/^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,63}$/u.test(folderName) && !/^company$/i.test(folderName) ? folderName : form.cli);
   const missingGoal = task && !blockedCommand && form.prompt.trim()==="/goal";
-  useEffect(() => { setSelectedSkills([]); setLaunchError(""); }, [cwd,directoryId,form.cli]);
+  useEffect(() => {
+    setSelectedSkills([]); setLaunchError("");
+    if (references.refs.length) {
+      const plain=references.refs.slice().reverse().reduce((text,r)=>text.slice(0,r.start)+text.slice(r.start+r.label.length),form.prompt);
+      references.setRefs([]);
+      edit(previous=>({...previous,prompt:plain}));
+    }
+  }, [cwd,directoryId,form.cli]);
   const [browse, setBrowse] = useState("~");
   const [query, search] = useState("");
   const browsing = menu.panel === "directory";
@@ -165,6 +174,7 @@ export function NewSession({
         redirect: "error",
         body: JSON.stringify({
           ...form,
+          prompt:references.expanded,
           name, cwd, rootId, directoryId,
           kind: task ? "codex" : "terminal",
           skillIds: task ? selectedSkills.map(s=>s.id) : undefined,
@@ -300,20 +310,28 @@ export function NewSession({
                 onChange={e=>{
                   const prompt=e.target.value;
                   setLaunchError("");
+                  references.edit(prompt);
                   edit({...form,prompt});
                   setCursor(e.target.selectionStart);
                   setSelectedSkills(old=>old.filter(s=>prompt.split(/\s+/).includes("$"+s.name)));
                 }}
               />
             </label>
-            {!terminalOnly && (task || fileRead) && ready && !menu.panel && <Suggestions
+            <ReferenceTags refs={references.refs} text={form.prompt} label={t("移除引用","Remove reference")} disabled={state==="busy"} remove={next=>{
+              references.setRefs(next.refs);
+              edit({...form,prompt:next.text});
+              setCursor(next.cursor);
+              requestAnimationFrame(()=>promptInput.current?.setSelectionRange(next.cursor,next.cursor));
+            }}/>
+            {references.expanded.length>16000 && <small role="alert">{t("展开引用后内容过长。","Prompt too long after expanding references.")}</small>}
+            {!terminalOnly && (task || fileRead) && ready && !menu.panel && <Suggestions references={references.refs}
               view={{id:"new",cwd,fileRead}} initial={{cli:form.cli,server,rootId,directoryId}}
               commands={!task || !!server.capabilities.taskGoal}
               value={form.prompt} cursor={cursor} t={t}
               pick={(start,end,item)=>{
                 const before=form.prompt.slice(0,start);
                 let value=item.value;
-                if (item.directory) value="@"+item.value.slice(1).trimEnd().replace(/\/?$/, "/");
+                if (!windows && item.directory) value="@"+item.value.slice(1).trimEnd().replace(/\/?$/, "/");
                 if (item.skill && form.cli==="claude" && !before.trim()) value="/"+item.skill.name+" ";
                 if (item.skill && task) {
                   const skill=item.skill;
@@ -325,8 +343,9 @@ export function NewSession({
                   setLaunchError("");
                   setSelectedSkills(next);
                 }
-                const pos=start+value.length;
-                edit({...form,prompt:before+value+form.prompt.slice(end)});
+                const next=references.select(start,end,value,item.directory);
+                const pos=next.cursor;
+                edit({...form,prompt:next.text});
                 setCursor(pos);
                 requestAnimationFrame(()=>{
                   promptInput.current?.focus({preventScroll:true});

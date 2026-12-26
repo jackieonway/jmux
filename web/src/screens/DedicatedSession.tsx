@@ -501,7 +501,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       {goalError && <small role="alert">{goalError}</small>}
       {staged.model && <button type="button" onClick={()=>setStaged({})}>{t("待应用", "Pending")} · {staged.model} {staged.effort} ×</button>}
       <Selection t={t} extra={{files,skills}} disabled={locked} change={change} />
-      {detail && !locked && !menu.panel && <Suggestions view={view} t={t} value={draft} cursor={cursor} pick={(start,end,item) => {
+      {detail && !locked && !menu.panel && <Suggestions references={refs} view={view} t={t} value={draft} cursor={cursor} pick={(start,end,item) => {
         if(item.command || item.skill){
           if(item.skill && !skills.some(s=>s.id===item.skill!.id)){
             if(skills.length>=8)return;
@@ -530,8 +530,8 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         <div className="dedicated-toolbar">
           <div className="toolrow">
             {server.capabilities.upload && <AttachmentPicker t={t} extra={{files}} change={value => setFiles(value.files ?? [])} disabled={uploading || !!pending} />}
-            {detail && <Tools view={view} server={server} menu={{...menu,open:key=>{setGoalSeed("");menu.open(key);}}} t={t} extra={{files,skills}} change={change} disabled={locked || !server.capabilities.terminalWrite} insert={value=>{
-              const next=insertReference(draft,cursor,editor.current?.selectionEnd??cursor,value,refs,!/\.[^/]+\s*$/.test(value));
+            {detail && <Tools view={view} server={server} menu={{...menu,open:key=>{setGoalSeed("");menu.open(key);}}} t={t} extra={{files,skills}} change={change} disabled={locked || !server.capabilities.terminalWrite} insert={(value,directory)=>{
+              const next=insertReference(draft,cursor,editor.current?.selectionEnd??cursor,value,refs,directory);
               setDraft(next.text);setRefs(next.refs);setCursor(next.cursor);menu.back();
               requestAnimationFrame(()=>{editor.current?.focus();editor.current?.setSelectionRange(next.cursor,next.cursor);});
             }}/>}

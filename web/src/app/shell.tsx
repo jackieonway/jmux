@@ -1,3 +1,4 @@
+import { DownloadEnabled } from "../features/WorkspaceFile";
 import { Settings } from "../screens/Settings";
 import { Status } from "../screens/Status";
 import { NewSession } from "../screens/New";
@@ -64,6 +65,7 @@ export function Shell({ server }: { server: Server }) {
   );
   if (!supported(route.name)) return null;
   return (
+    <DownloadEnabled.Provider value={!!server.capabilities.download}>
     <div className="frame" data-route={route.name} data-target={route.id}>
       {tabs.map(
         (tab) =>
@@ -221,5 +223,6 @@ export function Shell({ server }: { server: Server }) {
         </Panel>
       )}
     </div>
+    </DownloadEnabled.Provider>
   );
 }

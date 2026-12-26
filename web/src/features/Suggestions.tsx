@@ -1,3 +1,4 @@
+import { childPath, slash, windowsPath, windowsTarget } from "./workspacePath";
 import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
@@ -14,6 +15,7 @@ type Item = {
 };
 export function Suggestions({
   view,
+  references,
   initial,
   commands = true,
   value,
@@ -22,6 +24,7 @@ export function Suggestions({
   pick,
 }: {
   view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
+  references?: {start:number}[];
   initial?: {cli: string; server: Server; rootId?:string; directoryId?:string};
   commands?: boolean;
   value: string;
@@ -33,11 +36,14 @@ export function Suggestions({
   const server = initial?.server;
   const claude = initialCli === "claude" || !!view.claudeBase;
   const before = value.slice(0, cursor);
-  const match = /(?:^|\s|[^\x00-\x7f](?=[@$/]))([@$\/])([^\s]*)$/.exec(before);
-  const trigger =
-      (match?.[1] === "@" && view.fileRead === false) || (match?.[1] === "/" && !commands) ? undefined : match?.[1],
-    query = match?.[2] || "";
+  const windows = windowsPath(view.cwd);
+  const match = /(?:^|\s|[^\x00-\x7f](?=[@$/]))([@$\/])([^\s]*)$/.exec(before) ||
+    (windows && !/\s$/.test(before) ? /(?:^|\s|[^\x00-\x7f](?=@))(@)([^@\r\n]*)$/.exec(before) : null);
+  const query = match?.[2] || "";
   const start = match ? cursor - query.length - 1 : cursor;
+  const selected = references?.some(ref=>ref.start===start);
+  const trigger = (match?.[1] === "@" && (view.fileRead === false || selected)) ||
+    (match?.[1] === "/" && !commands) ? undefined : match?.[1];
   const [skills, setSkills] = useState<Skill[]>([]);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [more, setMore] = useState(false);
@@ -45,10 +51,11 @@ export function Suggestions({
   const [loading, setLoading] = useState(false);
   const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState(false);
-  const slash = query.lastIndexOf("/");
-  const folder = slash < 0 ? "" : query.slice(0, slash + 1);
-  const needle = slash < 0 ? query : query.slice(slash + 1);
-  const directory =
+  const pathQuery = windows ? slash(query) : query;
+  const split = pathQuery.lastIndexOf("/");
+  const folder = split < 0 ? "" : pathQuery.slice(0, split + 1);
+  const needle = split < 0 ? query : pathQuery.slice(split + 1);
+  const directory = windows ? windowsTarget(view.cwd!, folder) :
     (folder.startsWith("/") ? folder : [view.cwd, folder].join("/"))
       .replace(/\/+/g, "/")
       .replace(/\/$/, "") || "/";
@@ -57,6 +64,13 @@ export function Suggestions({
   }, [trigger, directory, needle]);
   useEffect(() => {
     if (trigger !== "@" && trigger !== "$" && !(trigger === "/" && initialCli === "claude")) return;
+    if (trigger === "@" && (!directory || (windows && initialCli && (!initial?.rootId || !initial.directoryId)))) {
+      setError(true);
+      setEntries([]);
+      setMore(false);
+      setLoading(false);
+      return;
+    }
     const c = new AbortController();
     setError(false);
     setLoading(true);
@@ -87,6 +101,7 @@ export function Suggestions({
             {
               signal: AbortSignal.any([c.signal, AbortSignal.timeout(10000)]),
               cache: "no-store",
+              redirect: "error",
               headers: {
                 "Content-Type": "application/json",
                 ...(server ? headers(server) : {}),
@@ -136,6 +151,7 @@ export function Suggestions({
     view.cwd,
     view.claudeBase,
     initialCli,
+    windows,
     initial?.rootId,
     initial?.directoryId,
     server,
@@ -154,18 +170,16 @@ export function Suggestions({
             .map((s) => ({ label: "/" + s, value: "/" + s + " ", command: s }))
         : entries
             .filter((e) => ["file", "directory"].includes(e.kind))
-            .map((e) => {
-              const relative = e.path || e.name;
-              const path = relative.startsWith("/")
-                ? relative
-                : `${directory === "/" ? "" : directory}/${relative}`;
-              return {
-                label:
-                  (e.path || path.slice(1)) +
-                  (e.kind === "directory" ? "/" : ""),
+            .flatMap((e) => {
+              if (!directory || !e.name) return [];
+              const path = childPath(directory,e.path || e.name,view.cwd || "/",e.kind==="file");
+              if (!path) return [];
+              const label = e.path ? (windows ? slash(e.path) : e.path) : windows ? e.name : path.slice(1);
+              return [{
+                label: label + (e.kind === "directory" ? "/" : ""),
                 value: "@" + path + " ",
                 directory: e.kind === "directory",
-              };
+              }];
             });
   return (
     <div

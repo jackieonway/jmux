@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { leaf, windowsPath } from "./workspacePath";
 import { Icon } from "../design/kit";
 export type Reference = {
   start: number;
@@ -44,7 +46,7 @@ export function insertReference(
   directory = false,
 ) {
   const path = value.trimEnd().slice(1).replace(/\/$/, "");
-  const label = "@" + (path.split("/").at(-1) || "/");
+  const label = "@" + leaf(path);
   const next = text.slice(0, start) + label + " " + text.slice(end);
   const kept = refs.flatMap((r) =>
     r.start + r.label.length <= start
@@ -122,4 +124,21 @@ export function ReferenceTags({
       ))}
     </div>
   ) : null;
+}
+
+// 新建和目标沿用 Unix 的完整路径编辑；盘符路径使用与两类会话相同的短名草稿。
+export function useDraftReferences(text:string) {
+  const [refs, setRefs] = useState<Reference[]>([]);
+  function edit(next:string) { setRefs(rebaseReferences(text,next,refs)); }
+  function select(start:number,end:number,value:string,directory=false) {
+    if (value.startsWith("@") && windowsPath(value.slice(1))) {
+      const next=insertReference(text,start,end,value,refs,directory);
+      setRefs(next.refs);
+      return next;
+    }
+    const next=text.slice(0,start)+value+text.slice(end);
+    edit(next);
+    return {text:next,cursor:start+value.length};
+  }
+  return {refs, setRefs, edit, select, expanded:expandReferences(text,refs)};
 }

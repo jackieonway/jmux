@@ -38,6 +38,10 @@ Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发�
 
 Windows 的任务创建和轮次写入需显式开启 `JMUX_TASK_WRITE=1`，新建另需 `JMUX_TERMINAL_WRITE=1`。空白任务不分配终端，首轮落盘前仅凭本次创建的线程标识、账号、创建时间、提供方与目录身份核验。模型、思考强度和最多八项技能在服务端复核，模型失效后保留草稿。已保存线程发送前重新确认原目录和末轮。
 
+### Windows 文件引用与预览
+
+初始输入沿用选目录时的根与目录身份。Codex 绑定线程与当前视图，Claude 绑定当前账号的专用进程与已核验转录。文件接口只接受当前工作目录及其下级，拒绝跨根、私有配置、设备路径、重解析点和多硬链接。搜索保留名称排序、深度与数量限制。预览从已核验的文件句柄读取，限 5 MiB。图片请求在服务端复查原消息与附件索引，线程可视化目录仅允许对应线程。视图凭据随请求头或正文传递。
+
 ### Windows 本地目录契约
 
 `GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。

@@ -2,11 +2,9 @@
 #[cfg(windows)]
 pub mod windows;
 use crate::errors::AppError;
-use std::{
-    fs::File,
-    io,
-    path::{Component, Path},
-};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::{fs::File, io, path::Path};
 fn unavailable() -> AppError {
     AppError::new(404, "DIRECTORY_UNAVAILABLE", "Workspace entry unavailable.")
 }
@@ -59,7 +57,7 @@ pub fn entries(file: &File) -> io::Result<std::fs::ReadDir> {
     use std::os::fd::AsRawFd;
     std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn entries(_: &File) -> io::Result<std::fs::ReadDir> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -83,7 +81,7 @@ pub fn open_child(parent: &File, name: &str) -> Result<File, AppError> {
     // SAFETY: openat returned a unique, owned fd.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn open_child(_: &File, _: &str) -> Result<File, AppError> {
     Err(unavailable())
 }
@@ -101,6 +99,7 @@ fn read_chunk(_: &File, _: u64, _: usize) -> io::Result<Vec<u8>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(not(windows))]
 fn regular_file(root: &str, relative: &str) -> Result<(File, u64), AppError> {
     let path = Path::new(relative);
     if !Path::new(root).is_absolute()
@@ -162,14 +161,26 @@ pub fn file_response(
     download: bool,
 ) -> Result<axum::response::Response, AppError> {
     use axum::response::IntoResponse;
+    #[cfg(not(windows))]
     let full = Path::new("/").join(relative);
+    #[cfg(windows)]
+    let full = windows::within(cwd, relative)?;
     let in_workspace = Path::new(cwd).is_absolute() && full.starts_with(cwd);
-    let can_download = in_workspace
-        || std::env::var_os("JMUX_APK_ROOTS").is_some_and(|roots| artifact_allowed(&full, &roots));
+    let can_download = !cfg!(windows)
+        && (in_workspace
+            || std::env::var_os("JMUX_APK_ROOTS")
+                .is_some_and(|roots| artifact_allowed(&full, &roots)));
     if (download && !can_download) || (full.ends_with(".env") && !in_workspace) {
         return Err(unavailable());
     }
+    #[cfg(not(windows))]
     let (f, len) = regular_file("/", relative)?;
+    #[cfg(windows)]
+    let (f, len) = {
+        let f = windows::read_file(&full, None).ok_or_else(unavailable)?;
+        let len = f.metadata().map_err(|_| unavailable())?.len();
+        (f, len)
+    };
     let mut response = if download {
         let name = full
             .file_name()

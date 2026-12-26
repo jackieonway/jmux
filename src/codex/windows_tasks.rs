@@ -176,6 +176,19 @@ async fn write_contract() {
         .remove(&(owner.id, empty.into()));
     let fresh = api(&empty_path, Value::Null, 200).await;
     assert_ne!(first["attachment"], fresh["attachment"]);
+    let file = root.join("同名 文件.txt");
+    fs::write(&file, "任务预览").unwrap();
+    let result=api("/api/providers/initial/files",json!({"cli":"codex","directory":root,"expectedRoot":root,"directoryId":directory["directoryId"],"query":"同名"}),200).await;
+    assert_eq!(result["entries"][0]["name"], "同名 文件.txt");
+    let listing=api(&format!("{empty_path}/files"),json!({"attachment":fresh["attachment"],"expectedRoot":root,"directory":root,"page":0,"query":"同名"}),200).await;
+    assert_eq!(listing["entries"], result["entries"]);
+    let preview = |attachment: &Value| json!({"kind":"file","path":file,"expectedRoot":root,"attachment":attachment});
+    let endpoint = format!("{empty_path}/file");
+    api(&endpoint, preview(&first["attachment"]), 409).await;
+    assert_eq!(
+        api(&endpoint, preview(&fresh["attachment"]), 200).await["content"],
+        "任务预览"
+    );
     let path = format!("{empty_path}/messages");
     api(&path, write(&first, "old"), 409).await;
     let mut wrong = write(&fresh, "wrong");
@@ -188,7 +201,9 @@ async fn write_contract() {
     println!("空白任务、重复创建、重连与拒绝用例通过");
 
     for i in 0..8 {
-        let folder = root.join("skills").join(format!("p05-skill-{i}"));
+        let folder = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap())
+            .join("skills")
+            .join(format!("p05-skill-{i}"));
         fs::create_dir_all(&folder).unwrap();
         fs::write(
             folder.join("SKILL.md"),

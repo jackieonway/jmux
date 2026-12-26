@@ -1,3 +1,4 @@
+import { ReferenceTags, useDraftReferences } from "./references";
 import { useRef, useState } from "react";
 import type { Translate } from "../app/shell";
 import type { ToolView } from "./Tools";
@@ -26,6 +27,7 @@ export function GoalBar({
   ) => Promise<boolean | undefined>;
 }) {
   const [goalDraft, setGoalDraft] = useState<string | null>(null);
+  const references=useDraftReferences(goalDraft ?? "");
   const [goalCursor, setGoalCursor] = useState(0);
   const goalEditor = useRef<HTMLTextAreaElement>(null);
   const goalPaused = goal?.status === "paused";
@@ -82,6 +84,7 @@ export function GoalBar({
             aria-label={t("编辑", "Edit")}
             title={t("编辑", "Edit")}
             onClick={() => {
+              references.setRefs([]);
               setGoalDraft(goal.objective);
               setGoalCursor(goal.objective.length);
             }}
@@ -100,21 +103,24 @@ export function GoalBar({
               value={goalDraft}
               onSelect={(e) => setGoalCursor(e.currentTarget.selectionStart)}
               onChange={(e) => {
+                references.edit(e.target.value);
                 setGoalDraft(e.target.value);
                 setGoalCursor(e.target.selectionStart);
               }}
             />
           </label>
-          <Suggestions
+          <ReferenceTags refs={references.refs} text={goalDraft} label={t("移除引用","Remove reference")} disabled={goalBusy} remove={next=>{
+            references.setRefs(next.refs);setGoalDraft(next.text);setGoalCursor(next.cursor);
+          }}/>
+          <Suggestions references={references.refs}
             view={view}
             t={t}
             value={goalDraft}
             cursor={goalCursor}
             pick={(start, end, item) => {
-              setGoalDraft(
-                goalDraft.slice(0, start) + item.value + goalDraft.slice(end),
-              );
-              const pos = start + item.value.length;
+              const next=references.select(start,end,item.value,item.directory);
+              setGoalDraft(next.text);
+              const pos = next.cursor;
               setGoalCursor(pos);
               requestAnimationFrame(() => {
                 goalEditor.current?.focus();
@@ -124,9 +130,9 @@ export function GoalBar({
           />
           <button
             type="button"
-            disabled={goalBusy || !goalDraft.trim()}
+            disabled={goalBusy || !goalDraft.trim() || references.expanded.length>4000}
             onClick={async () => {
-              if (await changeGoal("goal", goalDraft)) setGoalDraft(null);
+              if (await changeGoal("goal", references.expanded)) setGoalDraft(null);
             }}
           >
             {t("保存目标", "Save goal")}

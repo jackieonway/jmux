@@ -394,7 +394,7 @@ export function Conversation({
         {view && taskGoal && goal && <GoalBar goal={goal} view={{...view, fileRead}} t={t} goalBusy={goalBusy || !taskWrite} changeGoal={changeGoal}/>}
         {goalError && <small role="alert">{goalError}</small>}
         <Selection t={t} extra={draft} change={change} disabled={frozen} />
-        {view && taskWrite && !frozen && <Suggestions commands={!!taskGoal} view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
+        {view && taskWrite && !frozen && <Suggestions references={draft.refs} commands={!!taskGoal} view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
           if (item.command) { change({text:draft.text.slice(0,start) + draft.text.slice(end)}); menu.open("commands:" + item.command); return; }
           const skills = draft.skills ?? [];
           if (item.skill && !skills.some(s => s.id === item.skill!.id) && skills.length >= 8) { warn(true); return; }
@@ -457,9 +457,9 @@ export function Conversation({
                   change={change}
                   disabled={frozen || !live}
                   server={server}
-                  insert={(value) => {
+                  insert={(value,directory) => {
                     const el = editor.current!;
-                    const next = insertReference(draft.text, el.selectionStart, el.selectionEnd, value, draft.refs, !/\.[^/]+\s*$/.test(value));
+                    const next = insertReference(draft.text, el.selectionStart, el.selectionEnd, value, draft.refs, directory);
                     change(next); setCursor(next.cursor);
                     menu.back();
                     requestAnimationFrame(() => el.focus());

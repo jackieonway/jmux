@@ -41,6 +41,8 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 在 Windows 普通账号依次执行 `python -X utf8 tests/windows_control.py`、`python -X utf8 tests/windows_history.py` 和 `python -X utf8 tests/windows_tasks.py`。各脚本在临时工作区和 CODEX_HOME 启动独立官方控制端点及回环模型桩。最后一项分别测试写入开启、全局只读、仅终端写关闭、仅任务写关闭。
 
+文件读取回归使用 `cargo test --locked --bin jmux -- workspace::windows windows_image_scope windows_contract`。在 Windows 原生控制台单独执行 `cargo test --locked --bin jmux claude_binding_contract`，再运行 `python -X utf8 tests/windows_tasks.py`。该夹具把测试工作区与 CLI 私有目录分开。浏览器用例见 `web/tests/windows-files.mjs` 和 `web/tests/document-preview.mjs`。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

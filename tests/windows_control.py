@@ -59,6 +59,8 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
+    workspace = base / "work" if case.endswith("::write_contract") else home
+    workspace.mkdir(exist_ok=True)
     sock = home / "app-server-control" / "app-server-control.sock"
     server = terminal = None
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
@@ -79,7 +81,7 @@ approval_policy = "never"
 sandbox_mode = "read-only"
 [analytics]
 enabled = false
-[projects.'{home}']
+[projects.'{workspace}']
 trust_level = "trusted"
 [model_providers.fixture]
 name = "fixture"
@@ -98,7 +100,7 @@ stream_max_retries = 0
         def start():
             nonlocal server
             server = subprocess.Popen([cli, "app-server", "--listen", "unix://"],
-                                      env=env, cwd=home, stdin=subprocess.PIPE,
+                                      env=env, cwd=workspace, stdin=subprocess.PIPE,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(100):
                 if sock.exists() or server.poll() is not None:
@@ -121,7 +123,7 @@ stream_max_retries = 0
             startup.wShowWindow = 0
             terminal = subprocess.Popen(
                 [cli, "--remote", "unix://", "--no-alt-screen", "fixture-seed"],
-                env=env, cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                env=env, cwd=workspace, creationflags=subprocess.CREATE_NEW_CONSOLE,
                 startupinfo=startup,
             )
             for _ in range(200):
@@ -145,13 +147,13 @@ stream_max_retries = 0
                 sock.unlink(missing_ok=True)
                 start()
                 env["JMUX_TEST_STORED"] = "1"
-        env["JMUX_WORKSPACE_HOME"] = str(home)
+        env["JMUX_WORKSPACE_HOME"] = str(workspace)
         if extra_env:
             env.update(extra_env)
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture"],
-                       env=env, cwd=home, check=True, timeout=75)
+                       env=env, cwd=workspace, check=True, timeout=75)
     finally:
         if terminal is not None:
             terminal.terminate()

@@ -394,6 +394,9 @@ pub async fn task_item_image(
         index_raw.parse::<usize>(),
     ) {
         if let Some((media, bytes)) = rt.image(turn, key, &kind, index).await {
+            if let Err(resp) = require_auth(&state, &headers) {
+                return resp;
+            }
             if rt.verify(&session, view).is_ok() {
                 return super::phone::secure_image_response(media, bytes, "private, no-store");
             }
@@ -423,7 +426,11 @@ pub async fn task_file(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    match state.codex.file_text(&session, &id, &parsed).await {
+    let result = state.codex.file_text(&session, &id, &parsed).await;
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match result {
         Ok(v) => state.downloads.prepare(&session, &parsed, v),
         Err(e) => e.into_response(),
     }
@@ -443,7 +450,11 @@ pub async fn task_files(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    match state.codex.files(&session, &id, &parsed).await {
+    let result = state.codex.files(&session, &id, &parsed).await;
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match result {
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(e) => e.into_response(),
     }

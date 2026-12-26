@@ -1,8 +1,10 @@
+import { ReferenceTags, useDraftReferences } from "./references";
+import {childPath, leaf, parentPath, windowsPath} from "./workspacePath";
 import {HtmlPreview,PdfPreview} from "./RichPreview";
-import {Download, FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
+import {DownloadEnabled, Download, FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import { inInstalledWindow } from "../app/displayMode";
 import { createPortal } from "react-dom";
-import { useEffect, useState, useRef } from "react";
+import { useContext, useEffect, useState, useRef } from "react";
 import { Panel, Icon } from "../design/kit";
 import { validFiles, type Extras } from "./input";
 import type { Translate } from "../app/shell";
@@ -118,13 +120,15 @@ function Files({
 }: {
   view: ToolView;
   t: Translate;
-  insert: (ref: string) => void;
+  insert: (ref: string,directory:boolean) => void;
 }) {
   const [directory, dir] = useState(view.cwd || "/"),
     [page, set] = useState(0),
     [result, show] = useState<{ entries: FileRow[]; hasMore: boolean }>(),
     [error, fail] = useState(false),
     [path, setPath] = useState("");
+  const download = useContext(DownloadEnabled);
+  const parent=parentPath(directory,view.cwd!);
   const {image,content,failed,pdf,size,unavailable} = usePreview(view,path);
   useEffect(() => {
     const c = new AbortController();
@@ -153,21 +157,21 @@ function Files({
         <strong>{path}</strong>
         <div className="file-actions">
           <button type="button" onClick={() => setPath("")}>{t("返回目录", "Back to files")}</button>
-          <button type="button" onClick={() => insert("@" + path + " ")}>{t("插入引用", "Insert reference")}</button>
+          <button type="button" onClick={() => insert("@" + path + " ",false)}>{t("插入引用", "Insert reference")}</button>
         </div>
         <FileDownloads view={view} path={path} t={t} size={size}/>
         {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
           : unavailable ? <p>{/\.apk$/i.test(path) ? t("Android 安装包，不支持在线预览。", "Android package. Preview unavailable.") : t("无法预览，仅支持 5 MiB 以内的文本、图片和 PDF。", "Preview supports text, images and PDF up to 5 MiB.")}</p>
-          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} t={t} name={path.split('/').pop()!}/>
+          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} t={t} name={leaf(path)}/>
           : content !== undefined ? <pre>{content}</pre> : t("加载中…","Loading…")}
       </section> : <>
       <button
-        disabled={directory === "/"}
-        onClick={() => move(directory.split("/").slice(0, -1).join("/") || "/")}
+        disabled={!parent}
+        onClick={() => parent && move(parent)}
       >
         ↑ {directory}
       </button>
-      <button type="button" onClick={() => insert("@" + directory + " ")}>{t("插入当前文件夹", "Insert current folder")}</button>
+      <button type="button" onClick={() => insert("@" + directory + " ",true)}>{t("插入当前文件夹", "Insert current folder")}</button>
       {error && (
         <p role="alert">
           {t(
@@ -179,14 +183,15 @@ function Files({
       {result?.entries
         .filter(
           (e) =>
-            (e.name !== ".env" || directory === view.cwd || directory.startsWith(view.cwd + "/") || view.cwd === "/") &&
+            (windowsPath(view.cwd) || e.name !== ".env" || directory === view.cwd || directory.startsWith(view.cwd + "/") || view.cwd === "/") &&
             ["directory", "file"].includes(e.kind) &&
             e.name &&
             !/[\x00-\x1f\\/:]/.test(e.name) &&
             ![".", ".."].includes(e.name),
         )
         .map((e) => {
-          const path = directory === "/" ? `/${e.name}` : `${directory}/${e.name}`;
+          const path = childPath(directory,e.name,view.cwd!,e.kind==="file");
+          if(!path)return null;
           return (
             <div className="file-row" key={e.name}>
             <button type="button" className="file"
@@ -197,7 +202,7 @@ function Files({
               {e.name}
               {e.kind === "directory" ? "/" : ""}
             </button>
-            {e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/")) && <Download view={view} path={path} t={t}/>}
+            {download && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
             </div>
           );
         })}
@@ -235,6 +240,7 @@ function Options({
   const tab = canCommand ? selectedTab : "skills";
   const [query, search] = useState("");
   const [objective, setObjective] = useState(view.objective || "");
+  const references=useDraftReferences(objective);
   const [objectiveCursor, setObjectiveCursor] = useState(0);
   const objectiveEditor = useRef<HTMLTextAreaElement>(null);
   const [commandState, setCommandState] = useState("");
@@ -289,17 +295,20 @@ function Options({
       <p className="sub">{initialCommand === "goal" ? t("目标保存到当前会话。建议写明要完成什么、如何判断完成，以及不能做什么。", "The goal is saved to this thread. Describe the outcome, completion criteria, and limits.") : t("命令作用于当前会话；执行前请确认目标与影响。", "Commands affect this thread; check the target before running.")}</p>
       <div className="command-list">
         {(!initialCommand || initialCommand === "goal") && <>
-        <label className="goal-command-field"><strong>{t("目标内容", "Goal objective")}</strong><textarea ref={objectiveEditor} aria-label={t("目标内容", "Goal objective")} rows={4} maxLength={4000} value={objective} onSelect={e => setObjectiveCursor(e.currentTarget.selectionStart)} onChange={e => {setGoalSaved(false);setCommandState("");setObjective(e.target.value);setObjectiveCursor(e.target.selectionStart);}} placeholder={t("例如：修复移动端输入栏遮挡，验证键盘弹出和收起，不更改消息发送协议。", "Example: Fix mobile composer overlap, verify opening and closing the keyboard, and leave message transport unchanged.")} /></label>
-        <small className="goal-count">{objective.length} / 4000</small>
-        <Suggestions view={view} t={t} value={objective} cursor={objectiveCursor} pick={(start,end,item) => { const next = objective.slice(0,start) + item.value + objective.slice(end); setObjective(next); const pos = start + item.value.length; setObjectiveCursor(pos); requestAnimationFrame(() => { objectiveEditor.current?.focus(); objectiveEditor.current?.setSelectionRange(pos,pos); }); }} />
-        <button type="button" className="primary goal-submit" disabled={!objective.trim() || commandLocked || goalSaved} onClick={async () => {
+        <label className="goal-command-field"><strong>{t("目标内容", "Goal objective")}</strong><textarea ref={objectiveEditor} aria-label={t("目标内容", "Goal objective")} rows={4} maxLength={4000} value={objective} onSelect={e => setObjectiveCursor(e.currentTarget.selectionStart)} onChange={e => {setGoalSaved(false);setCommandState("");references.edit(e.target.value);setObjective(e.target.value);setObjectiveCursor(e.target.selectionStart);}} placeholder={t("例如：修复移动端输入栏遮挡，验证键盘弹出和收起，不更改消息发送协议。", "Example: Fix mobile composer overlap, verify opening and closing the keyboard, and leave message transport unchanged.")} /></label>
+        <ReferenceTags refs={references.refs} text={objective} label={t("移除引用","Remove reference")} disabled={commandLocked} remove={next=>{
+          references.setRefs(next.refs);setObjective(next.text);setObjectiveCursor(next.cursor);
+        }}/>
+        <small className="goal-count">{references.expanded.length} / 4000</small>
+        <Suggestions references={references.refs} view={view} t={t} value={objective} cursor={objectiveCursor} pick={(start,end,item) => { const next=references.select(start,end,item.value,item.directory); setObjective(next.text); const pos = next.cursor; setObjectiveCursor(pos); requestAnimationFrame(() => { objectiveEditor.current?.focus(); objectiveEditor.current?.setSelectionRange(pos,pos); }); }} />
+        <button type="button" className="primary goal-submit" disabled={!objective.trim() || references.expanded.length>4000 || commandLocked || goalSaved} onClick={async () => {
           setCommandLocked(true); setCommandState(t("提交中", "Submitting"));
           try {
             if (view.execute) {
-              await view.execute("goal", objective.trim());
+              await view.execute("goal", references.expanded.trim());
               setGoalSaved(true); setCommandState(t("目标已设置：", "Goal set: ") + objective.trim()); return;
             }
-            const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:objective.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+            const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:references.expanded.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
             if (!response.ok) throw Error();
             const result = await response.json();
             if (!result.result?.goal) throw Error();
@@ -396,7 +405,7 @@ export function Tools({
   change: (v: Extras) => void;
   menu: Overlay;
   server: Server;
-  insert: (s: string) => void;
+  insert: (s: string,directory:boolean) => void;
   disabled: boolean;
 }) {
   const files = menu.panel === "files" && view.fileRead !== false;

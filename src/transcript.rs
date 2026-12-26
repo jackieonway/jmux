@@ -1483,6 +1483,15 @@ pub fn prune_expired_uploads(root: &Path, now: i64) {
 // Workspace files
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
+use crate::workspace::{entries as workspace_entries, open_child as workspace_child};
+#[cfg(not(windows))]
+type WorkspaceDirectory = std::fs::File;
+#[cfg(windows)]
+use crate::workspace::windows::{
+    workspace_child, workspace_entries, Directory as WorkspaceDirectory,
+};
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.chars().any(|c| c.is_control())
 }
@@ -1535,9 +1544,12 @@ pub fn list_workspace_files(
             "Invalid directory.",
         ));
     }
+    #[cfg(not(windows))]
     let pinned = crate::workspace::open(&Path::new(root_value).join(directory), true)?;
+    #[cfg(windows)]
+    let pinned = crate::workspace::windows::browse_directory(root_value, directory)?;
     let mut items: Vec<(bool, String, u64)> = Vec::new();
-    let entries = crate::workspace::entries(&pinned)
+    let entries = workspace_entries(&pinned)
         .map_err(|_| AppError::new(404, "DIRECTORY_UNAVAILABLE", "Directory unavailable."))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1547,6 +1559,10 @@ pub fn list_workspace_files(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        #[cfg(windows)]
+        if !crate::workspace::windows::visible_entry(&entry, &name, file_type.is_dir()) {
+            continue;
+        }
         if file_type.is_dir() && name != ".env" {
             items.push((true, name, 0));
         } else if file_type.is_file() {
@@ -1594,8 +1610,8 @@ struct Search<'a> {
     results: Vec<(u8, usize, bool, String)>,
 }
 impl Search<'_> {
-    fn visit(&mut self, dir: &std::fs::File, prefix: &str, depth: usize) {
-        let Ok(entries) = crate::workspace::entries(dir) else {
+    fn visit(&mut self, dir: &WorkspaceDirectory, prefix: &str, depth: usize) {
+        let Ok(entries) = workspace_entries(dir) else {
             return;
         };
         let mut children = Vec::new();
@@ -1610,6 +1626,10 @@ impl Search<'_> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            #[cfg(windows)]
+            if !crate::workspace::windows::visible_entry(&entry, &name, kind.is_dir()) {
+                continue;
+            }
             if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
@@ -1640,7 +1660,7 @@ impl Search<'_> {
             if self.remaining == 0 {
                 break;
             }
-            if let Ok(child) = crate::workspace::open_child(dir, &name) {
+            if let Ok(child) = workspace_child(dir, &name) {
                 self.visit(&child, &format!("{prefix}{name}/"), depth + 1);
             }
         }
@@ -1667,7 +1687,10 @@ pub fn search_workspace_files(
             "Invalid search request.",
         ));
     }
+    #[cfg(not(windows))]
     let dir = crate::workspace::open(&Path::new(root).join(directory), true)?;
+    #[cfg(windows)]
+    let dir = crate::workspace::windows::browse_directory(root, directory)?;
     let mut search = Search {
         needle: &query.to_lowercase(),
         remaining: 30000,
@@ -1689,13 +1712,18 @@ pub fn search_workspace_files(
 }
 
 pub async fn search_files(directory: &str, query: &str) -> Result<Value, AppError> {
+    search_under("/", directory, query).await
+}
+
+pub async fn search_under(root: &str, directory: &str, query: &str) -> Result<Value, AppError> {
+    let root = root.to_owned();
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let busy = || AppError::bare(503, "Search busy");
     let slot = SLOTS.try_acquire().map_err(|_| busy())?;
     let (dir, query) = (directory.to_owned(), query.to_owned());
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        search_workspace_files("/", &dir, &query, 100)
+        search_workspace_files(&root, &dir, &query, 100)
     })
     .await
     .map_err(|_| busy())?

@@ -8,7 +8,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import Markdown from "react-markdown";
+import Markdown, {defaultUrlTransform} from "react-markdown";
+import { leaf, parentPath, windowsPath, windowsTarget } from "./workspacePath";
 import gfm from "remark-gfm";
 import { Icon, Panel } from "../design/kit";
 import type { Translate } from "../app/shell";
@@ -195,6 +196,7 @@ function Picture({
         cache: "no-store",
         headers: attachment ? { "X-JMux-View": attachment } : {},
       });
+      if (res.status === 401 && !c.signal.aborted) window.dispatchEvent(new Event("jmux:revoked"));
       if (
         !res.ok ||
         !/^image\/(png|jpeg|webp|gif)$/.test(
@@ -253,7 +255,19 @@ function Block({ children, t }: { children: ReactNode; t: Translate }) {
     </div>
   );
 }
-function localPath(href: string, base: string): string | undefined {
+// Markdown 默认将盘符视为协议。仅保留候选本地链接，渲染为读取按钮。
+function documentUrl(value:string, key:string) {
+  if (key === "href" && /^[a-z]:(?:[\\/]|%5c|%2f)/i.test(value)) return value;
+  return defaultUrlTransform(value);
+}
+function localPath(href: string, base: string, cwd = base): string | undefined {
+  if (windowsPath(cwd)) {
+    if (!href || /^[?#]/.test(href)) return;
+    try {
+      const decoded=decodeURIComponent(href.split(/[?#]/,1)[0]).replace(/:\d+(?::\d+)?$/, "");
+      return windowsTarget(cwd, decoded, base,true);
+    } catch { return; }
+  }
   if (!href || /^[?#]/.test(href) || href.startsWith("//") || /^[a-z][a-z\d+.-]*:/i.test(href)) return;
   try {
     const url = new URL(href, "http://jmux.local" + encodeURI(base.replace(/\/$/, "") + "/"));
@@ -268,17 +282,17 @@ function DocumentViewer({ id, attachment, cwd, claudeBase, path, open, close, t 
 }) {
   const view={id,attachment,cwd,claudeBase};
   const {image,content,failed,pdf,size,unavailable}=usePreview(view,path);
-  const parent = path.slice(0,path.lastIndexOf("/")) || "/";
+  const parent = parentPath(path,cwd) ?? cwd;
   return <Panel label={t("文档预览", "Document preview")} close={close} sheet>
     <div className="document-viewer">
-      <header><strong title={path}>{path.split("/").pop()}</strong><button type="button" onClick={close}>{t("关闭", "Close")}</button></header>
+      <header><strong title={path}>{leaf(path)}</strong><button type="button" onClick={close}>{t("关闭", "Close")}</button></header>
       <small className="document-path">{path}</small>
       <FileDownloads view={view} path={path} t={t} size={size}/>
       {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
           : unavailable ? <p>{/\.apk$/i.test(path) ? t("Android 安装包，不支持在线预览。", "Android package. Preview unavailable.") : t("无法预览，仅支持 5 MiB 以内的文本、图片和 PDF。", "Preview supports text, images and PDF up to 5 MiB.")}</p>
-          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} name={path.split("/").pop()!} t={t}/> : content === undefined ? <p>{t("加载中…", "Loading…")}</p> : content.length < 300000 && /\.(md|markdown|mdx)$/i.test(path) ? <div className="markdown document-content"><Markdown skipHtml remarkPlugins={[gfm]} components={{img:()=>null, pre:({children})=><Block t={t}>{children}</Block>, a:({href,children}) => {
+          : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} name={leaf(path)} t={t}/> : content === undefined ? <p>{t("加载中…", "Loading…")}</p> : content.length < 300000 && /\.(md|markdown|mdx)$/i.test(path) ? <div className="markdown document-content"><Markdown urlTransform={documentUrl} skipHtml remarkPlugins={[gfm]} components={{img:()=>null, pre:({children})=><Block t={t}>{children}</Block>, a:({href,children}) => {
         if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
-        const target = href && localPath(href,parent);
+        const target = href && localPath(href,parent,cwd);
         return target ? <button type="button" className="document-link" onClick={() => open(target)}>{children}</button> : <>{children}</>;
       }}}>{content}</Markdown></div> : <pre className="document-content document-text">{content}</pre>}
     </div>
@@ -419,7 +433,7 @@ function Body({
             <p>{row.body.trimEnd()}</p>
           ) : (
             <div className="markdown">
-              <Markdown
+              <Markdown urlTransform={documentUrl}
                 skipHtml
                 remarkPlugins={[gfm]}
                 components={{

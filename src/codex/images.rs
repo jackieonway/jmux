@@ -37,7 +37,11 @@ fn sources(item: &Value) -> Vec<Ref<'_>> {
             let end = text.char_indices().nth(12000).map_or(text.len(), |p| p.0);
             for (e, r) in Parser::new(&text[..end]).into_offset_iter() {
                 if let Event::Start(Tag::Image { dest_url, .. }) = e {
-                    if dest_url.is_empty() || dest_url.contains(':') || dest_url.starts_with("//") {
+                    if dest_url.is_empty()
+                        || (dest_url.contains(':')
+                            && !(cfg!(windows) && Path::new(dest_url.as_ref()).is_absolute()))
+                        || dest_url.starts_with("//")
+                    {
                         continue;
                     }
                     let offset = text[..r.start].encode_utf16().count();
@@ -91,6 +95,9 @@ pub(super) fn references(item: &Value) -> Vec<Value> {
         .collect()
 }
 fn file(path: &Path, private: Option<&str>, max: u64) -> Option<std::fs::File> {
+    #[cfg(windows)]
+    let f = workspace::windows::read_file(path, private)?;
+    #[cfg(not(windows))]
     let f = workspace::pinned(path, false, private).ok()?;
     let m = f.metadata().ok()?;
     #[cfg(unix)]
@@ -343,6 +350,8 @@ impl Runtime {
         index: usize,
     ) -> Option<(&'static str, Vec<u8>)> {
         let thread = self.current().await.ok()?;
+        #[cfg(windows)]
+        let _pin = self.verify_workspace().ok()?;
         let item = self
             .item(thread["historyMode"] == "legacy", turn, id)
             .await?;
@@ -464,4 +473,38 @@ fn visualizations_are_scoped_to_the_thread() {
     ] {
         assert!(!in_visualizations(&path, home, &id));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_image_scope() {
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let cwd = base.join("工作区");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let thread = json!({"id":id,"cwd":cwd});
+    let image = cwd.join("截图.png");
+    image::DynamicImage::new_rgb8(3, 4).save(&image).unwrap();
+    assert_eq!(
+        bytes(&thread, "markdown", image.to_str().unwrap())
+            .unwrap()
+            .0,
+        "image/png"
+    );
+    assert!(bytes(&thread, "tool", "../工作区/截图.png").is_none());
+    assert!(bytes(&thread, "tool", "file:///C:/fake.png").is_none());
+    let md = json!({"type":"agentMessage","text":format!("![图]({})",image.display().to_string().replace('\\',"/"))});
+    assert_eq!(references(&md), vec![json!({"kind":"markdown","index":0})]);
+    let generated = base
+        .join("visualizations/2026/12/26")
+        .join(&id)
+        .join("output.png");
+    assert!(in_visualizations(&generated, &base, &id));
+    assert!(!in_visualizations(
+        &generated,
+        &base,
+        &uuid::Uuid::new_v4().to_string()
+    ));
+    assert!(bytes(&thread, "markdown", generated.to_str().unwrap()).is_none());
+    std::fs::remove_dir_all(base).unwrap();
 }

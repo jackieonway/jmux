@@ -149,7 +149,7 @@ export function PdfPreview({ file, t }: { file: Blob; t: Translate }) {
   if (error)
     return (
       <div role="alert">
-        {t("PDF 暂时无法显示。", "Cannot display PDF. Download to open.")}
+        {t("PDF 暂时无法显示。", "Cannot display PDF.")}
         <small>{error}</small>
         <button type="button" onClick={() => retry((n) => n + 1)}>
           {t("重新加载", "Retry")}

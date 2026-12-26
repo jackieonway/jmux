@@ -1,6 +1,9 @@
-import { useLayoutEffect, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useLayoutEffect, useEffect, useRef, useState } from "react";
+import { leaf } from "./workspacePath";
 import type { Translate } from "../app/shell";
 import { Panel } from "../design/kit";
+
+export const DownloadEnabled = createContext(false);
 
 export type FileContext = {
   id: string;
@@ -72,7 +75,7 @@ export function Download({
       )
         throw Error();
       const link = document.createElement("a");
-      link.download = path.split("/").pop()!;
+      link.download = leaf(path);
       if (verify) {
         if (size > 64 * 1024 * 1024) {
           set("large");
@@ -158,7 +161,7 @@ function ArchiveDownload({
         response.headers.get("content-type") !== "application/octet-stream"
       )
         throw Error();
-      const name = path.split("/").pop()!.replaceAll("\\", "_");
+      const name = leaf(path).replaceAll("\\", "_");
       const chunks: BlobPart[] = [];
       const zip = new Zip((err, chunk) => {
         if (err) throw err;
@@ -267,7 +270,7 @@ export function FileDownloads({
   t: Translate;
   size?: number;
 }) {
-  if (size === undefined) return null;
+  if (!useContext(DownloadEnabled) || size === undefined) return null;
   return (
     <>
       <div className="file-actions download-actions">
@@ -290,6 +293,7 @@ export function FileDownloads({
   );
 }
 
+const previewLimit = 5 * 1024 * 1024;
 type Preview = {
   size?: number;
   unavailable?: boolean;
@@ -311,10 +315,10 @@ export function usePreview(
     request({ id, attachment, cwd, claudeBase }, path, c.signal)
       .then(async (response) => {
         const header = response.headers.get("x-jmux-download-size");
-        const size = header === null ? undefined : Number(header);
+        const size = header !== null && /^\d+$/.test(header) && Number.isSafeInteger(Number(header)) ? Number(header) : undefined;
         if (response.headers.get("content-type") === "application/pdf") {
           const pdf = await response.blob();
-          if (!c.signal.aborted) set({ pdf, size });
+          if (!c.signal.aborted) set(pdf.size > previewLimit ? {unavailable:true,size} : { pdf, size });
         } else if (
           /^image\/(png|jpeg|gif|webp)$/.test(
             response.headers.get("content-type") || "",
@@ -322,6 +326,7 @@ export function usePreview(
         ) {
           const blob = await response.blob();
           if (!c.signal.aborted) {
+            if (blob.size > previewLimit) { set({unavailable:true,size}); return; }
             image = URL.createObjectURL(blob);
             set({ image, size });
           }
@@ -332,7 +337,7 @@ export function usePreview(
             return;
           }
           if (typeof content !== "string") throw Error();
-          if (!c.signal.aborted) set({ content, size });
+          if (!c.signal.aborted) set(new TextEncoder().encode(content).length > previewLimit ? {unavailable:true,size} : { content, size });
         }
       })
       .catch(() => {
@@ -357,6 +362,7 @@ export function ZoomImage({
   name: string;
   onError?: () => void;
 }) {
+  const download = useContext(DownloadEnabled);
   const [open, show] = useState(false);
   const [zoom, set] = useState(1);
   const pinch = useRef(0);
@@ -415,9 +421,9 @@ export function ZoomImage({
             >
               ＋
             </button>
-            <a href={src} download={name}>
+            {download && <a href={src} download={name}>
               {t("下载", "Download")}
-            </a>
+            </a>}
             <button onClick={() => show(false)}>{t("关闭", "Close")}</button>
           </div>
           <div

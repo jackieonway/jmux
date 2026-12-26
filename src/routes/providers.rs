@@ -183,7 +183,30 @@ pub async fn dedicated_image(
         }
         Err(e) => e.into_response(),
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let terminals = state.terminals.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            terminals.message_image(
+                session.user.id,
+                &id,
+                &message,
+                index.parse().ok()?,
+                kind == "tool-images",
+            )
+        })
+        .await;
+        if let Err(r) = require_auth(&state, &headers) {
+            return r;
+        }
+        match result {
+            Ok(Some((media, bytes))) => {
+                super::phone::secure_image_response(&media, bytes, "private, no-store")
+            }
+            _ => AppError::bare(404, "Image unavailable").into_response(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (id, kind, message, index);
         AppError::bare(503, "Unsupported platform").into_response()
@@ -398,7 +421,41 @@ pub async fn dedicated_files(
             Err(e) => e.into_response(),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let stale = || AppError::bare(409, "Workspace unavailable").into_response();
+        let Some(dir) = state.terminals.claude_workspace(session.user.id, &id) else {
+            return stale();
+        };
+        let Some(cwd) = dir
+            .path
+            .to_str()
+            .filter(|cwd| parsed["expectedRoot"] == *cwd)
+        else {
+            return stale();
+        };
+        let Some(path) = parsed["path"].as_str() else {
+            return stale();
+        };
+        let response = if parsed["kind"] == "file" {
+            crate::workspace::file_response(cwd, path, parsed["download"] == true)
+        } else {
+            crate::workspace::windows::listing(cwd, path, &parsed)
+                .await
+                .map(|v| json_response(StatusCode::OK, &v))
+        };
+        if let Err(r) = require_auth(&state, &headers) {
+            return r;
+        }
+        if !state.terminals.chat_bound(session.user.id, &id) {
+            return stale();
+        }
+        match response {
+            Ok(v) => state.downloads.prepare(&session, &parsed, v),
+            Err(e) => e.into_response(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (id, parsed);
         AppError::bare(503, "Unsupported platform").into_response()
@@ -796,18 +853,24 @@ pub async fn initial_suggestions(
     AxumPath(kind): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = require_auth(&state, &headers) {
-        return r;
-    }
+    let _session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let result: Result<serde_json::Value, AppError> = async {
         let data = parse_json_body(&body)?;
         let invalid = || AppError::bare(400, "Invalid suggestion request");
         #[cfg(windows)]
         let (_pin, cwd) = {
-            if kind != "skills"
-                || data["cli"] != "codex"
-                || !crate::capabilities::Capability::Task.enabled()
-            {
+            let permitted = match (kind.as_str(), data["cli"].as_str()) {
+                ("skills" | "files", Some("codex")) => {
+                    crate::capabilities::Capability::Task.enabled()
+                        && crate::capabilities::can_read_tasks(&state, _session.user.id)
+                }
+                ("files", Some("claude")) => true,
+                _ => false,
+            };
+            if !permitted {
                 return Err(AppError::new(403, "CONTROL_DISABLED", "该功能尚未开启。"));
             }
             let cwd = data["expectedRoot"].as_str().ok_or_else(invalid)?;
@@ -837,23 +900,30 @@ pub async fn initial_suggestions(
             }
             ("files", Some("codex" | "claude")) => {
                 let dir = data["directory"].as_str().ok_or_else(invalid)?;
-                if !Path::new(dir).starts_with(&cwd)
-                    || Path::new(dir)
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir)
+                #[cfg(windows)]
                 {
-                    return Err(invalid());
+                    crate::workspace::windows::listing(&cwd, dir, &data).await
                 }
-                let relative = dir.strip_prefix('/').ok_or_else(invalid)?;
-                if let Some(q) = data["query"].as_str().filter(|v| !v.is_empty()) {
-                    crate::transcript::search_files(relative, q).await
-                } else {
-                    crate::transcript::list_workspace_files(
-                        Some("/"),
-                        Some("/"),
-                        Some(relative),
-                        data["page"].as_i64(),
-                    )
+                #[cfg(not(windows))]
+                {
+                    if !Path::new(dir).starts_with(&cwd)
+                        || Path::new(dir)
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir)
+                    {
+                        return Err(invalid());
+                    }
+                    let relative = dir.strip_prefix('/').ok_or_else(invalid)?;
+                    if let Some(q) = data["query"].as_str().filter(|v| !v.is_empty()) {
+                        crate::transcript::search_files(relative, q).await
+                    } else {
+                        crate::transcript::list_workspace_files(
+                            Some("/"),
+                            Some("/"),
+                            Some(relative),
+                            data["page"].as_i64(),
+                        )
+                    }
                 }
             }
             _ => Err(invalid()),

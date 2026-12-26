@@ -103,6 +103,9 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/catalog"
             | "/api/jmux/codex-tasks/{id}"
             | "/api/jmux/codex-tasks/{id}/history"
+            | "/api/jmux/codex-tasks/{id}/files"
+            | "/api/jmux/codex-tasks/{id}/file"
+            | "/api/jmux/codex-tasks/{id}/item-image"
             | "/api/jmux/codex-tasks/{id}/release"
             | "/api/jmux/codex-tasks/{id}/models"
             | "/api/jmux/codex-tasks/{id}/skills"
@@ -137,13 +140,17 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Err(r) = auth::require_auth(&state, &headers) {
         return r;
     }
+    #[cfg(windows)]
+    let files = read || (Terminal.enabled() && crate::workspace::windows::workspaces().is_some());
+    #[cfg(not(windows))]
+    let files = linux;
     let control = read && transport == "ready";
     let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), read);
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,
         "taskTerminal":linux,"taskModels":read,"taskGoal":linux,"taskArchive":linux,
-        "fileRead":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
+        "fileRead":files,"download":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
@@ -207,7 +214,11 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
     if cfg!(windows) {
         if let Some(route) = req.extensions().get::<MatchedPath>() {
             let path = route.as_str();
-            let task_allowed = if task_route(path) {
+            let task_allowed = if path == "/api/providers/initial/{kind}"
+                && req.uri().path() == "/api/providers/initial/files"
+            {
+                Terminal.enabled()
+            } else if task_route(path) {
                 let session = match auth::require_auth(&state, req.headers()) {
                     Ok(session) => session,
                     Err(r) => return r,
@@ -233,6 +244,8 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                         | "/api/jmux/claude/archive"
                         | "/api/providers/dedicated/{id}/goal"
                         | "/api/providers/dedicated/{id}/skills"
+                        | "/api/providers/dedicated/{id}/files"
+                        | "/api/providers/dedicated/{id}/{kind}/{message}/{index}"
                 ) && Terminal.enabled())
                 && !matches!(
                     path,

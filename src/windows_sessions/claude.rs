@@ -35,7 +35,15 @@ impl Binding {
         })
     }
 
-    fn read(&self, mut meta: Value, before: Option<&str>, probe: bool) -> Option<Value> {
+    fn verified(
+        &self,
+        probe: bool,
+    ) -> Option<
+        Option<(
+            Vec<crate::transcript::NormalizedMessage>,
+            crate::transcript::ClaudeState,
+        )>,
+    > {
         if conpty::exited(&self.process, 0).ok()? {
             return None;
         }
@@ -52,7 +60,7 @@ impl Binding {
             return None;
         }
         if probe && observed.as_ref().is_some_and(|(_, n)| *n == info.len()) {
-            return Some(Value::Null);
+            return Some(None);
         }
         let id = self.id.to_string();
         let (messages, state) = verified_claude_session(file, &id, &self.cwd)?;
@@ -60,6 +68,13 @@ impl Binding {
             return None;
         }
         *observed = Some((identity, info.len()));
+        Some(Some((messages, state)))
+    }
+    fn read(&self, mut meta: Value, before: Option<&str>, probe: bool) -> Option<Value> {
+        let Some((messages, state)) = self.verified(probe)? else {
+            return Some(Value::Null);
+        };
+        let id = self.id.to_string();
         meta["goalControl"] = self.goal_control.lock().ok()?.clone();
         apply_claude_state(&mut meta, state);
         if probe {
@@ -70,6 +85,49 @@ impl Binding {
     }
 }
 impl Sessions {
+    pub fn claude_workspace(&self, user: i64, id: &str) -> Option<windows::Directory> {
+        let term = self
+            .0
+            .lock()
+            .ok()?
+            .get(&(user, id.parse().ok()?))?
+            .clone()?;
+        let binding = term.claude.as_ref()?;
+        let dir = windows::recheck(&binding.root, &binding.cwd, &binding.directory_id)?;
+        self.chat_bound(user, id).then_some(dir)
+    }
+    pub fn message_image(
+        &self,
+        user: i64,
+        id: &str,
+        message: &str,
+        index: usize,
+        tool: bool,
+    ) -> Option<(String, Vec<u8>)> {
+        let term = self
+            .0
+            .lock()
+            .ok()?
+            .get(&(user, id.parse().ok()?))?
+            .clone()?;
+        let binding = term.claude.as_ref()?;
+        if binding.id.to_string() != id || term.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let (messages, _) = binding.verified(false)??;
+        if term.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if tool {
+            let images = crate::transcript::tool_result_images(&messages, message);
+            let image = images.get(index)?;
+            let bytes = crate::transcript::decode_tool_image(&image.media_type, &image.data)?;
+            Some((image.media_type.clone(), bytes))
+        } else {
+            let images = crate::transcript::message_attachments(&messages, message);
+            crate::transcript::read_user_turn_image(images.get(index))
+        }
+    }
     pub fn transcript_rows(&self, user: i64) -> Vec<Value> {
         let mut rows = self.list(user);
         for row in &mut rows {
@@ -198,7 +256,8 @@ mod tests {
                 const folder = path.join(process.env.CLAUDE_CONFIG_DIR,'projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'));
                 fs.mkdirSync(folder,{recursive:true});
                 const rows = Array.from({length:101}, (_,i)=>JSON.stringify({type:'user',sessionId:id,cwd,
-                  uuid:id+'-'+i,message:{content:id+'-message-'+i}}));
+                  uuid:id+'-'+i,message:{content:i===100?[{type:'text',text:id+'-message-'+i},
+                  {type:'image',source:{type:'base64',media_type:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}}]:id+'-message-'+i}}));
                 fs.writeFileSync(path.join(folder,id+'.jsonl'),rows.join('\n')+'\n');
                 process.stdin.setRawMode(true);
                 let buf = '';
@@ -273,7 +332,7 @@ mod tests {
             let mut request = Request::builder()
                 .method(if body.is_null() {
                     "GET"
-                } else if url.ends_with("/goal") {
+                } else if url.ends_with("/goal") || url.ends_with("/files") {
                     "POST"
                 } else {
                     "PUT"
@@ -329,6 +388,37 @@ mod tests {
             assert_eq!(last["hasMore"], false);
             assert!(state.terminals.history(user.id + 1, id, None).is_none());
         }
+        let image = |owner, id: &str| {
+            state
+                .terminals
+                .message_image(owner, id, &format!("{a}-100"), 0, false)
+        };
+        assert_eq!(image(user.id, &a).unwrap().0, "image/png");
+        assert!(image(user.id, &b).is_none());
+        assert!(image(user.id + 1, &a).is_none());
+        let file_path = root.join("文 档.txt");
+        fs::write(&file_path, "文件预览").unwrap();
+        let files = format!("/api/providers/dedicated/{a}/files");
+        let preview = json!({"kind":"file","expectedRoot":root,"path":file_path});
+        assert_eq!(
+            api(files.clone(), preview.clone(), 200).await["content"],
+            "文件预览"
+        );
+        api(files.clone(),json!({"kind":"file","expectedRoot":root,"path":root.parent().unwrap().join("outside")}),404).await;
+        api(
+            files.clone(),
+            json!({"kind":"file","expectedRoot":"stale","path":file_path}),
+            409,
+        )
+        .await;
+        let found = api(
+            files,
+            json!({"expectedRoot":root,"path":root,"query":"文"}),
+            200,
+        )
+        .await;
+        assert_eq!(found["entries"][0]["name"], "文 档.txt");
+        assert!(state.terminals.claude_workspace(user.id + 1, &a).is_none());
         let rows = list().await;
         assert!(rows["sessions"]
             .as_array()

@@ -174,6 +174,11 @@ impl CodexTasks {
         if cwd != expected || !std::path::Path::new(path).is_absolute() {
             return Err(runtime::stale());
         }
+        #[cfg(windows)]
+        let _dir = rt.verify_workspace()?;
+        #[cfg(windows)]
+        let relative = path;
+        #[cfg(not(windows))]
         let relative = path.strip_prefix('/').ok_or_else(actions::invalid)?;
         let response = crate::workspace::file_response(cwd, relative, body["download"] == true)?;
         if rt.current().await?["cwd"] != detail["cwd"] {
@@ -196,13 +201,20 @@ impl CodexTasks {
         let rt = self.registry.bound(session, id, view)?;
         let detail = rt.current().await?;
         let expected = body["expectedRoot"].as_str();
+        #[cfg(not(windows))]
         let page = body["page"].as_i64().ok_or_else(actions::invalid)?;
         let cwd = detail["cwd"].as_str().ok_or_else(runtime::stale)?;
         if Some(cwd) != expected {
             return Err(runtime::stale());
         }
         let directory = body["directory"].as_str().ok_or_else(actions::invalid)?;
+        #[cfg(windows)]
+        let _dir = rt.verify_workspace()?;
+        #[cfg(windows)]
+        let items = crate::workspace::windows::listing(cwd, directory, body).await?;
+        #[cfg(not(windows))]
         let relative = directory.strip_prefix('/').ok_or_else(actions::invalid)?;
+        #[cfg(not(windows))]
         let items = match body["query"].as_str().filter(|q| !q.is_empty()) {
             Some(query) => crate::transcript::search_files(relative, query).await?,
             None => crate::transcript::list_workspace_files(

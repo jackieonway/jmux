@@ -14,6 +14,7 @@ export type Server = {
     taskArchive?: boolean;
     codexControl?: boolean;
     fileRead?: boolean;
+    download?: boolean;
     quota?: boolean;
     notifications?: boolean;
     mirrorRead?: boolean;
@@ -43,6 +44,7 @@ export function normalizeServer(server: Server): Server {
     taskWrite: enabled(c.taskRead) && c.taskWrite === true,
     codexControl: enabled(c.codexControl),
     fileRead: enabled(c.fileRead),
+    download: enabled(c.fileRead) && (c.download === true || (c.download === undefined && server.platform !== "windows")),
     quota: enabled(c.quota),
     notifications: enabled(c.notifications),
     mirrorRead: enabled(c.mirrorRead ?? (legacy ? c.tmuxDiscovery : undefined)),

@@ -34,6 +34,9 @@ fn valid(name: &str) -> bool {
         })
 }
 
+mod files;
+pub use files::*;
+
 fn local(input: &str) -> Option<PathBuf> {
     local_path(input, false)
 }
