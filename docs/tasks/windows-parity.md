@@ -1,0 +1,949 @@
+# JMux 任务台账 · Windows x64 功能与界面对齐
+
+## 1. 项目概览
+
+### 项目名称
+
+Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P，与[首版 W01–W11](windows-x64.md)分开维护。
+
+### 项目目标
+
+在 Windows 原生 JMux 上用同一套手机界面完成项目选择、Codex 任务、Claude 对话、终端、文件、状态和通知操作。相同授权、数据和运行条件下，用户能找到相同的入口，得到相同的结果、错误反馈与恢复路径。现有 Windows 终端功能须继续可用。
+
+### 背景
+
+2026-12-26 建账时仓库为 `jmux/`，分支 `feature/windows-x64`，HEAD `f1897fb` 仅含首版台账基线，Windows 实现及验证材料仍在工作区。首版 W01–W11 均为 `BLOCKED`，指针 W01。Windows 11 原生 52/52 和小米 15 主流程有[分轮证据](../validation/windows-x64.md)，Windows 10 22H2 缺测试主机。日常登录态、另一 CLI 安装组合、主机休眠、系统注销、同一候选全量复验仍有缺口。P 的验证不能自动关闭 W。
+
+首版 Windows 最终 B 与 Linux 候选内嵌同一修订 `6a3f1e56d6e4e19780722da23c33df8ba130f9295772f5361cb6dc9b853f6b04` 的 19 项 Web 资源。建账前用 Chromium、390 × 844、简体中文、浅色主题和模拟接口对照 8 个场景共 24 张截图。三端显式打开独立 Codex 终端后截图相同。下表为复现依据，截图和模拟测试只证明当时的页面行为。
+
+| 场景 | 首版 Windows | Linux / WSL2 基线与目标 | 责任单元 |
+| --- | --- | --- | --- |
+| 终端列表 | 只有专用终端 | 统一搜索、筛选、归档、只读镜像和操作菜单 | P08、P18 |
+| Codex 页 | 本机 Codex 终端列表 | 项目、活动及历史线程、归档、打开终端，服务离线仍能找到专用终端 | P03–P07 |
+| 新建 Codex | 单根、仅终端、CLI 默认模型 | 明确区分任务和独立终端，按权限提供模型、强度、技能和文件引用 | P02、P05、P10 |
+| 点独立 Codex 卡片 | 自动连接 | Linux / WSL2 原先需再点连接，三端统一自动连接 | P19 |
+| 更多操作 → 打开终端 | 显式连接界面相同 | 保留输入、复制、适配、改名、结束和独占，补服务重启接回 | P16、P17、P19 |
+| 点 Claude 卡片 | 直接进入终端 | 转录已绑定时进入聊天，可切换终端，提供历史、目标、提问和附件 | P08–P12 |
+| 状态 | 资源、容量、CLI 检测 | 补网络、Codex 与 Claude 配额，保留容量及程序可用性 | P13、P14 |
+| 设置 | 主题、语言、设备、诊断 | 补配额采集、完成通知及推送 | P14、P15 |
+
+### 成功标准
+
+- P01–P21 每项都有提交或验收报告、测试命令和证据。P20 覆盖上表及新增交互，P21 用同一源码和 Web 修订分别验收 Windows 10 22H2 x64、Windows 11 x64、原生 Linux、WSL2。首版双系统交接条件同时满足。
+- 已授权且上游支持的场景无缺失入口、静默降级、错误目标或未解释的界面差异。不可用、只读、过期、撤销和断线均有可复现的负例。缺系统、外部接口或真机证据时明确阻塞，禁止用隐藏入口判为对齐。
+- 允许差异限于系统标识、路径语法、原生数据来源、用户明确配置的目录范围及镜像接入方式。Windows 明确接入，Linux / WSL2 发现 tmux。布局、用户操作与只读保护仍须对齐。新例外需记录依据并获确认。
+
+## 2. 全局约束
+
+### 技术栈
+
+沿用 Rust、Tokio、Axum、SQLite、单套 React / TypeScript / Vite / Tailwind、xterm.js、Passkey、HTTPS/WSS。Windows 目标 `x86_64-pc-windows-msvc`，ConPTY、Job Object、当前用户 Inno Setup。保持同一可执行文件交付，独立代理可用同一文件的内部子命令。Linux / WSL2 共用 Linux 后端，分别验收。
+
+### 架构约束
+
+- 这是单实例后续范围。首版的进程内终端、单根和禁用高级能力是升级输入，原记录保留。[跨平台方案](../CROSS_PLATFORM.md)中的多实例切换仍独立规划。每个平台只管理本机、当前用户的 CLI、数据和会话。
+- 复用现有页面、任务模型与传输协议。服务端按实现、运行时探测、配置和当前授权声明能力。前端按能力加载，操作系统名称仅用于平台适配。旧响应保留既有行为，新能力缺省关闭。按单元同时更新服务端路由、能力、前端、测试和文档，禁止一次放开 Windows 全部接口。
+- 保护 `/api/jmux/capabilities`、`/ws`、`/shell`、`bootId`、资源修订、协议版本、视图绑定及 `operationId` 语义。不可确定的写入先查状态，断线及重启均不重发输入或审批。共享观察连接不可转为写入者。
+
+### 业务约束
+
+- 用户确认的三个决定见第 6 节。CLI 登录沿用本机用户自己的配置。保留受限、默认、完全访问的说明与确认，目录选择范围约束 JMux 的浏览和启动，不能宣称限制 CLI 自身权限。
+- 保留单账号 16 个专用终端上限，包含创建预留、存活的归档终端及任务绑定终端。镜像不重复占用名额。服务重启接回原进程，明确结束、注销、升级退出另行验收。
+
+### 安全与合规
+
+- 按[项目规则](../../AGENTS.md)复核 Passkey、Origin、设备版本、撤销、账号、当前授权及目标身份。全局只读优先。终端输入只发往 JMux 创建且独占的专用 PTY。共享窗格不得写入、调尺寸或代答。Codex 共享写操作只走受支持的 App Server。
+- 文件按句柄核验目录及对象身份。拒绝跨账号、越界、UNC、设备路径和未验证的重解析点。私有运行数据、IPC、暂存及备份仅当前用户可访问。禁止复制凭据、向 CLI 泄漏 JMux 密钥或保存私有终端截图、真实提示词与会话正文。
+- CI 使用隔离用户目录、临时数据库、端口、tmux socket、本地模型桩和虚拟 Passkey。真实账号、手机、代理和推送另走获准的隔离验收，保留脱敏结果。
+
+### 工程与执行规则
+
+- 每个 P 是一个可单独评审的本地提交，纯验证可用一份报告。跨平台传输、数据读写、进程存活和原生验收各有独立失败条件，故分成 21 个单元。不得为凑数量合并无关改动。依赖为完成前置，遇阻记录原因、已测内容和恢复条件，可转到已满足依赖的单元。
+- 首次执行先按第 5 节保护现场。遵循分支规则，不在 main 开发。原首版未提交修改不能混入 P 提交。每次回填汇总与详情、提交或报告、指针、风险、临时资源、交接清单和变更日志。适用行为变化同步[架构](../ARCHITECTURE.md)、[开发](../DEVELOPMENT.md)、[部署](../DEPLOYMENT.md)。
+- 每个实现单元保留可重复的正反例。前端变更先在 web 执行 `npm ci --no-audit --no-fund && npm run build`，再构建 Rust。按范围运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --bin jmux`，记录平台、版本和已知告警。Windows 专属实现至少有原生验证。最终四环境矩阵见 P21。既有首版负例改为能力关闭必拒绝、开启按授权处理的双向用例。
+
+### 禁止事项
+
+不新增跨环境调用、实例切换、任意外部进程接管、常驻系统服务或自动提权。不复制同级项目代码或品牌。不代为暂存、还原或贮藏执行前改动。此台账不授予实施、发布、部署、推送、变更防火墙或中断用户会话的授权。
+
+## 3. 阶段状态汇总
+
+| 编号 | 名称 | 状态 | 依赖 | 提交 | 预期交付 |
+| --- | --- | --- | --- | --- | --- |
+| P01 | 对齐能力契约与入口判断 | NOT_STARTED | - | - | 能力矩阵、兼容解析及路由契约测试 |
+| P02 | 支持显式多工作区 | NOT_STARTED | P01 | - | 多根解析、选择器及原生路径回归 |
+| P03 | 验证并接入 Codex 本机控制通道 | NOT_STARTED | P01 | - | 传输适配、协议夹具与 Windows 原生可行性记录 |
+| P04 | 恢复 Codex 项目与历史浏览 | NOT_STARTED | P02、P03 | - | 项目页、只读详情和双游标回归 |
+| P05 | 接通 Codex 新建与轮次写入 | NOT_STARTED | P04 | - | 新建与轮次控制链路、协议及浏览器测试 |
+| P06 | 对齐 Codex 审批、提问和目标 | NOT_STARTED | P05 | - | 交互卡片、命令适配与竞争测试 |
+| P07 | 绑定 Codex 会话终端与归档操作 | NOT_STARTED | P05 | - | 线程归属校验、终端选择与归档回归 |
+| P08 | 绑定 Claude 转录与历史归档 | NOT_STARTED | P02 | - | 转录定位、历史接口、归档列表及隔离夹具 |
+| P09 | 接通 Claude 对话与交互工具 | NOT_STARTED | P08 | - | 聊天入口、控制接口、转录回执及交互夹具 |
+| P10 | 对齐工作区引用与文件预览 | NOT_STARTED | P05、P09 | - | Windows 文件读取接口、引用与预览用例 |
+| P11 | 对齐上传和附件派发 | NOT_STARTED | P10 | - | 两条附件链路与限额、清理测试 |
+| P12 | 对齐下载与手机保存 | NOT_STARTED | P10 | - | Windows 下载流、票据和移动端保存回归 |
+| P13 | 统一资源、连接与容量展示 | NOT_STARTED | P01 | - | 统一状态响应、展示与采样测试 |
+| P14 | 接入服务配额与采集设置 | NOT_STARTED | P03、P13 | - | 配额采样、设置页及配置恢复测试 |
+| P15 | 恢复通知偏好和完成推送 | NOT_STARTED | P05、P08 | - | 完成监听、偏好接口与推送生命周期测试 |
+| P16 | 隔离 Windows 终端宿主 | NOT_STARTED | P01 | - | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
+| P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
+| P18 | 明确接入只读镜像 | NOT_STARTED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
+| P19 | 统一独立 Codex 卡片自动连接 | NOT_STARTED | P01 | - | 统一入口与三端浏览器回归 |
+| P20 | 建立逐页与逐操作对照回归 | NOT_STARTED | P06、P11、P12、P14、P15、P17、P18、P19 | - | 可重复运行的自动化矩阵、脱敏对照索引及差异清单 |
+| P21 | 验收同一候选四环境实机矩阵 | NOT_STARTED | P20 | - | 拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据 |
+
+状态仅用 `NOT_STARTED`、`IN_PROGRESS`、`BLOCKED`、`COMPLETED`。各单元的外部条件见输入与验收标准。提交列填写实际提交号或纯验证报告引用。
+
+## 4. 阶段详情
+
+### P01 · 对齐能力契约与入口判断
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让同一页面在能力相同时选择同一路由。
+
+#### 范围
+能力响应、前端类型、路由与请求授权。
+
+#### 排除项
+不提前开放业务接口。
+
+#### 输入
+[`src/capabilities.rs`](../../src/capabilities.rs)、[`src/main.rs`](../../src/main.rs)、[`web/src/transport/read.ts`](../../web/src/transport/read.ts)、[`web/src/app/shell.tsx`](../../web/src/app/shell.tsx)、[`web/tests/windows-terminal.mjs`](../../web/tests/windows-terminal.mjs)。
+
+#### 执行要求
+逐项列出任务读写、聊天、镜像、文件、通知、配额、恢复与提供方能力。分开表达 CLI 存在、控制通道可用和用户授权。保留原始终端降级路径。
+
+#### 预期产出
+能力矩阵、兼容解析及路由契约测试。同步更正架构文档能力表中“终端控制仅 Linux”的过时说明。
+
+#### 验收标准
+- [ ] 模拟首版 Windows、Linux 旧响应、新版完整、单 CLI 缺失、全局只读五组，逐一断言菜单、可用操作及实际请求。
+- [ ] 直接请求关闭的接口仍被拒绝，旧启动标识和资源修订不能写入，设备撤销即时生效。
+
+#### 风险
+旧字段缺失可能误开能力。
+
+#### 依赖
+无前置 P 单元。需能读取首版工作区与现有测试。
+
+#### 备注
+从首版已验证部分起步，先核对实际源码和候选摘要。
+
+### P02 · 支持显式多工作区
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让用户在授权的本地根之间选择项目。
+
+#### 范围
+配置、诊断、目录选择、目录身份及启动复核。
+
+#### 排除项
+不扩大至整台电脑或网络共享。
+
+#### 输入
+[`src/config.rs`](../../src/config.rs)、[`src/workspace/windows.rs`](../../src/workspace/windows.rs)、[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`web/src/screens/New.tsx`](../../web/src/screens/New.tsx)、[`tests/windows_setup.py`](../../tests/windows_setup.py)。
+
+#### 执行要求
+兼容 `JMUX_WORKSPACE_HOME`。多个根显式配置，以稳定根身份和目录句柄复核，切换根时清空旧选择。保留手输、搜索、分页、隐藏目录与完整路径。
+
+#### 预期产出
+多根解析、选择器及原生路径回归。
+
+#### 验收标准
+- [ ] 旧单根配置行为不变。设置两个不同盘符或同盘不同根，中文空格、同名子目录、51 项分页、手动路径的提交值与服务端一致。
+- [ ] 根被移除、目录被替换、旧 directoryId、越界、联接、UNC 和设备路径均拒绝，scope=account 不能扩大范围。
+
+#### 风险
+盘符别名与大小写可能混淆身份。
+
+#### 依赖
+P01。
+
+#### 备注
+配置命名见 Q1。
+
+### P03 · 验证并接入 Codex 本机控制通道
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让 Windows 能对同一用户的 App Server 发起请求并订阅事件。
+
+#### 范围
+一次性 RPC、持久连接、握手、重连及诊断。
+
+#### 排除项
+不接管任意桌面进程，不开放公网控制口。
+
+#### 输入
+[`src/codex.rs`](../../src/codex.rs)、[`src/codex/runtime.rs`](../../src/codex/runtime.rs)、[`src/codex/events.rs`](../../src/codex/events.rs)、[`src/provider_cli.rs`](../../src/provider_cli.rs)、[`src/codex/fixture.rs`](../../src/codex/fixture.rs)。
+
+#### 执行要求
+核实目标版本官方支持的本机传输与共享范围，记录 CLI 版本和端点归属。替换非 Unix 离线分支，保留 Linux Unix socket。验证可看到同一已知线程与轮次事件。
+
+#### 预期产出
+传输适配、协议夹具与 Windows 原生可行性记录。
+
+#### 验收标准
+- [ ] 原生普通账号完成初始化、模型读取、已知线程读取和事件订阅，断开可重连，事件无跨用户泄漏。
+- [ ] 无端点、错误所有者、版本不兼容与超时给出明确状态。若无法共享既有线程，记录 BLOCKED，独立新服务仅作验证。
+
+#### 风险
+上游可能不提供与 Unix 相同的共享端点。
+
+#### 依赖
+P01。
+
+#### 备注
+Q2 仅约定探测顺序，真实可用性待验。
+
+### P04 · 恢复 Codex 项目与历史浏览
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+从 Codex 页按项目找到当前账号的线程。
+
+#### 范围
+活动线程、已保存与归档目录、历史详情、订阅及搜索。
+
+#### 排除项
+不发送、不恢复运行、不修改归档。
+
+#### 输入
+[`src/codex/history.rs`](../../src/codex/history.rs)、[`src/routes/codex_tasks.rs`](../../src/routes/codex_tasks.rs)、[`web/src/screens/Projects.tsx`](../../web/src/screens/Projects.tsx)、[`web/src/screens/Conversation.tsx`](../../web/src/screens/Conversation.tsx)、[`web/tests/projects.mjs`](../../web/tests/projects.mjs)、[`web/tests/history.mjs`](../../web/tests/history.mjs)。
+
+#### 执行要求
+复用双游标和项目分组，按线程去重，同名目录显示可区分路径。服务不可用时保留独立终端入口和错误提示。
+
+#### 预期产出
+项目页、只读详情和双游标回归。
+
+#### 验收标准
+- [ ] 已知两项目、同名目录、跨页重复线程、归档、空列表和部分请求失败的计数与 Linux 基线一致。
+- [ ] 查看已保存线程、翻页、起草及返回均不启动轮次或恢复线程，未授权目录不泄露内容。
+
+#### 风险
+Windows 路径分隔符和盘符影响分组。
+
+#### 依赖
+P02、P03。
+
+#### 备注
+与 P07 的会话终端分开验收。
+
+### P05 · 接通 Codex 新建与轮次写入
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+从空白或初始提示开始任务并继续原线程。
+
+#### 范围
+任务新建、模型、思考强度、技能、发送、追问、中断与历史恢复。
+
+#### 排除项
+不处理审批或文件读写。
+
+#### 输入
+[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`src/codex/runtime.rs`](../../src/codex/runtime.rs)、[`src/codex/actions.rs`](../../src/codex/actions.rs)、[`src/codex/options.rs`](../../src/codex/options.rs)、[`web/src/screens/New.tsx`](../../web/src/screens/New.tsx)、[`web/src/screens/Conversation.tsx`](../../web/src/screens/Conversation.tsx)、[`web/tests/task-interactions.mjs`](../../web/tests/task-interactions.mjs)。
+
+#### 执行要求
+保留 kind=terminal 及旧请求兼容。显式 kind=codex 核对终端与任务权限。重查模型、强度和技能，发送到已保存线程前复核目录、线程和末轮。
+
+#### 预期产出
+新建与轮次控制链路、协议及浏览器测试。
+
+#### 验收标准
+- [ ] 空白任务不创建轮次、不占 PTY。带提示只发一次，独立终端带提示不分流。模型失效保留草稿，技能上限 8 项。
+- [ ] 已保存线程首次发送恢复原 ID。发送、追问、中断命中指定轮次，旧视图、不同目录、重复提交和撤销均无额外写入。
+
+#### 风险
+服务重连后可能命中错误轮次。
+
+#### 依赖
+P04。
+
+#### 备注
+初始 @ 文件引用由 P10 补齐。
+
+### P06 · 对齐 Codex 审批、提问和目标
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让任务内交互绑定原始请求和轮次。
+
+#### 范围
+审批卡、两类提问、Goal 与内置命令。
+
+#### 排除项
+不向镜像发送按键。
+
+#### 输入
+[`src/codex/actions.rs`](../../src/codex/actions.rs)、[`src/codex/prompts.rs`](../../src/codex/prompts.rs)、[`src/codex/events.rs`](../../src/codex/events.rs)、[`web/src/features/Prompts.tsx`](../../web/src/features/Prompts.tsx)、[`web/src/features/GoalBar.tsx`](../../web/src/features/GoalBar.tsx)、[`web/tests/prompts.mjs`](../../web/tests/prompts.mjs)、[`web/tests/task-interactions.mjs`](../../web/tests/task-interactions.mjs)。
+
+#### 执行要求
+保留请求令牌审批与助手消息提问的不同授权。按服务端选项验证单选、多选和文字，核对目标的变更回执。
+
+#### 预期产出
+交互卡片、命令适配与竞争测试。
+
+#### 验收标准
+- [ ] 原请求审批、拒绝、助手问题回复和允许的多选各命中一次，草稿保留。过期请求、错误轮次和并发第二次答复被拒绝。
+- [ ] Goal 创建、编辑、暂停、继续、删除及 /review 按当前基线逐项回读。只读、审批关闭与任务写关闭分别验证。
+
+#### 风险
+同一轮不同提问可能混用授权。
+
+#### 依赖
+P05。
+
+#### 备注
+按协议事件验收，界面点击本身不能证明成功。
+
+### P07 · 绑定 Codex 会话终端与归档操作
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+保证每个线程的终端与归档操作始终指向选中的记录。
+
+#### 范围
+会话终端复用、项目页终端选择、归档、恢复、确认删除。
+
+#### 排除项
+不按目录猜测线程，不删除真实用户数据做测试。
+
+#### 输入
+[`src/routes/codex_tasks.rs`](../../src/routes/codex_tasks.rs)、[`src/windows_sessions.rs`](../../src/windows_sessions.rs)、[`web/src/features/TerminalChoices.tsx`](../../web/src/features/TerminalChoices.tsx)、[`web/tests/terminal-entry.mjs`](../../web/tests/terminal-entry.mjs)、[`web/tests/codex-archive.mjs`](../../web/tests/codex-archive.mjs)。
+
+#### 执行要求
+验证 Windows CLI 在同一控制服务恢复指定线程的方式。绑定账号、视图、根目录和线程。归档写入前重新确认所属目录和权限。
+
+#### 预期产出
+线程归属校验、终端选择与归档回归。
+
+#### 验收标准
+- [ ] 同目录两个线程不会串接。重复打开同一线程复用一个终端，不占第二名额，绑定终端不出现在普通列表，不创建新线程。
+- [ ] 一次性测试线程完成归档、恢复及二次确认删除。旧视图、跨账号、未归档目标删除均拒绝。
+
+#### 风险
+CLI 可能支持恢复但不支持连接原控制服务。
+
+#### 依赖
+P05。
+
+#### 备注
+不能证明同线程时拒绝并记录阻塞。
+
+### P08 · 绑定 Claude 转录与历史归档
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+在正确的 Claude 会话读取历史并管理归档。
+
+#### 范围
+CLI 会话标识、转录归属、历史分页、归档快照与恢复。
+
+#### 排除项
+不基于目录相同或时间最近推断转录。
+
+#### 输入
+[`src/provider_cli.rs`](../../src/provider_cli.rs)、[`src/windows_sessions.rs`](../../src/windows_sessions.rs)、[`src/dedicated.rs`](../../src/dedicated.rs)、[`src/transcript.rs`](../../src/transcript.rs)、[`src/routes/phone.rs`](../../src/routes/phone.rs)、[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`web/src/screens/Terminals.tsx`](../../web/src/screens/Terminals.tsx)。
+
+#### 执行要求
+核验当前账号、进程、会话 UUID 与转录文件身份。抽取可复用的专用会话读取逻辑，限定访问 CLI 配置目录的用途。
+
+#### 预期产出
+转录定位、历史接口、归档列表及隔离夹具。
+
+#### 验收标准
+- [ ] 同目录两个 Claude 会话、伪造 ID、文件轮换、分页及绑定缺失均不串记录，无可靠绑定时仍能打开原终端。
+- [ ] 归档后进程保活且计入容量，离线快照仍可查。恢复不重启进程，二次确认删除只移除 JMux 记录。
+
+#### 风险
+Windows CLI 安装方式可能改变配置目录。
+
+#### 依赖
+P02。
+
+#### 备注
+P09 验证聊天写入，P18 验证镜像记录。
+
+### P09 · 接通 Claude 对话与交互工具
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+点击已绑定的 Claude 会话进入聊天并可切换原终端。
+
+#### 范围
+输入、回执、模型与强度、技能、命令、提问、目标及终端切换。
+
+#### 排除项
+不对未绑定转录或镜像写入。
+
+#### 输入
+[`web/src/screens/DedicatedSession.tsx`](../../web/src/screens/DedicatedSession.tsx)、[`web/src/features/ClaudeQuestion.tsx`](../../web/src/features/ClaudeQuestion.tsx)、[`web/src/features/ClaudeTools.tsx`](../../web/src/features/ClaudeTools.tsx)、[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`web/tests/claude-chat.cjs`](../../web/tests/claude-chat.cjs)、[`web/tests/claude-questions.cjs`](../../web/tests/claude-questions.cjs)、[`web/tests/claude-catalog.mjs`](../../web/tests/claude-catalog.mjs)。
+
+#### 执行要求
+复用现有对话组件和独占协议。只有就绪提示及焦点核验通过才发送。按原始事件确认目标与模型切换，无法识别时提供原始终端。
+
+#### 预期产出
+聊天入口、控制接口、转录回执及交互夹具。
+
+#### 验收标准
+- [ ] 中文发送一次，断线及视图切换无重发、无双写。等待回执时保留草稿，聊天与终端互切释放旧连接。
+- [ ] 模型与强度、技能、编号确认、单题及多题、目标暂停和恢复均核对同会话回执。提示变化停止操作，收起面板不发按键。
+
+#### 风险
+ConPTY 重绘可能改变提示识别。
+
+#### 依赖
+P08。
+
+#### 备注
+真实 CLI 与屏幕夹具分别记录。
+
+### P10 · 对齐工作区引用与文件预览
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+在新建、对话和目标中查找并预览授权文件。
+
+#### 范围
+句柄读取、@ 建议、消息图片、文本、图片、HTML 和 PDF。
+
+#### 排除项
+不派发附件或下载票据。
+
+#### 输入
+[`src/workspace.rs`](../../src/workspace.rs)、[`src/transcript.rs`](../../src/transcript.rs)、[`src/workspace/windows.rs`](../../src/workspace/windows.rs)、[`src/codex/images.rs`](../../src/codex/images.rs)、[`web/src/features/Suggestions.tsx`](../../web/src/features/Suggestions.tsx)、[`web/src/features/WorkspaceFile.tsx`](../../web/src/features/WorkspaceFile.tsx)、[`web/src/features/RichPreview.tsx`](../../web/src/features/RichPreview.tsx)、[`web/tests/document-preview.mjs`](../../web/tests/document-preview.mjs)。
+
+#### 执行要求
+复用引用排序及搜索限制，草稿显示短名，提交还原路径。消息图片按原消息与线程重查。保留 HTML 沙箱及本地 PDF.js，按现有保护目录策略读取。
+
+#### 预期产出
+Windows 文件读取接口、引用与预览用例。
+
+#### 验收标准
+- [ ] 两类 CLI 的中文、空格、同名文件及目录可搜索、引用并正确还原。5 MiB 边界和超限、图片缩放、HTML 禁外联、PDF 翻页通过。
+- [ ] 跨根、目录替换、多硬链接、伪造消息路径及跨线程图片拒绝，临时链接和日志不含视图凭据。
+
+#### 风险
+校验后按路径重开可能读取另一个对象。
+
+#### 依赖
+P05、P09。
+
+#### 备注
+保留当前线程生成图片的受限来源规则。
+
+### P11 · 对齐上传和附件派发
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+从手机向正确的 Codex 轮次或 Claude 会话添加附件。
+
+#### 范围
+原生选择器、私有暂存、派发、回执和清理。
+
+#### 排除项
+不放宽上传限制或复用别人的附件。
+
+#### 输入
+[`src/uploads.rs`](../../src/uploads.rs)、[`src/codex/actions.rs`](../../src/codex/actions.rs)、[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`web/src/screens/Conversation.tsx`](../../web/src/screens/Conversation.tsx)、[`web/src/screens/DedicatedSession.tsx`](../../web/src/screens/DedicatedSession.tsx)。
+
+#### 执行要求
+落实 Windows 私有 ACL 和容量限制，上传开关叠加任务写或终端写权限。未派发立即清理，已派发或未知结果按原有过期策略清理。
+
+#### 预期产出
+两条附件链路与限额、清理测试。
+
+#### 验收标准
+- [ ] 两类 CLI 分别测试图片和普通文件，单次 4 件、每件 10 MiB、JSON 25 MiB、暂存 256 MiB 的边界和超限。
+- [ ] 撤销、取消、失败和未知结果不重复派发。启动与定时清理验证 24 小时过期，其他会话附件不受影响。
+
+#### 风险
+PWA 文件选择器受浏览器实现影响。
+
+#### 依赖
+P10。
+
+#### 备注
+P21 分别验证浏览器标签页与安装版。
+
+### P12 · 对齐下载与手机保存
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+从两类会话安全下载原始文件。
+
+#### 范围
+下载票据、断点续传、校验下载、APK 的 ZIP 保存与分享。
+
+#### 排除项
+不暴露任意本地路径，不引入跨环境挂载。
+
+#### 输入
+[`src/main.rs`](../../src/main.rs)、[`src/routes/phone.rs`](../../src/routes/phone.rs)、[`src/routes/providers.rs`](../../src/routes/providers.rs)、[`src/workspace.rs`](../../src/workspace.rs)、[`web/src/features/WorkspaceFile.tsx`](../../web/src/features/WorkspaceFile.tsx)、[`web/tests/document-preview.mjs`](../../web/tests/document-preview.mjs)。
+
+#### 执行要求
+复用 5 分钟设备绑定票据、HEAD、单段 Range、UTF-8 文件名与流式读取。显式附加 APK 目录仍需授权。
+
+#### 预期产出
+Windows 下载流、票据和移动端保存回归。
+
+#### 验收标准
+- [ ] 超过预览上限的文件仍能原样下载。中文名、单段续传、原始摘要、64 MiB 校验与 ZIP 上限、分享支持和取消均有断言。
+- [ ] 过期、设备撤销、跨账号、文件替换和越界均失败。手机保存后核对字节，不能只验 HTTP 成功。
+
+#### 风险
+浏览器可能改变文件名或阻止保存。
+
+#### 依赖
+P10。
+
+#### 备注
+使用无敏感内容的合成测试文件。
+
+### P13 · 统一资源、连接与容量展示
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+使状态页同时表达资源及终端可用性。
+
+#### 范围
+网络速率、资源、容量、CLI 检测、采样时效与页面布局。
+
+#### 排除项
+不在本单元配置配额采集。
+
+#### 输入
+[`src/routes/status.rs`](../../src/routes/status.rs)、[`src/routes/windows_status.rs`](../../src/routes/windows_status.rs)、[`src/status.rs`](../../src/status.rs)、[`web/src/screens/Status.tsx`](../../web/src/screens/Status.tsx)、[`web/tests/status.mjs`](../../web/tests/status.mjs)。
+
+#### 执行要求
+按可用字段分别渲染，去除容量与网络互斥逻辑。补 Windows 网络采样，在 Linux 与 WSL2 保留网络并显示同等容量及 CLI 信息。
+
+#### 预期产出
+统一状态响应、展示与采样测试。
+
+#### 验收标准
+- [ ] 三端同一组数据渲染相同资源顺序、单位、阈值和容量。分别测无 CLI、空闲、2/16、16/16 和计数器重置。
+- [ ] 首次采样、数据缺失、过期及刷新失败明确显示未知或过期，不虚报零值或可用。
+
+#### 风险
+网卡切换可能造成速率跳变。
+
+#### 依赖
+P01。
+
+#### 备注
+真实系统数值允许不同。
+
+### P14 · 接入服务配额与采集设置
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+在状态页查看两类配额，能主动启停 Claude 采集。
+
+#### 范围
+Codex 配额窗口、Claude 采集适配、设置和撤销。
+
+#### 排除项
+不默认改写既有 CLI 设置，不上传配额内容。
+
+#### 输入
+[`src/status.rs`](../../src/status.rs)、[`src/routes/windows_status.rs`](../../src/routes/windows_status.rs)、[`src/main.rs`](../../src/main.rs)、[`web/src/screens/Status.tsx`](../../web/src/screens/Status.tsx)、[`web/src/screens/Settings.tsx`](../../web/src/screens/Settings.tsx)、[`web/tests/status.mjs`](../../web/tests/status.mjs)。
+
+#### 执行要求
+使用受支持的本机数据源。仅在明确启用后配置 Claude 采集，保留既有用户配置和可恢复副本。无安全共存方式时提示原因。
+
+#### 预期产出
+配额采样、设置页及配置恢复测试。
+
+#### 验收标准
+- [ ] Codex 和 Claude 分别覆盖有效、过期、禁用、无授权与来源异常。配额、重置时间和告警与基线一致。
+- [ ] 首次安装无副作用，启用、重复启用、路径变更、关闭和回退可验证，用户后续修改不被覆盖，采集失败不影响启动。
+
+#### 风险
+上游版本、脚本路径及用户自定义状态栏可能冲突。
+
+#### 依赖
+P03、P13。
+
+#### 备注
+Q3 约定冲突处理。
+
+### P15 · 恢复通知偏好和完成推送
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+用户能选择设备接收本机任务与会话完成提醒。
+
+#### 范围
+设置、设备订阅、两种完成事件、后台展示与点击返回。
+
+#### 排除项
+不发送正文、历史事件或中断通知。
+
+#### 输入
+[`src/push.rs`](../../src/push.rs)、[`src/main.rs`](../../src/main.rs)、[`src/routes/settings.rs`](../../src/routes/settings.rs)、[`web/src/features/Notifications.tsx`](../../web/src/features/Notifications.tsx)、[`web/sw.js`](../../web/sw.js)、[`web/tests/notifications.mjs`](../../web/tests/notifications.mjs)。
+
+#### 执行要求
+复用 VAPID、既有端点校验、设备版本和偏好。Windows 监听正确线程及已绑定转录，只处理新完成事件。
+
+#### 预期产出
+完成监听、偏好接口与推送生命周期测试。
+
+#### 验收标准
+- [ ] 授权、拒绝、暂停、测试、订阅和取消可复现。两种 CLI 各触发一次完成，重复事件、重连和旧转录不重复提醒。
+- [ ] 撤销、退出和失效订阅停止投递。分别记录推送端接受、手机后台展示与点击进入正确会话的证据。
+
+#### 风险
+网关响应不能证明手机展示。
+
+#### 依赖
+P05、P08。
+
+#### 备注
+自动化仅用本地桩，实机投递见 P21。
+
+### P16 · 隔离 Windows 终端宿主
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让专用 CLI 生命周期能独立于 HTTP 服务。
+
+#### 范围
+独立持有 ConPTY 和 Job 的本机代理、私有 IPC 与进程回收。
+
+#### 排除项
+不提前声明重启恢复，不提供远程监听。
+
+#### 输入
+[`src/main.rs`](../../src/main.rs)、[`src/cli.rs`](../../src/cli.rs)、[`src/conpty.rs`](../../src/conpty.rs)、[`src/windows_sessions.rs`](../../src/windows_sessions.rs)、[`src/dedicated.rs`](../../src/dedicated.rs)、[`src/ws.rs`](../../src/ws.rs)、[`src/windows_shell_test.rs`](../../src/windows_shell_test.rs)。
+
+#### 执行要求
+先用隔离原生夹具证明宿主边界。限定当前用户、实例及会话身份，绑定随机会话标识，避免仅靠 PID。保留独占、限流和有界回放。
+
+#### 预期产出
+同一 exe 内部代理入口、IPC 适配及原生进程树测试。
+
+#### 验收标准
+- [ ] 两个独立树均可中文输入、调整尺寸和高输出回放，关闭 A 不影响 B。仅停止测试 HTTP 宿主后原 CLI PID 存活。
+- [ ] 跨用户、跨实例、伪造或失效标识均拒绝。代理异常退出、CLI 退出或明确关闭时对应进程树回收，失败启动释放名额。
+
+#### 风险
+Job 继承或控制台退出可能连带结束代理。
+
+#### 依赖
+P01。
+
+#### 备注
+P17 完成接回前保留首版默认策略。
+
+### P17 · 服务重启接回与安装回退
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+重启后接回原进程，并明确区分重启、停用和升级。
+
+#### 范围
+登记、重建、接管、过期清理、退出确认及安装器联动。
+
+#### 排除项
+不承诺系统重启或用户注销后恢复原进程。
+
+#### 输入
+[`src/db.rs`](../../src/db.rs)、[`src/windows_data.rs`](../../src/windows_data.rs)、[`src/windows_sessions.rs`](../../src/windows_sessions.rs)、[`src/ws.rs`](../../src/ws.rs)、[`windows/jmux.iss`](../../windows/jmux.iss)、[`windows/package.ps1`](../../windows/package.ps1)、[`web/tests/pty-restart.cjs`](../../web/tests/pty-restart.cjs)、[`tests/terminal_admission.py`](../../tests/terminal_admission.py)。
+
+#### 执行要求
+验证归属、进程代次和 IPC 身份后再恢复。刷新 bootId、能力及设备权限，清退旧写入者，保留任务绑定和归档。首版进程内会话升级前明确提示并确认结束。
+
+#### 预期产出
+恢复流程、安装回退兼容测试及更新后的退出提示。
+
+#### 验收标准
+- [ ] 普通重启与 HTTP 宿主崩溃后独立 Codex、绑定线程和 Claude 均接回原 PID、原会话和回放，输入不重发。16 个名额正确，第 17 个返回 409。
+- [ ] 旧设备、陈旧登记和复用 PID 均无法接管。验证取消退出保活、确认全部停止、代理死亡、注销、升级与回退无孤儿、无假活。
+
+#### 风险
+首版依赖宿主退出即回收，验收预期需按版本区分。
+
+#### 依赖
+P07、P09、P16。
+
+#### 备注
+恢复开关只在完整路径可用时声明，见 Q4。
+
+### P18 · 明确接入只读镜像
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+让用户观察明确接入的 Windows 本机终端。
+
+#### 范围
+显式接入与移除、身份校验、镜像列表、类型筛选、只读快照及归档。
+
+#### 排除项
+不自动抓取桌面窗口，不模拟 tmux，不接管外部终端。
+
+#### 输入
+[`src/realtime.rs`](../../src/realtime.rs)、[`src/ws.rs`](../../src/ws.rs)、[`src/tmux.rs`](../../src/tmux.rs)、[`src/windows_sessions.rs`](../../src/windows_sessions.rs)、[`web/src/features/terminalSources.ts`](../../web/src/features/terminalSources.ts)、[`web/src/features/TerminalChoices.tsx`](../../web/src/features/TerminalChoices.tsx)、[`web/tests/terminals.mjs`](../../web/tests/terminals.mjs)。
+
+#### 执行要求
+使用独立的镜像能力，保留 tmuxDiscovery 的原意。给出普通用户可复现的本地接入和撤销步骤，按源身份及代次验证。读者不能抢占或释放写入者。
+
+#### 预期产出
+Windows 明确接入路径、只读适配、列表与授权测试。
+
+#### 验收标准
+- [ ] 未接入源不可见。接入后列表可筛选、查看和刷新，Claude 镜像归档按代次区分。撤销、退出或换代立即停止旧流。
+- [ ] 直接发送输入、缩放、改名、关闭、审批均被拒绝，源端尺寸和内容无变化。Linux / WSL2 原有 tmux 发现与只读约束通过。
+
+#### 风险
+仅复制可写入口或返回空列表无法满足镜像目标。
+
+#### 依赖
+P08、P16。
+
+#### 备注
+仅对接入源验收，来源边界见 Q5。
+
+### P19 · 统一独立 Codex 卡片自动连接
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+在三端从列表点独立 Codex 卡片直接接入。
+
+#### 范围
+列表路由、自动连接、冲突、返回及恢复。
+
+#### 排除项
+不改变镜像、Claude 默认聊天和任务绑定终端的规则。
+
+#### 输入
+[`web/src/screens/Terminals.tsx`](../../web/src/screens/Terminals.tsx)、[`web/src/screens/DedicatedSession.tsx`](../../web/src/screens/DedicatedSession.tsx)、[`web/src/features/terminalSources.ts`](../../web/src/features/terminalSources.ts)、[`web/src/features/Terminal.tsx`](../../web/src/features/Terminal.tsx)、[`web/tests/windows-terminal.mjs`](../../web/tests/windows-terminal.mjs)、[`web/tests/terminal-entry.mjs`](../../web/tests/terminal-entry.mjs)。
+
+#### 执行要求
+点卡片与更多操作里的打开终端统一进入专用终端路由。检查普通列表、搜索结果、刷新和返回，不创建额外终端。
+
+#### 预期产出
+统一入口与三端浏览器回归。
+
+#### 验收标准
+- [ ] 三端点击独立 Codex 卡片均只初始化一次并显示已连接，无需再点连接。手动断开后不立即抢回，返回列表无残留写连接。
+- [ ] 第二设备遇占用显示冲突，不接收终端字节或抢占。缺权限、CLI 退出、设备撤销均有反馈，Claude 与镜像入口回归通过。
+
+#### 风险
+误用 provider 条件可能把镜像变成专用连接。
+
+#### 依赖
+P01。
+
+#### 备注
+这是用户确认的 Linux / WSL2 交互变化，可在 P01 后独立开展。
+
+### P20 · 建立逐页与逐操作对照回归
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+用可复现的界面和请求断言证明三种环境的行为一致。
+
+#### 范围
+第 1 节八场景、任务详情、审批、目标、归档、文件、通知、目录、断线、错误及权限降级。
+
+#### 排除项
+模拟结果不充当原生、实机或部署通过。
+
+#### 输入
+[`web/tests/server.mjs`](../../web/tests/server.mjs)、[`web/tests/windows-terminal.mjs`](../../web/tests/windows-terminal.mjs)、[`web/tests/terminals.mjs`](../../web/tests/terminals.mjs)、[`web/tests/projects.mjs`](../../web/tests/projects.mjs)、[`web/tests/launch-projects.mjs`](../../web/tests/launch-projects.mjs)、[`web/tests/task-interactions.mjs`](../../web/tests/task-interactions.mjs)、[`web/tests/status.mjs`](../../web/tests/status.mjs)、[`web/tests/notifications.mjs`](../../web/tests/notifications.mjs)、[`web/tests/terminal-entry.mjs`](../../web/tests/terminal-entry.mjs) 及各单元长期用例。
+
+#### 执行要求
+固定字体、时间、数据与能力。基准 390 × 844，补 320 宽、844 × 390 横屏、深浅色和中英文。各场景比较可见控件、焦点、请求、落点和结果，原图保留差异定位。
+
+#### 预期产出
+可重复运行的自动化矩阵、脱敏对照索引及差异清单。
+
+#### 验收标准
+- [ ] 八场景至少 24 张同条件基准图，三端每个扩展场景均有正例和不可用状态断言。无横向溢出、遮挡、空入口或越权请求。
+- [ ] 差异逐项记录预期、实际、依据和责任单元。仅允许第 1 节列明的差异，交互结果不一致或无法解释的差异为零。
+
+#### 风险
+仅比较截图可能遗漏事件目标和写入次数。
+
+#### 依赖
+P06、P11、P12、P14、P15、P17、P18、P19。
+
+#### 备注
+临时截图登记第 8 节，长期仅保留合成夹具及必要基准。
+
+### P21 · 验收同一候选四环境实机矩阵
+
+#### 状态
+NOT_STARTED
+
+#### 目标
+证明真实服务、两种 CLI、设备及版本升级满足对齐目标。
+
+#### 范围
+四环境独立报告、普通用户安装与故障演练、手机及双设备、Linux 回归。
+
+#### 排除项
+不向生产环境部署，不自动更改 W 台账结论。
+
+#### 输入
+第 9 节、[首版 W01–W11](windows-x64.md) 与[原生验收记录](../validation/windows-x64.md)、P20 对照索引。
+
+#### 执行要求
+同一源码修订和同一 Web 资源构建各平台，记录 OS、架构、CLI 来源及版本、权限、SHA-256、命令和脱敏结果。双 Windows 用普通用户，原生 Linux 与 WSL2 分列，一台真实手机和独立第二设备经 HTTPS/WSS 配对。
+
+#### 预期产出
+拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据。
+
+#### 验收标准
+- [ ] 四环境均完成两类 CLI 登录核验、项目操作、任务及聊天、文件落盘、推送展示、中文软键盘、旋转、锁屏断网、撤销、竞争和原进程重连。
+- [ ] Windows 10/11 分别通过休眠、注销、崩溃及安装升级退回。Linux / WSL2 验证普通及适用的 systemd 重启、tmux 只读和原功能。缺项不得以其他平台或旧版本代填。
+
+#### 风险
+环境或上游能力缺失可能阻塞最终验收。
+
+#### 依赖
+P20。
+
+#### 备注
+W 首版缺口按原契约单列，P 的重启预期按新契约验证。
+
+## 5. 当前执行指针
+
+- 当前单元 **P01**，状态 `NOT_STARTED`。先核对首版源码与候选版本，列出 Windows 拦截接口和前端平台判断，建立能力关闭、启用及旧响应三类测试，再调整入口。
+- 首次执行记录 `git status --short --branch`、`git worktree list`、本地及远端基线。当前工作区包含大量首版已修改及未跟踪文件，单独检出 f1897fb 会缺少实现。优先从已有首版可追溯提交建立后续工作区。尚无该提交时，先在隔离副本核验必要源码和差异，保留来源清单，不把原改动计入 P 提交。若无法安全分离，记录具体路径和恢复条件，继续独立验证。
+- W01 的 Windows 10 缺口不阻止 P01 或独立开发，仍约束最终交接。P01 后优先验证 P03，P02、P13、P16 和 P19 可独立推进，检查第 3 节依赖后再调整顺序。遇阻回填第 4 节备注及第 9 节证据。
+- 执行分支（Execution Branch）为 `feature/windows-parity`，独立工作树 `../jmux-parity`。原分支 `feature/windows-x64@f1897fb`，已 fetch，dev 与 origin/dev 均为 ee19475。
+- 受保护基线文件（Protected Baseline Files）包括原工作区 [39 个文件及摘要](../validation/windows-parity-source.sha256)、android/ 全部及原台账。仅首版隔离副本 7078030 作为本地对照，不计入 P 提交。隔离工作树初始无其他改动。
+
+## 6. 决策日志
+
+| 日期 | 决策 | 依据 | 影响 |
+| --- | --- | --- | --- |
+| 2026-12-26 | 单独建 P 台账，原 W 状态和首版验收预期保留 | 用户要求按对照结论规划，首版明确排除高级功能 | 单实例后续扩展不占用多实例阶段 |
+| 2026-12-26 | Windows 仅对明确接入的本机终端提供只读镜像，保留 Linux tmux 发现 | 用户确认 | P18 不承诺任意外部终端发现 |
+| 2026-12-26 | 默认保留单根，允许显式配置多个本地工作区 | 用户确认 | P02、P10–P12 按授权根验收 |
+| 2026-12-26 | 三端点独立 Codex 终端卡片统一自动连接，保留独占和冲突提示 | 用户确认 | P19 同步改变 Linux 与 WSL2 的既有交互 |
+| 2026-12-26 | 默认沿用首版双 Windows 验收，另列 Linux 与 WSL2，采用同版实测 | 既有双系统要求及本次对齐范围 | P20 模拟与 P21 实机独立记录 |
+| 2026-12-26 | Q1–Q5 采用下表建议作为规划假设，未确认的上游可用性由原生测试决定 | 避免将设计选项记成已实现事实 | 执行时记录实际选择及偏差，不能据此跳过验收 |
+
+| 2026-12-26 | 用户授权连续执行 P01–P21，逐阶段测试、本地提交，受阻转到依赖满足的单元 | 保护原现场，按第 5 节采用独立副本，优先 Win11，Q1–Q5 按默认执行 | 不合并、推送、发布、部署或改防火墙 |
+
+## 7. 待决问题
+
+| 编号 | 问题 | 选项 | 推荐默认值 | Blocking | 影响 | 负责人 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Q1 | 如何表达附加工作区 | 环境变量 JSON 数组 / 独立配置文件 | 保留 `JMUX_WORKSPACE_HOME`，拟增 `JMUX_WORKSPACE_ROOTS` 数组，仅显式配置时生效 | NO | P02 配置兼容 | 执行者 | OPEN |
+| Q2 | 如何选择 Windows Codex 控制通道 | 现有本机共享端点 / 官方支持的其他同实例传输 | 优先探测现有共享端点，用已知线程和事件证明归属 | NO | P03、P07 可行性 | 执行者 | OPEN |
+| Q3 | Claude 已有自定义状态栏如何处理 | 可逆共存 / 保留原设置并提示手动接入 | 仅明确启用后尝试可逆共存，无法安全共存时保留原设置并提示 | NO | P14 用户配置 | 执行者 | OPEN |
+| Q4 | 如何区分重启和主动停用 | 重启保活并单设全部停止 / 每次退出询问 | 服务重启保活，全部停止与升级展示受影响会话并确认，注销回收 | NO | P16、P17 退出行为 | 执行者 | OPEN |
+| Q5 | 只读源如何显式接入 | 本机启动时注册 / 已授权来源主动注册 | 先用明确的本机启动命令登记独立只读源，提供移除步骤 | NO | P18 来源识别 | 执行者 | OPEN |
+
+无 `Blocking: YES` 业务决策。NO 项按建议推进并回填决定。缺少主机、上游能力或验证授权属于执行条件，受影响单元须记录 `BLOCKED` 和恢复方式。
+
+## 8. 临时验证产物
+
+| 路径或资源 | 创建单元 | 用途 | 清理动作 | 状态 |
+| --- | --- | --- | --- | --- |
+| `/tmp/jmux-parity-01a2b136`、Windows `%LOCALAPPDATA%\Temp\jmux-parity-01a2b136` | P01 | 台账辅助脚本、日志、原生构建与隔离测试 | 结束进程后移除两个新建目录 | ACTIVE |
+
+仅用 `ACTIVE`、`CLEANED`。登记一次性脚本、测试账号目录、数据库、临时代理、IPC、证书、浏览器资料、截图和安装副本。写明归属、清理方法及复查结果，禁止记录凭据。长期单测、可复用合成夹具、脱敏报告随对应单元交付。首版产物仍由 W 台账管理，不删除既有用户材料。
+
+## 9. 交接与发布检查清单
+
+### 交接状态
+
+PENDING
+
+全部单元通过、首版验收缺口有独立结论且满足交接条件、临时项无 ACTIVE、交付材料复核完成后才可改为 `READY_FOR_HANDOFF`。每个单元结束时追加实际证据、配置变化及回退影响。
+
+### 部署与发布步骤
+
+- [ ] 确认基线、版本、变更日志、候选摘要和 Web 修订一致。先按第 2 节构建 Web，再在各环境执行 `cargo build --release --locked`，以 `python3 web/tests/binary.py target/release/jmux candidate` 检查 Linux，Windows 原生 Python 指向对应 jmux.exe，按开发文档复核隔离副本与资源。
+- [ ] 更新 windows/package.ps1 和 windows/jmux.iss 所需兼容逻辑，双 Windows 普通账号验证安装、快捷方式、升级取消和确认、卸载保留数据、重装及回退。维持 Linux 四架构制品与现有 CI。
+- [ ] 先隔离验证，核对旧页面、旧资源、Service Worker 更新、HTTPS/WSS 和代理下载行为。发布、部署均另行授权，禁止自动替换现有服务。
+
+### 配置与环境变化
+
+- [ ] 保留 `JMUX_DATA_DIR`、`JMUX_ENV_FILE`、`DATABASE_PATH`、`JMUX_CLI_PATH`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR` 和 Windows 默认私有目录。记录 Q1 最终配置名、格式、无效根处理及删除配置的降级行为。`JMUX_APK_ROOTS` 仅按显式授权处理。
+- [ ] 核对 `JMUX_READ_ONLY` 优先、`JMUX_TERMINAL_WRITE`、`JMUX_TASK_WRITE`、`JMUX_APPROVAL`、`JMUX_UPLOAD`、`JMUX_PREFERENCES`，保持未授权能力关闭。`JMUX_SESSION_WRITE` 不得借此启用。补充控制端点、代理 IPC、镜像注册、采集和推送诊断。
+- [ ] 记录 Windows 用户 ACL、代理协议升级策略、CLI 最低已验版本、Claude 采集变更与撤销步骤。禁止自动申请通知权限、放开公网监听或改系统防护。
+
+### 数据库与数据迁移
+
+- [ ] 复核 src/db.rs 的 app_config、设备、归档、通知偏好、VAPID 及订阅数据。盘点代理归属、根身份、线程与转录绑定是否需持久化。建账时未确定新增表或迁移，执行时记录实际 schema、兼容版本和回滚顺序。
+- [ ] 首版 Windows 活跃终端仅在进程内，升级前列出并确认结束。旧记录不能证明进程存活。不得从同名目录回填归属、导入私人历史或复制 CLI 凭据。
+- [ ] 以停写一致性备份演练空库、旧库、重复升级及退回，核对 SQLite 完整性、配对、归档、偏好、订阅及跨账号隔离。若无迁移也须记录实测依据。
+
+### 验证与清理汇总
+
+下表仅记录 P 的最终候选。每格补结果、对应报告章节和证据日期。原生环境、模拟协议、浏览器、真机和部署分列，未执行保持待验。
+
+| 验收组 | Windows 10 22H2 x64 | Windows 11 x64 | 原生 Linux | WSL2 |
+| --- | --- | --- | --- | --- |
+| 候选、安装或启动、嵌入资源、配对与撤销 | 待验 | 待验 | 待验 | 待验 |
+| 工作区、项目、模型、任务、历史、审批和目标 | 待验 | 待验 | 待验 | 待验 |
+| Claude 聊天、转录、归档、提问与工具 | 待验 | 待验 | 待验 | 待验 |
+| 引用、预览、上传、下载落盘及边界 | 待验 | 待验 | 待验 | 待验 |
+| 资源、配额、通知、后台展示与点击 | 待验 | 待验 | 待验 | 待验 |
+| 只读镜像、独占、断线、重启接回、升级回退 | 待验 | 待验 | 待验 | 待验 |
+| 真实手机、PWA、键盘、锁屏、第二设备、权限降级 | 待验 | 待验 | 待验 | 待验 |
+
+- [ ] 记录自动化命令及版本。以 `JMUX_TEST_BIN` 指向候选，分别执行 `node web/tests/gate.cjs` 的 `--pty`、`--pty-restart`、`--pty-restart --systemd`、`--shared`、`--claude-chat` 适用用例，另跑 `python3 tests/terminal_admission.py` 及 P20 矩阵。保留首次失败与复测原因。
+- [ ] 核对 W 的遗留项、P21 报告、未跟踪文件与敏感内容。停止测试实例及代理，回收进程、端口、任务和临时规则，核对第 8 节全部关闭。
+
+### 发布后检查与回退计划
+
+- [ ] 获准上线后核对健康响应、版本、配对、旧连接失效、控制通道、任务归属、下载、配额、推送与原进程接回。发现越权、错误目标、重复写入或孤儿进程时立即停用相关能力并记录影响范围。
+- [ ] 退回前冻结新建、列出活跃终端并获确认，停止不兼容代理，恢复匹配的程序、Web、配置与必要的数据库备份，撤销新增采集配置。复查设备撤销状态，避免旧备份恢复已失效授权。首版程序不能接回新版代理会话。
+
+## 10. 变更日志
+
+| 版本 | 日期 | 变更 |
+| --- | --- | --- |
+| v0.1 | 2026-12-26 | 按三端对照结果及三项用户决定建立 P01–P21，保留 W01–W11 与现有验证历史。 |
+| v0.2 | 2026-12-26 | 完成隔离与 39 项摘要核对，记录执行授权。 |
