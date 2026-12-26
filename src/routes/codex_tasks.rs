@@ -195,7 +195,8 @@ pub async fn task_terminal(
                     .as_str()
                     .filter(|path| std::path::Path::new(path).is_absolute())
                     .ok_or_else(stale)?;
-                if detail["id"] != id
+                if detail["externalRunning"] == true
+                    || detail["id"] != id
                     || parsed["expectedRoot"] != cwd
                     || require_auth(&state, &headers).is_err()
                     || !crate::capabilities::Capability::Terminal.enabled()

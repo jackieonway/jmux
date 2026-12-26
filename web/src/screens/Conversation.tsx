@@ -39,12 +39,19 @@ export function Conversation({
   go: (path: string, replace?: boolean, terminalCwd?: string) => void;
   drafts: Map<string, Draft>;
 }) {
-  const { codexControl, taskModels, taskTerminal, taskGoal, taskWrite, fileRead, approval, notifications } = server.capabilities;
+  const { codexControl, fileRead, notifications } = server.capabilities;
   const [view, show] = useState<View>(),
     [phase, set] = useState<Phase>("sync"),
     [draft, edit] = useState<Draft>(
       () => drafts.get(id) ?? { text: "", target: "", unknown: false },
     );
+  // 外部进程的运行证据仅供展示。详情仍可阅读及起草，不能据此接管或派发。
+  const externalRunning = view?.externalRunning === true;
+  const taskWrite = !externalRunning && server.capabilities.taskWrite === true;
+  const taskModels = !externalRunning && server.capabilities.taskModels;
+  const taskTerminal = !externalRunning && server.capabilities.taskTerminal;
+  const taskGoal = !externalRunning && server.capabilities.taskGoal;
+  const approval = !externalRunning && server.capabilities.approval;
   const [acked, setAcked] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOptions>();
   const [modelNotice, setModelNotice] = useState("");
@@ -165,7 +172,7 @@ export function Conversation({
     acked !== currentBinding;
   const allowed =
     live &&
-    server.capabilities.taskWrite === true &&
+    taskWrite &&
     view.actions?.includes("send") &&
     !view.prompts?.length &&
     !view.activeFlags?.length &&
@@ -288,7 +295,7 @@ export function Conversation({
   }
   const connection = {
     sync: t("同步中", "Syncing"),
-    live: view?.status === "notLoaded" ? t("已保存", "Saved") : t("已同步", "Live"),
+    live: externalRunning ? t("外部运行中", "Running externally") : view?.status === "notLoaded" ? t("已保存", "Saved") : t("已同步", "Live"),
     lost: t("断线重取", "Reconnecting"),
     changed: t("请刷新页面", "Refresh required"),
   }[phase];
@@ -394,7 +401,7 @@ export function Conversation({
           </small>
         )}
         {modelNotice && <p className="model-notice" role="status">{modelNotice}</p>}
-        {view && taskModels && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} aria-expanded={menu.panel === "model-picker"} onClick={() => menu.panel === "model-picker" ? menu.back() : menu.open("model-picker")}>
+        {view && taskModels && <button className="model-summary" type="button" disabled={frozen || !live || !taskWrite} aria-expanded={menu.panel === "model-picker"} onClick={() => menu.panel === "model-picker" ? menu.back() : menu.open("model-picker")}>
           <span>{t("模型", "Model")} · {shownModel || t("未知", "Unknown")}{!modelOptions?.currentModel && !draft.model && currentModel ? t("（默认）", " (default)") : ""}</span>
           <span>{t("思考强度", "Reasoning")} · {shownEffort || t("未知", "Unknown")}</span>
           {draft.model && <small>{running ? t("本轮不切换 · 下一轮生效", "Applies on the next turn") : t("发送后生效", "Applies on send")}</small>}
@@ -418,7 +425,7 @@ export function Conversation({
           const pos = start + item.value.length; setCursor(pos); requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
         }} />}
         <div id="task-palette" />
-        {taskModels && menu.panel === "model-picker" && !frozen && live && server.capabilities.taskWrite &&
+        {taskModels && menu.panel === "model-picker" && !frozen && live && taskWrite &&
           <ModelPicker t={t} options={modelOptions} model={draft.model} effort={draft.effort} running={running}
             select={change} close={menu.back} />}
         <div className="composer">
@@ -452,10 +459,10 @@ export function Conversation({
           />
           <div>
             <div className="toolrow">
-              {view && server.capabilities.taskWrite && server.capabilities.upload && (
+              {view && taskWrite && server.capabilities.upload && (
                 <AttachmentPicker t={t} extra={draft} change={change} disabled={frozen} />
               )}
-              {view && server.capabilities.taskWrite && (
+              {view && taskWrite && (
                 <Tools
                   key={view.attachment}
                   t={t}
@@ -493,7 +500,7 @@ export function Conversation({
                     ? t("已受理", "Accepted")
                     : result === "stopping"
                       ? t("请求停止", "Stop requested")
-                      : server.capabilities.taskWrite
+                      : taskWrite
                         ? t("文本", "Text")
                         : t("只读", "Read only")}
             </small>

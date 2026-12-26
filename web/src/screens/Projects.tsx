@@ -6,6 +6,17 @@ import { mergeTasks, useSource } from "../features/tasks";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
 import { canStartTask, type Server } from "../transport/read";
+function goalLabel(value: string | undefined, t: Translate) {
+  switch (value) {
+    case "active": return t("目标进行中", "Goal in progress");
+    case "paused": return t("目标已暂停", "Goal paused");
+    case "blocked": return t("目标受阻", "Goal blocked");
+    case "complete": return t("目标已完成", "Goal complete");
+    case "usageLimited": return t("目标额度受限", "Goal usage limit");
+    case "budgetLimited": return t("目标预算受限", "Goal budget limit");
+  }
+}
+
 // Keep the leaf visible on narrow screens. Include parents only for namesakes.
 function projectLabels(paths:string[]) {
   const suffixes = paths.map(path=>{
@@ -37,7 +48,7 @@ export function Projects({
   const [archiveMode, setArchiveMode] = useState(false);
   const online = !!server.capabilities.codexControl;
   const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
-  const active = useSource(online ? "/api/jmux/codex-tasks" : null),
+  const active = useSource(online ? "/api/jmux/codex-tasks" : null, isActive && !archiveMode),
     saved = useSource(online ? "/api/jmux/codex-tasks/catalog" : null),
     library = useSource(online && archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
@@ -58,6 +69,7 @@ export function Projects({
       const view: View = await response.json();
       if (view.id !== id || !view.attachment) throw Error();
       attachment = view.attachment;
+      if (view.externalRunning) throw Error();
       const result = await fetch(base + "/commands", {method:"POST", headers:headers(server), body:JSON.stringify({command:"archive", expectedRoot:view.cwd, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
       if (!result.ok) throw Error();
       setArchived(previous => new Set(previous).add(id));
@@ -91,20 +103,17 @@ export function Projects({
     }
     finally { setArchiving(""); }
   }
+  const activity = server.platform === "windows" && server.capabilities.contractVersion === 1
+    ? active.failed || active.busy ? "unavailable" : "complete"
+    : undefined;
   const { controls, visible } = useFilter(
-    archiveMode ? mergeTasks([], library.rows) : mergeTasks(active.rows, saved.rows).filter(row => !archived.has(row.id)),
+    archiveMode ? mergeTasks([], library.rows) : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id)),
     t,
     true,
     archiveMode,
   );
-  const wasHidden = useRef(false);
   useEffect(() => {
-    if (!isActive) { wasHidden.current = true; reveal(""); }
-    else if (wasHidden.current) {
-      wasHidden.current = false;
-      if (archiveMode) void library.load();
-      else { void active.load(); void saved.load(); }
-    }
+    if (!isActive) reveal("");
   }, [isActive]);
   const selected = visible.find(row => row.id === revealed);
   const groups = new Map<string, typeof visible>();
@@ -186,8 +195,12 @@ export function Projects({
           </button></h3>
           {!collapsed.has(key) && rows.map((row) => {
             const state = status(row.status);
+            const goal = goalLabel(row.goalStatus, t);
+            const showGoal = row.goalOnly || (goal && state === "ready");
+            const badge = row.externalRunning ? t("外部运行中", "Running externally")
+              : showGoal ? goal : label(t)[state];
             return (
-              <div className="task-swipe" key={row.id} onTouchStart={e => { if (!canArchive) return; const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (!start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
+              <div className="task-swipe" key={row.id} onTouchStart={e => { if (!canArchive || row.externalRunning) return; const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (!start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
               <button
                 className="task-card"
                 data-id={row.id}
@@ -205,6 +218,7 @@ export function Projects({
                     <code className="project-location truncate block" title={row.projectPath}>
                       <bdi dir="ltr">{row.projectPath || "—"}</bdi>
                     </code>
+                    {goal && !showGoal && <small className="block truncate">{goal}</small>}
                   </span>
                   {row.parentThreadId && <small>{t("子智能体", "Sub-agent")}</small>}
 
@@ -216,10 +230,10 @@ export function Projects({
                       : t("活动线程", "Loaded thread")}
                   </span>
                   <code>{row.id.slice(-8)}</code>
-                  {!archiveMode && <Badge state={state}>{label(t)[state]}</Badge>}
+                  {!archiveMode && <Badge state={state}>{badge}</Badge>}
                 </span>
               </button>
-              {canArchive && <button type="button" className="session-more"
+              {canArchive && !row.externalRunning && <button type="button" className="session-more"
                 aria-label={t("更多操作", "Actions")} aria-haspopup="dialog" disabled={!!archiving}
                 onClick={() => reveal(row.id)}><Icon name="more" size={18} /></button>}
               </div>
@@ -234,7 +248,7 @@ export function Projects({
         <p>{t("已归档 · 只读", "Archived · Read only")}</p>
         <button onClick={() => reveal("")}>{t("关闭","Close")}</button>
       </Panel>}
-      {isActive && selected && canArchive && <SessionActions key={selected.id} t={t}
+      {isActive && selected && !selected.externalRunning && canArchive && <SessionActions key={selected.id} t={t}
         title={selected.agentNickname || selected.title || selected.id} subtitle={selected.projectPath || "—"}
         close={() => reveal("")} actions={archiveMode ? [
           { icon:"restore", label:t("恢复", "Restore"), run:() => void manage(selected.id, "restore") },

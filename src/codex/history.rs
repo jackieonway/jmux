@@ -5,6 +5,10 @@ use super::{
 use serde_json::json;
 use std::collections::HashSet;
 
+#[cfg(windows)]
+#[path = "windows_activity.rs"]
+mod activity;
+
 fn scope(cursor: Option<&str>) -> Value {
     json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
@@ -183,7 +187,15 @@ impl Runtime {
             self.pin_workspace(row["cwd"].as_str().ok_or_else(stale)?)?
         };
         if row["id"] == self.thread && row["status"]["type"] == "notLoaded" {
-            return Ok(row.clone());
+            #[cfg(windows)]
+            let mut stored = row.clone();
+            #[cfg(not(windows))]
+            let stored = row.clone();
+            #[cfg(windows)]
+            if activity::external(row, &activity::candidates(false).await.running) {
+                stored["externalRunning"] = json!(true);
+            }
+            return Ok(stored);
         }
         let mut cursor = Value::Null;
         for _ in 0..64 {
@@ -255,17 +267,38 @@ impl CodexTasks {
             .filter(|id| validate_thread_id(id).is_ok())
             .take(limit)
             .collect();
-        // 同一页只做一次带账号约束的批量元数据请求，不逐条回读未授权线程。
-        let mut tasks = if ids.is_empty() {
-            Vec::new()
-        } else {
+        let signals = activity::candidates(true).await;
+        let mut wanted = ids.clone();
+        if cursor.is_none() {
+            wanted.extend(signals.running.iter().map(String::as_str));
+            wanted.extend(signals.goals.keys().map(String::as_str));
+        }
+        let wanted = wanted.into_iter().collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        // 私有索引仅给出状态。分批通过官方账号目录和授权工作区复核后，才能向前端展示。
+        for batch in wanted.chunks(100) {
             let mut params = scope(None);
-            params["limit"] = json!(limit);
-            params["includedThreadIds"] = json!(ids);
+            params["limit"] = json!(batch.len());
+            params["includedThreadIds"] = json!(batch);
             params["useStateDbOnly"] = json!(true);
             let visible = self.rpc("thread/list", params).await?;
-            authorized_rows(&visible, Some(&ids))?
-        };
+            let permitted = batch.iter().copied().collect();
+            for mut row in authorized_rows(&visible, Some(&permitted))? {
+                let id = row["id"].as_str().ok_or_else(stale)?;
+                let goal = signals.goals.get(id);
+                let loaded = ids.contains(id);
+                if !loaded && activity::external(&row, &signals.running) {
+                    row["externalRunning"] = json!(true);
+                    row["status"] = json!("active");
+                } else if !loaded && (goal.is_none() || row["status"] != "notLoaded") {
+                    continue;
+                }
+                if let Some(goal) = goal {
+                    row["goalStatus"] = json!(goal);
+                }
+                tasks.push(row);
+            }
+        }
         for id in ids {
             let Some(created) = self.registry.created(session.user.id, id) else {
                 continue;
@@ -512,7 +545,16 @@ impl CodexTasks {
         } else {
             Value::Null
         };
-        result["actions"] = if crate::capabilities::Capability::Task.enabled() {
+        if thread["externalRunning"] == true {
+            result["externalRunning"] = json!(true);
+            result["status"] = json!("active");
+            result["activeTurnId"] = Value::Null;
+            result["asyncQuestion"] = Value::Null;
+            result["interruption"] = Value::Null;
+        }
+        result["actions"] = if thread["externalRunning"] != true
+            && crate::capabilities::Capability::Task.enabled()
+        {
             json!(["send"])
         } else {
             json!([])

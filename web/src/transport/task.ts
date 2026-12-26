@@ -26,6 +26,7 @@ export type View = {
   messages: Message[];
   nextCursor?: string | null;
   status: string;
+  externalRunning?: boolean;
   activeFlags?: string[] | null;
   activeTurnId: string | null;
   lastStoredTurnId: string | null;
@@ -42,6 +43,7 @@ export const binding = (v: View) =>
     v.activeTurnId,
     v.lastStoredTurnId,
     v.cwd,
+    v.externalRunning === true,
   ]);
 const endpoint = (id: string) =>
   "/api/jmux/codex-tasks/" + encodeURIComponent(id);
@@ -130,9 +132,9 @@ export function follow(
       publish("lost");
       timer = window.setTimeout(start, Math.min(8000, 500 * 2 ** attempt++));
     }
-    async function snapshot() {
+    async function snapshot(reader = signal) {
       const res = await fetch(endpoint(id), {
-        signal,
+        signal: reader,
         cache: "no-store",
         redirect: "error",
         headers: view ? { "X-JMux-View": view.attachment } : {},
@@ -161,26 +163,35 @@ export function follow(
         throw Error();
       return v;
     }
-    function sync() {
+    function confirmed(v: View) {
+      pending = false;
+      view = v;
+      publish("live", v);
+      // 外部实例完成时没有本地订阅事件，仅在本代只读视图中补读。
+      if (v.externalRunning) syncTimer = window.setTimeout(() => {
+        if (!signal.aborted && !document.hidden) sync(true);
+      }, 5000);
+    }
+    function sync(quiet = false) {
       pending = true;
       const token = ++request;
-      publish("sync", view);
+      if (!quiet) publish("sync", view);
       clearTimeout(syncTimer);
-      syncTimer = window.setTimeout(async () => {
+      async function refresh() {
         try {
-          const v = await snapshot();
+          const v = await snapshot(quiet ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : signal);
           if (signal.aborted || !pending || token !== request) return;
           if (v.revision !== revision) {
             restart();
             return;
           }
-          pending = false;
-          view = v;
-          publish("live", v);
+          confirmed(v);
         } catch {
-          restart();
+          if (token === request) restart();
         }
-      }, 110);
+      }
+      if (quiet) void refresh();
+      else syncTimer = window.setTimeout(refresh, 110);
     }
     snapshot()
       .then((v) => {
@@ -233,7 +244,7 @@ export function follow(
               clearTimeout(timeout);
               attempt = 0;
               subscribed = true;
-              publish("live", view);
+              confirmed(view);
               return;
             }
             if (m.revision <= revision) return;

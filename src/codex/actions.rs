@@ -35,6 +35,9 @@ pub fn invalid() -> AppError {
     AppError::new(400, "INVALID_REQUEST", "Invalid task action.")
 }
 fn validate_turn(body: &Value, thread: &Value, latest: &Value) -> Result<&'static str, AppError> {
+    if thread["externalRunning"] == true {
+        return Err(stale());
+    }
     let wanted = body.get("expectedTurnId").ok_or_else(invalid)?;
     let last = body.get("lastStoredTurnId").ok_or_else(invalid)?;
     if *last != latest["id"] {
@@ -109,7 +112,7 @@ impl Runtime {
             let thread = self.current().await?;
             #[cfg(windows)]
             let _pin = {
-                if thread["cwd"] != body["expectedRoot"] {
+                if thread["externalRunning"] == true || thread["cwd"] != body["expectedRoot"] {
                     return Err(stale());
                 }
                 self.verify_workspace()?
@@ -135,7 +138,9 @@ impl Runtime {
         let (method, params) = match cmd {
             "clear" => {
                 let current = self.current().await?;
-                if body.get("lastStoredTurnId") != Some(&self.latest().await?["id"]) {
+                if current["externalRunning"] == true
+                    || body.get("lastStoredTurnId") != Some(&self.latest().await?["id"])
+                {
                     return Err(stale());
                 }
                 let cwd = current["cwd"]
@@ -334,6 +339,13 @@ fn target_matrix() {
         "turn/start"
     );
     assert!(validate_turn(&body, &idle, &json!({"id":"external"})).is_err());
+    let mut saved = json!({"status":{"type":"notLoaded"}});
+    assert_eq!(
+        validate_turn(&body, &saved, &Value::Null).unwrap(),
+        "turn/start"
+    );
+    saved["externalRunning"] = json!(true);
+    assert!(validate_turn(&body, &saved, &Value::Null).is_err());
     let latest = json!({"id":"r","status":"inProgress"});
     body["lastStoredTurnId"] = json!("r");
     body["expectedTurnId"] = json!("r");

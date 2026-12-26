@@ -445,6 +445,15 @@ async fn write_contract() {
     let pending = write(&fresh, "fixture-wait-for-interrupt");
     api(&path, pending, 204).await;
     let active = wait_for(client, empty, "inProgress", 1).await;
+    let active_list = api(base, Value::Null, 200).await;
+    let current_row = active_list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == empty)
+        .expect("正在运行的任务缺失");
+    assert_eq!(current_row["status"], "active");
+    assert_ne!(current_row["externalRunning"], true);
     let current = api(&empty_path, Value::Null, 200).await;
     assert_eq!(current["activeTurnId"], active["id"]);
     let mut bad = write(&current, "wrong-turn");
