@@ -42,7 +42,7 @@ impl Capability {
     }
     fn allowed(self, global: Option<&std::ffi::OsStr>, setting: Option<&std::ffi::OsStr>) -> bool {
         if global.is_some_and(|v| v != "0")
-            || (cfg!(windows) && !matches!(self, Terminal | Preferences | Task | Approval))
+            || (cfg!(windows) && !matches!(self, Terminal | Preferences | Task | Approval | Upload))
         {
             return false;
         }
@@ -159,7 +159,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":read && Approval.enabled(),"terminalWrite":Terminal.enabled(),
-        "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
+        "sessionWrite":Session.enabled(),"upload":Upload.enabled() && (linux || (read && Task.enabled()) || Terminal.enabled()),"preferences":Preferences.enabled()
     }})).into_response()
 }
 
@@ -249,6 +249,7 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                         | "/api/jmux/claude/archive"
                         | "/api/providers/dedicated/{id}/goal"
                         | "/api/providers/dedicated/{id}/skills"
+                        | "/api/providers/dedicated/{id}/attachments"
                         | "/api/providers/dedicated/{id}/files"
                         | "/api/providers/dedicated/{id}/{kind}/{message}/{index}"
                 ) && Terminal.enabled())

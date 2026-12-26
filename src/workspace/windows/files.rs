@@ -240,3 +240,27 @@ async fn preview_contract() {
     );
     fs::remove_dir_all(base).unwrap();
 }
+
+/// 数据目录可使用 .jmux 名称。只接受实例数据根及其上传子目录。
+pub fn upload_directory(path: &Path, create: bool) -> Option<Directory> {
+    let base = crate::config::data_dir();
+    let root = base.join("uploads");
+    if path != base
+        && path != root
+        && !(path.parent() == Some(&root)
+            && path.file_name()?.to_str()?.len() == 64
+            && path
+                .file_name()?
+                .to_str()?
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let parent = path.parent()?;
+    let _pins = open_checked(parent, parent.to_owned(), None)?;
+    crate::windows_data::verify_private_path(path, create).ok()?;
+    let dir = open_checked(path, path.to_owned(), None)?;
+    crate::windows_data::verify_private_path(path, false).ok()?;
+    Some(dir)
+}

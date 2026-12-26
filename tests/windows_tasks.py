@@ -36,4 +36,4 @@ if __name__ == "__main__":
         windows_control.run(binary, cli, True, "codex::runtime::windows_tasks::write_contract",
                             restart=True, extra_env={
                                 "JMUX_READ_ONLY":str(read_only), "JMUX_TERMINAL_WRITE":str(terminal),
-                                "JMUX_TASK_WRITE":str(task)})
+                                "JMUX_TASK_WRITE":str(task), "JMUX_UPLOAD":"1"})

@@ -303,7 +303,7 @@ impl Runtime {
                 .collect::<Vec<_>>()
                 .join("\n");
             input.push(
-                json!({"type":"text","text":format!("用户上传的附件（请按需读取）：\n{manifest}")}),
+                json!({"type":"text","text":format!("用户上传的附件（请按需读取）：\n{manifest}"),"text_elements":[]}),
             );
         }
         let mut params = json!({"threadId":self.thread,"input":input});

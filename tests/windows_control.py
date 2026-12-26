@@ -94,7 +94,7 @@ stream_max_retries = 0
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "PATH", "TEMP", "TMP",
         }}
-        env.update(CODEX_HOME=str(home), USERPROFILE=str(home), HOME=str(home),
+        env.update(JMUX_DATA_DIR=str(base / "private"), CODEX_HOME=str(home), USERPROFILE=str(home), HOME=str(home),
                    OPENAI_BASE_URL=f"http://127.0.0.1:{port}/v1", NO_PROXY="127.0.0.1,localhost",
                    HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
         def start():

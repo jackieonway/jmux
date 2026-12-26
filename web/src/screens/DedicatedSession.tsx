@@ -407,9 +407,19 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       let images: string[] = [], attachments: {name:string;path:string}[] = [];
       if (files.length) {
         const data = await prepare({files});
-        const response = await fetch(`${base}/attachments`, {method:"POST", headers:headers(server), body:payload(data), redirect:"error"});
-        if (!response.ok) throw Error();
-        const stored = await response.json();
+        const upload = async (body:object) => {
+          const response = await fetch(`${base}/attachments`, {method:"POST", headers:headers(server), body:payload(body), redirect:"error"});
+          if (!response.ok) throw Error();
+          return response.json();
+        };
+        let stored = await upload({...data, operationId:crypto.randomUUID()});
+        if (stored.stageId) {
+          if (!maySubmit(ws) || !inputReadyRef.current) {
+            await upload({stageId:stored.stageId, action:"cancel"});
+            throw Error();
+          }
+          stored = await upload({stageId:stored.stageId, action:"dispatch"});
+        }
         images = stored.images; attachments = stored.attachments;
         if (!Array.isArray(images) || !Array.isArray(attachments)) throw Error();
       }

@@ -440,8 +440,8 @@ pub(crate) fn test_current_sid() -> io::Result<String> {
     User::current()?.sid_text()
 }
 
-/// 仅用于配额采集的固定目录及已固定父目录的设置文件。
-pub(crate) fn verify_quota_path(path: &Path, create_dir: bool) -> io::Result<()> {
+/// 调用方须先固定父目录，验证私有 ACL，按需创建仅当前用户、系统和管理员可访问的目录。
+pub(crate) fn verify_private_path(path: &Path, create_dir: bool) -> io::Result<()> {
     let user = User::current()?;
     if create_dir && !path.try_exists()? {
         user.create(path)?

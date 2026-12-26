@@ -1,5 +1,5 @@
 use super::*;
-use crate::{auth, tests::test_state, windows_data::verify_quota_path};
+use crate::{auth, tests::test_state, windows_data::verify_private_path};
 use axum::{
     body::{to_bytes, Body},
     extract::ConnectInfo,
@@ -110,7 +110,7 @@ async fn quota_settings_contract() {
         root.join("用户 配置")
     );
     let data = root.join("data");
-    verify_quota_path(&data, true).unwrap();
+    verify_private_path(&data, true).unwrap();
     let settings = root.join("用户 配置/settings.json");
     let (mut state, dir) = test_state();
     let origin = "https://fixture.invalid";

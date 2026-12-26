@@ -19,6 +19,8 @@ Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex a
 
 Windows 打开任务终端需 `JMUX_TERMINAL_WRITE=1`，归档、恢复和确认删除需 `JMUX_TASK_WRITE=1`。请把项目放在 Codex 配置目录之外。若项目目录与 `CODEX_HOME` 重叠且锁定了配置目录，JMux 会拒绝删除，需在本机管理线程。删除结果未确认时先核对本机会话和归档列表，详见[验收记录](validation/windows-task-terminal.md)。
 
+要在 Windows 发送图片或普通附件，需显式设置 `JMUX_UPLOAD=1`。Codex 同时要求任务写入，Claude 同时要求终端写入与有效转录绑定。关闭上传后已发文件仍按 24 小时策略清理。
+
 Windows 只读镜像默认关闭。需要时在私有 `jmux.env` 设置 `JMUX_MIRROR_READ=1`，按原有终端退出规则重新启动服务，再通过本机 `jmux mirror start codex` 或 `jmux mirror start claude` 明确启动共享来源。用 `jmux mirror list` 查询标识，`jmux mirror remove <UUID>` 只撤销共享。详见[本地接入、权限和回退](validation/windows-mirrors.md)。
 
 Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态栏时保留原配置。更换配置目录、卸载或回退前，先在设置页停用采集，再检查状态栏。程序路径变化时需重新确认。详见[采集设置验证](validation/windows-quota.md)。

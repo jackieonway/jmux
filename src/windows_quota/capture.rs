@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config,
-    windows_data::verify_quota_path,
+    windows_data::verify_private_path,
     workspace::windows::{quota_file, quota_folder, Directory},
 };
 use serde::{Deserialize, Serialize};
@@ -62,10 +62,10 @@ fn directory(path: &Path, create: bool) -> Result<Directory, AppError> {
         if name.contains(':') || name.ends_with([' ', '.']) {
             return Err(failed());
         }
-        verify_quota_path(&parent.path.join(name), true).map_err(|_| failed())?;
+        verify_private_path(&parent.path.join(name), true).map_err(|_| failed())?;
     }
     let pinned = quota_folder(path).ok_or_else(failed)?;
-    verify_quota_path(&pinned.path, false).map_err(|_| failed())?;
+    verify_private_path(&pinned.path, false).map_err(|_| failed())?;
     Ok(pinned)
 }
 fn config_dir(create: bool) -> Result<Directory, AppError> {
@@ -90,7 +90,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
     if !quota_file(&file, path) {
         return Err(failed());
     }
-    verify_quota_path(path, false).map_err(|_| failed())?;
+    verify_private_path(path, false).map_err(|_| failed())?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -116,7 +116,7 @@ fn replace(path: &Path, previous: Option<&[u8]>, bytes: &[u8]) -> Result<(), App
     drop(output);
     let result = (|| {
         written.map_err(|_| failed())?;
-        verify_quota_path(&tmp, false).map_err(|_| failed())?;
+        verify_private_path(&tmp, false).map_err(|_| failed())?;
         if read(path)?.as_deref() != previous {
             return Err(changed());
         }

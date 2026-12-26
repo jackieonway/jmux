@@ -16,7 +16,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 ### 平台能力与新建意图
 
-`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 为可用 CLI 声明 terminal，为获准访问工作区的实例所有者声明 codex 任务，可核验的专用 Claude 终端提供历史和对话，任务浏览仅向实例所有者的授权设备开放，上传和自动共享发现关闭。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 为可用 CLI 声明 terminal，为获准访问工作区的实例所有者声明 codex 任务，可核验的专用 Claude 终端提供历史和对话，任务浏览仅向实例所有者的授权设备开放，上传需显式授权，自动共享发现关闭。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
@@ -45,6 +45,8 @@ Windows 的原请求审批与阻塞提问单独受 `JMUX_APPROVAL=1` 控制，�
 初始输入沿用选目录时的根与目录身份。Codex 绑定线程与当前视图，Claude 绑定当前账号的专用进程与已核验转录。文件接口只接受当前工作目录及其下级，拒绝跨根、私有配置、设备路径、重解析点和多硬链接。搜索保留名称排序、深度与数量限制。预览从已核验的文件句柄读取，限 5 MiB。图片请求在服务端复查原消息与附件索引，线程可视化目录仅允许对应线程。视图凭据随请求头或正文传递。
 
 Windows 的[线程终端与归档](validation/windows-task-terminal.md)沿用已验证的控制端点。任务终端用 `codex resume --remote unix:// <UUID>`，按账号和线程串行复用，端点或根目录换代时拒绝。列表隐藏绑定终端，容量仍计入。归档校验视图和末轮，恢复及删除再次核对当前账号的归档列表、目录对象和版本。删除必须另有明确确认。
+
+Windows 附件写入私有数据目录下的 uploads，按线程或会话标识分目录。暂存时固定目录及文件句柄并核对 ACL。Codex 在控制请求实际派发时释放暂存，Claude 先返回一次性暂存标识。页面确认原连接仍可写后，按账号、设备、版本和专用会话交换清单，未派发时取消或在 60 秒后清理。已派发和结果未知的文件保留 24 小时，启动及每小时复查。总容量 256 MiB，每次最多四件，单件 10 MiB，整个 JSON 请求 25 MiB。
 
 ### Windows 本地目录契约
 
@@ -141,16 +143,16 @@ jmux/
 
 |响应字段|Linux / WSL2|Windows 原生|
 |---|---|---|
-|providers.*.available / kinds|分别解析本机 CLI 和启动类型|已安装 CLI 可选 terminal|
+|providers.*.available / kinds|分别解析本机 CLI 和启动类型|已安装 CLI 可选 terminal，获准读任务时提供 codex|
 |taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|实例所有者及有效授权根 / 2 秒内 model/list 成功|
-|taskWrite / approval|按各自配置|关闭|
+|taskWrite / approval|按各自配置|任务所有者按各自开关授权|
 |taskTerminal / taskArchive|按原有任务入口和写权限|控制服务就绪且具备终端写或任务写，分别授权|
 |terminalWrite / preferences|按配置|按配置|
 |mirrorRead / tmuxDiscovery|提供只读镜像|显式授权后提供只读快照，tmuxDiscovery 保持关闭|
 |claudeHistory|提供专用 Claude 历史|需终端授权及可靠绑定，管理归档另需偏好授权|
 |claudeChat|仅专用 Claude|需终端授权与存活的已绑定进程|
-|fileRead / upload|需可靠绑定，上传另受配置约束|关闭|
-|notifications / quota|可读取，修改需偏好授权|关闭|
+|fileRead / upload|需可靠绑定，上传另受配置约束|工作区和会话身份匹配，上传需开启相应写入与上传开关|
+|notifications / quota|可读取，修改需偏好授权|配额限实例所有者，通知待验证|
 |terminalRecovery|支持恢复|关闭|
 
 ### 4.3 边缘防护

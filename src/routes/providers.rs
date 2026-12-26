@@ -235,70 +235,111 @@ pub async fn dedicated_attachments(
     if let Err(e) = crate::dedicated::claude_history(&state, session.user.id, &id, None) {
         return e.into_response();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let Some(_pin) = state.terminals.claude_workspace(session.user.id, &id) else {
+        return AppError::bare(409, "Session unavailable").into_response();
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     return AppError::bare(503, "Unsupported platform").into_response();
     let parsed = match parse_json_body(&body) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let raw_images = parsed.get("images").cloned().unwrap_or(json!([]));
-    let raw_files = parsed.get("attachments").cloned().unwrap_or(json!([]));
-    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let Ok(slot) = LIMIT.try_acquire() else {
-        return AppError::bare(503, "Busy").into_response();
-    };
-    let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AppError> {
-        let _slot = slot;
-        let images = crate::transcript::validate_incoming_images(Some(&raw_images))?;
-        if images.iter().any(|i| !crate::uploads::decodable(&i.bytes)) {
-            return Err(AppError::bare(400, "Invalid image"));
-        }
-        let values = raw_files
-            .as_array()
-            .filter(|v| v.len() + images.len() <= 4)
-            .ok_or_else(|| AppError::bare(400, "Invalid attachments"))?;
-        let mut attachments = Vec::new();
-        for value in values {
-            let name = value["name"]
-                .as_str()
-                .filter(|n| {
-                    !n.is_empty()
-                        && n.len() <= 255
-                        && !n.chars().any(|c| c.is_control() || c == '/' || c == '\\')
-                })
-                .ok_or_else(|| AppError::bare(400, "Invalid name"))?;
-            let data = value["data"]
-                .as_str()
-                .filter(|s| s.len() <= 14_000_000)
-                .ok_or_else(|| AppError::bare(400, "Invalid attachment"))?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|_| AppError::bare(400, "Invalid attachment"))?;
-            if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
-                return Err(AppError::bare(400, "Invalid attachment"));
+    #[cfg(windows)]
+    if parsed.get("stageId").is_some() {
+        return match state.transfers.finish(&session, &id, &parsed) {
+            Ok(v) => json_response(StatusCode::OK, &v),
+            Err(e) => e.into_response(),
+        };
+    }
+    #[cfg(windows)]
+    let scope = format!(
+        "attachments/{}/{}/{}",
+        session.user.id,
+        session.version,
+        session.credential_id.as_deref().unwrap_or_default()
+    );
+    let work = async {
+        let terminal = id.clone();
+        let raw_images = parsed.get("images").cloned().unwrap_or(json!([]));
+        let raw_files = parsed.get("attachments").cloned().unwrap_or(json!([]));
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(slot) = LIMIT.try_acquire() else {
+            return Err(AppError::bare(503, "Busy"));
+        };
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let _slot = slot;
+            let images = crate::transcript::validate_incoming_images(Some(&raw_images))?;
+            if images.iter().any(|i| !crate::uploads::decodable(&i.bytes)) {
+                return Err(AppError::bare(400, "Invalid image"));
             }
-            attachments.push((name.to_owned(), bytes));
+            let values = raw_files
+                .as_array()
+                .filter(|v| v.len() + images.len() <= 4)
+                .ok_or_else(|| AppError::bare(400, "Invalid attachments"))?;
+            let mut attachments = Vec::new();
+            for value in values {
+                let name = value["name"]
+                    .as_str()
+                    .filter(|n| {
+                        !n.is_empty()
+                            && n.len() <= 255
+                            && !n.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+                    })
+                    .ok_or_else(|| AppError::bare(400, "Invalid name"))?;
+                let data = value["data"]
+                    .as_str()
+                    .filter(|s| s.len() <= 14_000_000)
+                    .ok_or_else(|| AppError::bare(400, "Invalid attachment"))?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| AppError::bare(400, "Invalid attachment"))?;
+                if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+                    return Err(AppError::bare(400, "Invalid attachment"));
+                }
+                attachments.push((name.to_owned(), bytes));
+            }
+            let bucket = crate::uploads::bucket(&terminal);
+            let mut staged = crate::uploads::Staged::create(&bucket, &images)?;
+            let image_paths = staged
+                .0
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            let files = staged
+                .add_files(&bucket, &attachments)?
+                .into_iter()
+                .map(|(name, path)| json!({"name":name,"path":path.to_string_lossy()}))
+                .collect::<Vec<_>>();
+            Ok((staged, json!({"images":image_paths,"attachments":files})))
+        })
+        .await
+        .map_err(|_| AppError::bare(503, "Upload unavailable"))??;
+        let (staged, manifest) = result;
+        if require_auth(&state, &headers).is_err() {
+            return Err(AppError::bare(401, "Session revoked"));
         }
-        let bucket = crate::uploads::bucket(&id);
-        let mut staged = crate::uploads::Staged::create(&bucket, &images)?;
-        let image_paths = staged
-            .0
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect::<Vec<_>>();
-        let files = staged
-            .add_files(&bucket, &attachments)?
-            .into_iter()
-            .map(|(name, path)| json!({"name":name,"path":path.to_string_lossy()}))
-            .collect::<Vec<_>>();
-        staged.dispatched();
-        Ok(json!({"images":image_paths,"attachments":files}))
-    })
-    .await;
+        #[cfg(windows)]
+        {
+            if !state.terminals.chat_bound(session.user.id, &id) {
+                return Err(AppError::bare(409, "Session unavailable"));
+            }
+            state.transfers.stage(&session, &id, staged, manifest)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut staged = staged;
+            staged.dispatched();
+            Ok(manifest)
+        }
+    };
+    #[cfg(windows)]
+    let result = state.launches.run(&scope, &id, &parsed, work).await;
+    #[cfg(not(windows))]
+    let result = work.await;
     match result {
-        Ok(Ok(value)) => json_response(StatusCode::OK, &value),
-        Ok(Err(e)) => e.into_response(),
-        Err(_) => AppError::bare(503, "Upload failed").into_response(),
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(e) => e.into_response(),
     }
 }
 

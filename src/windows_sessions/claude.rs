@@ -287,6 +287,8 @@ mod tests {
                 .env("CLAUDE_CONFIG_DIR", tmp.join(".claude"))
                 .env("JMUX_WORKSPACE_HOME", &root)
                 .env_remove("JMUX_WORKSPACE_ROOTS")
+                .env("JMUX_DATA_DIR", tmp.join("private"))
+                .env("JMUX_UPLOAD", "1")
                 .env("JMUX_TERMINAL_WRITE", "1")
                 .env("JMUX_READ_ONLY", "0")
                 .env("JMUX_PREFERENCES", "1")
@@ -332,7 +334,10 @@ mod tests {
             let mut request = Request::builder()
                 .method(if body.is_null() {
                     "GET"
-                } else if url.ends_with("/goal") || url.ends_with("/files") {
+                } else if url.ends_with("/goal")
+                    || url.ends_with("/files")
+                    || url.ends_with("/attachments")
+                {
                     "POST"
                 } else {
                     "PUT"
@@ -396,6 +401,41 @@ mod tests {
         assert_eq!(image(user.id, &a).unwrap().0, "image/png");
         assert!(image(user.id, &b).is_none());
         assert!(image(user.id + 1, &a).is_none());
+        crate::windows_data::verify_private_path(&crate::config::data_dir(), true).unwrap();
+        let upload = format!("/api/providers/dedicated/{a}/attachments");
+        let body = crate::uploads::windows::fixture();
+        let mut excessive = crate::uploads::windows::fixture();
+        excessive["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(body["attachments"][0].clone());
+        api(upload.clone(), excessive, 400).await;
+        let ticket = api(upload.clone(), body.clone(), 200).await;
+        assert_eq!(api(upload.clone(), body, 200).await, ticket);
+        assert!(ticket["stageId"].is_string());
+        let bucket = crate::uploads::bucket(&a);
+        let count = || fs::read_dir(&bucket).unwrap().count();
+        assert_eq!(count(), 4);
+        let cancel = json!({"stageId":ticket["stageId"],"action":"cancel"});
+        api(
+            format!("/api/providers/dedicated/{b}/attachments"),
+            cancel.clone(),
+            409,
+        )
+        .await;
+        api(upload.clone(), cancel, 200).await;
+        assert_eq!(count(), 0);
+        let ticket = api(upload.clone(), crate::uploads::windows::fixture(), 200).await;
+        let dispatch = json!({"stageId":ticket["stageId"],"action":"dispatch"});
+        let result = api(upload.clone(), dispatch.clone(), 200).await;
+        assert_eq!(result["images"].as_array().unwrap().len(), 1);
+        assert_eq!(result["attachments"][0]["name"], "中文 文件.txt");
+        assert_eq!(
+            fs::read(result["attachments"][0]["path"].as_str().unwrap()).unwrap(),
+            b"abc"
+        );
+        api(upload, dispatch, 409).await;
+        assert_eq!(count(), 4);
         let file_path = root.join("文 档.txt");
         fs::write(&file_path, "文件预览").unwrap();
         let files = format!("/api/providers/dedicated/{a}/files");

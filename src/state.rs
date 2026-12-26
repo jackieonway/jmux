@@ -17,6 +17,8 @@ use crate::status::StatusSampler;
 pub struct AppState {
     #[cfg(windows)]
     pub terminals: crate::windows_sessions::Sessions,
+    #[cfg(windows)]
+    pub transfers: crate::uploads::windows::Transfers,
     pub downloads: crate::workspace::Downloads,
     pub approvals: crate::tmux::approval::Approvals,
     pub launches: crate::operations::Operations,
@@ -46,6 +48,8 @@ impl AppState {
         Self {
             #[cfg(windows)]
             terminals: Default::default(),
+            #[cfg(windows)]
+            transfers: Default::default(),
             downloads: Default::default(),
             approvals: Default::default(),
             launches: Default::default(),

@@ -256,7 +256,18 @@ async fn write_contract() {
         1
     );
     let send = format!("{saved_path}/messages");
-    let first_send = write(&snapshot, "fixture-resume");
+    crate::windows_data::verify_private_path(&crate::config::data_dir(), true).unwrap();
+    let upload = crate::uploads::windows::fixture();
+    let mut first_send = write(&snapshot, "fixture-resume");
+    first_send["images"] = upload["images"].clone();
+    first_send["attachments"] = upload["attachments"].clone();
+    let mut invalid = first_send.clone();
+    invalid["operationId"] = json!(operation());
+    invalid["attachments"]
+        .as_array_mut()
+        .unwrap()
+        .push(upload["attachments"][0].clone());
+    api(&send, invalid, 400).await;
     for _ in 0..2 {
         api(&send, first_send.clone(), 204).await;
     }
@@ -265,7 +276,20 @@ async fn write_contract() {
         second_turn["items"][0]["content"][0]["text"],
         "fixture-resume"
     );
-    println!("带提示任务和已保存线程原 ID 上单次发起通过");
+    let items = &second_turn["items"][0]["content"];
+    assert!(items.to_string().contains("中文 文件.txt"));
+    assert!(items
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["type"] == "localImage" || v["type"] == "image"));
+    assert_eq!(
+        fs::read_dir(crate::uploads::bucket(&saved))
+            .unwrap()
+            .count(),
+        4
+    );
+    println!("带提示任务和已保存线程原 ID 上图片与附件单次发起通过");
 
     let pending = write(&fresh, "fixture-wait-for-interrupt");
     api(&path, pending, 204).await;

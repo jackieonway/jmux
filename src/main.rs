@@ -694,7 +694,7 @@ async fn background_tasks(state: Arc<AppState>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         crate::uploads::cleanup();
         state.db.purge_expired(util::now_ms());
         state.db.prune_viewport_events(7 * 24 * 60 * 60 * 1000);
