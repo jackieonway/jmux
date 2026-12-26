@@ -150,6 +150,7 @@ export function Shell({ server }: { server: Server }) {
         </nav>
       ) : route.name === "session" || route.name === "terminal" ? (
         <Session
+          server={server}
           id={route.id}
           key={route.name + route.id}
           t={t}

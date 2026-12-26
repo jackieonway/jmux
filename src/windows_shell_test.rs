@@ -264,3 +264,7 @@ async fn exercise() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+mod mirrors {
+    include!("windows_mirror_test.rs");
+}

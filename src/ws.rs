@@ -82,6 +82,9 @@ impl Sender {
         frame: Message,
         sub: Option<&crate::codex::events::Subscription>,
     ) -> Result<(), ()> {
+        self.send_if(frame, || sub.is_none_or(|s| s.valid())).await
+    }
+    async fn send_if(&mut self, frame: Message, valid: impl FnOnce() -> bool) -> Result<(), ()> {
         use futures_util::Sink;
         use std::pin::Pin;
         if matches!(&frame, Message::Text(s) if s.len() > crate::connections::FRAME) {
@@ -98,7 +101,7 @@ impl Sender {
                 {
                     return Err(());
                 }
-                if sub.is_some_and(|s| !s.valid()) {
+                if !valid() {
                     return Err(());
                 }
                 Pin::new(&mut self.sink).start_send(frame).map_err(|_| ())?;
@@ -357,6 +360,11 @@ async fn shell_socket_loop(state: Arc<AppState>, socket: WebSocket, token: Strin
         dedicated_loop(&mut sender, &mut receiver, &init).await;
         return;
     }
+    #[cfg(windows)]
+    if init["mode"] == "mirror" {
+        windows_mirror_loop(&mut sender, &mut receiver, &init).await;
+        return;
+    }
     if cfg!(windows) {
         return;
     }
@@ -582,6 +590,72 @@ async fn dedicated_loop(
                     if sender.send(text_frame(&json!({"type":"rename","ok":ok}))).await.is_err(){break;}
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn windows_mirror_loop(
+    sender: &mut Sender,
+    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    init: &Value,
+) {
+    let state = sender.state.clone();
+    let Some(session) = auth::get_authenticated_session(&state, &sender.token) else {
+        return;
+    };
+    let Some(id) = init["sessionId"].as_str() else {
+        return;
+    };
+    let generation = &init["generation"];
+    if init["shellProtocolVersion"] != 1
+        || init["bootId"] != state.boot_id
+        || init["assetRevision"] != crate::asset_revision()
+        || generation.is_null()
+    {
+        return;
+    }
+    let snapshot = || crate::windows_mirror::snapshot(&state.db, session.user.id, id, generation);
+    // 等待网络可写期间来源可能已被撤销，入队前再次核验当前代次。
+    let current = || {
+        crate::windows_mirror::row(&state.db, session.user.id, id)
+            .is_some_and(|v| &v["generation"] == generation)
+    };
+    if sender
+        .send_if(
+            text_frame(&json!({"type":"ready","shellProtocolVersion":1,"sessionId":id})),
+            current,
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut poll = interval(Duration::from_millis(200));
+    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ping = interval(Duration::from_secs(PING_SECS));
+    ping.reset();
+    let mut previous = None;
+    loop {
+        tokio::select! {
+            frame=receiver.next()=>match frame{
+                Some(Ok(Message::Pong(_)|Message::Ping(_)))=>continue,
+                Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                Some(Ok(Message::Text(s))) if serde_json::from_str::<Value>(&s).is_ok_and(|v|v["type"]=="detach")=>break,
+                _=>{
+                    let _=sender.send(text_frame(&json!({"type":"error","code":"SHARED_READ_ONLY"}))).await;
+                    break;
+                }
+            },
+            _=poll.tick()=>{
+                if auth::get_authenticated_session(&state,&sender.token).is_none(){break}
+                let Some(screen)=snapshot() else{break};
+                if previous.as_ref()!=Some(&screen){
+                    if sender.send_if(text_frame(&json!({"type":"output","data":screen})),current).await.is_err(){break}
+                    previous=Some(screen);
+                }
+            },
+            _=ping.tick()=>if sender.send(Message::Ping(Vec::new().into())).await.is_err(){break}
         }
     }
 }

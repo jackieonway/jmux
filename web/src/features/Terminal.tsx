@@ -47,7 +47,7 @@ const keys = {
   "→": "\x1b[C",
 };
 type Props = { autoConnect?: boolean; t: Translate; menu?: Menu } & (
-  | { mirror: Mirror; id?: never; server?: never }
+  | { mirror: Mirror; id?: never; server: Server }
   | { mirror?: never; id: string; server: Server }
 );
 export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props) {
@@ -68,8 +68,10 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
     [status, set] = useState<"idle" | "connecting" | "ready" | "lost" | "unavailable">("idle"),
     [copied, notify] = useState<boolean>();
   const target = JSON.stringify(
-    mirror
-      ? {
+    mirror?.source === "windows"
+      ? {mode:"mirror",shellProtocolVersion:1,sessionId:mirror.id,generation:mirror.generation,
+          bootId:server.bootId,assetRevision:server.assetRevision}
+      : mirror ? {
           mode: "typed-attach",
           shellProtocolVersion: 1,
           tmux: mirror.tmux,
@@ -205,7 +207,8 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
             if (
               !ready &&
               m.type === "ready" &&
-              (id ? m.sessionId === id : m.shellProtocolVersion === 1)
+              (id ? m.sessionId === id : m.shellProtocolVersion === 1 &&
+                (mirror?.source !== "windows" || m.sessionId === mirror.id))
             ) {
               clearTimeout(timeout);
               ready = true;

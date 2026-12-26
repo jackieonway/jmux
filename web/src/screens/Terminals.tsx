@@ -84,7 +84,7 @@ export function Terminals({
   const [kind, chooseKind] = useState("all");
   const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (provider === "all" || row.provider === provider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
   const selected = visible.find(row => rowKey(row) === open);
-  const canArchive = (row: TerminalRow) => history && row.provider === "claude" && !!server.capabilities.preferences;
+  const canArchive = (row: TerminalRow) => (row.kind === "session" ? mirrors : history) && row.provider === "claude" && !!server.capabilities.preferences;
   async function archive(row:TerminalRow, deleting = false) {
     if (saving || !canArchive(row)) return;
     expand(""); setSaving(true); setArchiveError(false);
@@ -171,7 +171,7 @@ export function Terminals({
         {unavailable && (
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
-        {history && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
+        {(history || mirrors) && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
         {controls}
         {codexOnly ? (
           <p className="sub px-5">{server.providers?.codex?.available

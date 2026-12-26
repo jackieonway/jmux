@@ -69,6 +69,17 @@ fn provider(cli: &str, available: bool, linux: bool) -> serde_json::Value {
     json!({"available":available,"kinds":kinds})
 }
 
+fn mirror_read() -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows_mirror::enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(target_os = "linux")
+    }
+}
+
 pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(r) = auth::require_auth(&state, &headers) {
         return r;
@@ -88,7 +99,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     Json(json!({"platform":std::env::consts::OS,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":linux,"codexControl":control,
-        "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":linux,
+        "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
@@ -155,6 +166,13 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             if (path.starts_with("/api/jmux/")
                 || path.starts_with("/api/providers/")
                 || path.starts_with("/api/settings/"))
+                && !(mirror_read()
+                    && matches!(
+                        path,
+                        "/api/jmux/sessions"
+                            | "/api/jmux/sessions/{id}/detail"
+                            | "/api/jmux/claude/archive"
+                    ))
                 && !(matches!(
                     path,
                     "/api/providers/dedicated/{id}/history"

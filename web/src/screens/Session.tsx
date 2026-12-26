@@ -4,12 +4,13 @@ import { useRef, useEffect, useState } from "react";
 import { Timeline, transcript, type Turn } from "../features/Timeline";
 import { Icon } from "../design/kit";
 import type { Translate } from "../app/shell";
-import { read } from "../transport/read";
+import { read, type Server } from "../transport/read";
 export type Mirror = {
   id: string;
   title: string;
   provider: string;
-  tmux: object;
+  tmux?: object;
+  source?: "windows";
   generation: { pid: number; startedAtMs: number };
   transcript: string;
   transcriptAvailable: boolean;
@@ -23,11 +24,13 @@ type Detail = {
   cliOutput?: string;
 };
 export function Session({
+  server,
   id,
   t,
   back,
   terminal,
 }: {
+  server: Server;
   id: string;
   t: Translate;
   back: () => void;
@@ -51,9 +54,9 @@ export function Session({
         c.signal,
       );
       const s = page.session;
-      if (!s || s.id !== id || !s.generation || !s.tmux || page.cursorLost)
+      if (!s || s.id !== id || !s.generation || (!s.tmux && s.source !== "windows") || page.cursorLost)
         throw Error();
-      const target = JSON.stringify([s.generation, s.tmux]);
+      const target = JSON.stringify([s.generation, s.tmux, s.source]);
       if (identity.current && identity.current !== target) {
         show(undefined);
         throw Error();
@@ -92,7 +95,7 @@ export function Session({
   }, [id]);
   const s = data?.session;
   const verified = s?.transcript === "verified" && s.transcriptAvailable;
-  const terminalOnly = s?.provider === "codex";
+  const terminalOnly = s?.provider === "codex" || s?.source === "windows";
   const screen = terminalOnly || requestedTerminal;
   return (
     <section className="detail conversation">
@@ -121,7 +124,7 @@ export function Session({
       )}
       {!error && data && s && (
         <>
-          {screen && <TerminalPane mirror={s} t={t} />}
+          {screen && <TerminalPane mirror={s} server={server} t={t} />}
           {!screen && !verified ? (
             <p>{t("无可验证转录", "No verified transcript")}</p>
           ) : !screen && !data.messages.length ? (

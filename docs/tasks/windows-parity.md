@@ -78,7 +78,7 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P06 | 对齐 Codex 审批、提问和目标 | NOT_STARTED | P05 | - | 交互卡片、命令适配与竞争测试 |
 | P07 | 绑定 Codex 会话终端与归档操作 | NOT_STARTED | P05 | - | 线程归属校验、终端选择与归档回归 |
 | P08 | 绑定 Claude 转录与历史归档 | COMPLETED | P02 | a21bd01 | 转录定位、历史接口、归档列表及隔离夹具 |
-| P09 | 接通 Claude 对话与交互工具 | COMPLETED | P08 | - | 聊天入口、控制接口、转录回执及交互夹具 |
+| P09 | 接通 Claude 对话与交互工具 | COMPLETED | P08 | a144b2f | 聊天入口、控制接口、转录回执及交互夹具 |
 | P10 | 对齐工作区引用与文件预览 | NOT_STARTED | P05、P09 | - | Windows 文件读取接口、引用与预览用例 |
 | P11 | 对齐上传和附件派发 | NOT_STARTED | P10 | - | 两条附件链路与限额、清理测试 |
 | P12 | 对齐下载与手机保存 | NOT_STARTED | P10 | - | Windows 下载流、票据和移动端保存回归 |
@@ -87,7 +87,7 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P15 | 恢复通知偏好和完成推送 | NOT_STARTED | P05、P08 | - | 完成监听、偏好接口与推送生命周期测试 |
 | P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | cbe1511 | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
 | P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
-| P18 | 明确接入只读镜像 | IN_PROGRESS | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
+| P18 | 明确接入只读镜像 | COMPLETED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
 | P19 | 统一独立 Codex 卡片自动连接 | COMPLETED | P01 | 57c0e20 | 统一入口与三端浏览器回归 |
 | P20 | 建立逐页与逐操作对照回归 | NOT_STARTED | P06、P11、P12、P14、P15、P17、P18、P19 | - | 可重复运行的自动化矩阵、脱敏对照索引及差异清单 |
 | P21 | 验收同一候选四环境实机矩阵 | NOT_STARTED | P20 | - | 拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据 |
@@ -725,7 +725,7 @@ P07、P09、P16。
 ### P18 · 明确接入只读镜像
 
 #### 状态
-IN_PROGRESS
+COMPLETED
 
 #### 目标
 让用户观察明确接入的 Windows 本机终端。
@@ -746,8 +746,8 @@ IN_PROGRESS
 Windows 明确接入路径、只读适配、列表与授权测试。
 
 #### 验收标准
-- [ ] 未接入源不可见。接入后列表可筛选、查看和刷新，Claude 镜像归档按代次区分。撤销、退出或换代立即停止旧流。
-- [ ] 直接发送输入、缩放、改名、关闭、审批均被拒绝，源端尺寸和内容无变化。Linux / WSL2 原有 tmux 发现与只读约束通过。
+- [x] 未接入源不可见。接入后列表可筛选、查看和刷新，Claude 镜像归档按代次区分。撤销、退出或换代立即停止旧流。
+- [x] 直接发送输入、缩放、改名、关闭、审批均被拒绝，源端尺寸和内容无变化。Linux / WSL2 原有 tmux 发现与只读约束通过。
 
 #### 风险
 仅复制可写入口或返回空列表无法满足镜像目标。
@@ -757,6 +757,8 @@ P08、P16。
 
 #### 备注
 仅对接入源验收，来源边界见 Q5。
+
+2026-12-26 · 见[镜像操作与验证](../validation/windows-mirrors.md)。普通账号 Windows 11，真实镜像命令、双 CLI 合成入口、DACL、只读映射、代次、跨实例、跨账号、撤销、退出与写拒绝均通过。WSL2 64/64、Web 8 组、隔离 tmux gate --mirrors 通过，独立原生 Linux 留至 P21。
 
 ### P19 · 统一独立 Codex 卡片自动连接
 
@@ -870,7 +872,7 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 
 ## 5. 当前执行指针
 
-- 当前单元 **P18**，状态 `IN_PROGRESS`。见第 4 节备注和第 9 节。
+- 当前单元 **P03**，状态 `IN_PROGRESS`。见第 4 节备注和第 9 节。
 - 首次执行记录 `git status --short --branch`、`git worktree list`、本地及远端基线。当前工作区包含大量首版已修改及未跟踪文件，单独检出 f1897fb 会缺少实现。优先从已有首版可追溯提交建立后续工作区。尚无该提交时，先在隔离副本核验必要源码和差异，保留来源清单，不把原改动计入 P 提交。若无法安全分离，记录具体路径和恢复条件，继续独立验证。
 - W01 的 Windows 10 缺口不阻止 P01 或独立开发，仍约束最终交接。P01 后优先验证 P03，P02、P13、P16 和 P19 可独立推进，检查第 3 节依赖后再调整顺序。遇阻回填第 4 节备注及第 9 节证据。
 - 执行分支（Execution Branch）为 `feature/windows-parity`，独立工作树 `../jmux-parity`。原分支 `feature/windows-x64@f1897fb`，已 fetch，dev 与 origin/dev 均为 ee19475。
@@ -914,7 +916,7 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 | Windows %USERPROFILE%\.jmux-p03-01a2b136 | P03 | 普通 CLI 自动共享探测 | 仅停止该隔离目录的测试进程并删除 | ACTIVE |
 | `/tmp/jmux-parity-comparison-01a2b136` | P20 前置检查 | 合成数据对照 | 清理构建副本 | ACTIVE |
 | /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p09-01a2b136 | P09 | 聊天验证 | 清理并复核 | CLEANED |
-| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p18-01a2b136 | P18 | 镜像验证 | 清理并复核 | ACTIVE |
+| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p18-01a2b136 | P18 | 镜像验证 | 已清理并复核 | CLEANED |
 
 仅用 `ACTIVE`、`CLEANED`。登记一次性脚本、测试账号目录、数据库、临时代理、IPC、证书、浏览器资料、截图和安装副本。写明归属、清理方法及复查结果，禁止记录凭据。长期单测、可复用合成夹具、脱敏报告随对应单元交付。首版产物仍由 W 台账管理，不删除既有用户材料。
 
@@ -977,6 +979,8 @@ PENDING
 
 - P09 · Claude 聊天需终端授权与有效转录，新增识别官方 npm 原生入口和 Windows 独立版路径。无数据迁移，目标标记不跨会话。
 
+- P18 · Q5 本机 mirror start/list/remove，JMUX_MIRROR_READ=1 显式开启，默认关闭。app_config 仅登记元数据，无新增表。回退先撤销。
+
 ### 发布后检查与回退计划
 
 - [ ] 获准上线后核对健康响应、版本、配对、旧连接失效、控制通道、任务归属、下载、配额、推送与原进程接回。发现越权、错误目标、重复写入或孤儿进程时立即停用相关能力并记录影响范围。
@@ -996,3 +1000,4 @@ PENDING
 | v0.8 | 2026-12-26 | P03 BLOCKED，既有 Windows 控制通道未获验证，保持任务接口关闭，不设置公网监听，不改变原 CLI。 |
 | v0.9 | 2026-12-26 | P08 COMPLETED，claudeHistory 需可靠绑定，归档复用 app_config 快照，不保存对话正文，无新配置与迁移。 |
 | v0.10 | 2026-12-26 | P09 COMPLETED，Claude 聊天需终端授权与有效转录，新增识别官方 npm 原生入口和 Windows 独立版路径。无数据迁移，目标标记不跨会话。 |
+| v0.11 | 2026-12-26 | P18 COMPLETED，Q5 本机 mirror start/list/remove，JMUX_MIRROR_READ=1 显式开启，默认关闭。app_config 仅登记元数据，无新增表。回退先撤销。 |

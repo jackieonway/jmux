@@ -37,6 +37,8 @@ mod webauthn;
 #[cfg(windows)]
 mod windows_data;
 #[cfg(windows)]
+mod windows_mirror;
+#[cfg(windows)]
 mod windows_sessions;
 mod workspace;
 mod ws;

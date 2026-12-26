@@ -16,7 +16,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 ### 平台能力与新建意图
 
-`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，禁用结构化任务、上传和共享发现。Linux 上 Codex App Server 与本地可执行程序分别判断。
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，禁用结构化任务、上传和自动共享发现。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 仅适用于 Linux 的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
@@ -127,7 +127,7 @@ jmux/
 |taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|关闭，Codex 页保留独立终端|
 |taskWrite / approval|按各自配置|关闭|
 |terminalWrite / preferences|按配置|按配置|
-|mirrorRead / tmuxDiscovery|提供只读镜像|关闭|
+|mirrorRead / tmuxDiscovery|提供只读镜像|显式授权后提供只读快照，tmuxDiscovery 保持关闭|
 |claudeHistory|提供专用 Claude 历史|需终端授权及可靠绑定，管理归档另需偏好授权|
 |claudeChat|仅专用 Claude|需终端授权与存活的已绑定进程|
 |fileRead / upload|需可靠绑定，上传另受配置约束|关闭|

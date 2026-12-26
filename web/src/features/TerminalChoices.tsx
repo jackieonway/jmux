@@ -36,7 +36,7 @@ export function TerminalChoices({ mirrorRead, owned, t, go, close }: {
   return <Panel label={title} close={close} sheet>
     <div className="terminal-choices">
       <h2>{title}</h2>
-      <p className="sub">{t("专用终端可连接并输入，tmux 镜像仅供查看。", "Dedicated terminals allow input. tmux mirrors are read-only.")}</p>
+      <p className="sub">{t("专用终端可连接并输入，镜像仅供查看。", "Dedicated terminals allow input. Mirrors are read-only.")}</p>
       {owned && <button className="primary" onClick={() => go("new/codex-terminal")}>
         <Icon name="plus" size={16} />{t("新建独立 Codex 终端", "New standalone Codex terminal")}
       </button>}
@@ -45,7 +45,7 @@ export function TerminalChoices({ mirrorRead, owned, t, go, close }: {
       {mirrors.result?.unavailable && <small>{t("主机未提供 tmux", "tmux unavailable")}</small>}
       {loading && <small role="status">{t("正在查找终端…", "Looking for terminals…")}</small>}
       {!loading && !rows.length && (!mirrorRead || mirrors.result) && (!owned || dedicated.result) && <p>
-        {owned ? t("没有正在运行的终端。", "No running terminals.") : t("没有可用的 tmux 镜像，且未启用终端控制。", "No tmux mirrors. Terminal control is disabled.")}
+        {owned ? t("没有正在运行的终端。", "No running terminals.") : t("没有可用的镜像，且未启用终端控制。", "No mirrors. Terminal control is disabled.")}
       </p>}
       {rows.map(row => {
         const path = terminalPath(row, true);

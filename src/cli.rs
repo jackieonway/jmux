@@ -136,6 +136,8 @@ fn show_help() {
     println!("  setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录 [--workspace-roots JSON数组] [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
     #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
+    #[cfg(windows)]
+    println!("  mirror start codex|claude  新建本机终端并明确接入只读镜像\n  mirror list                查看接入标识\n  mirror remove <UUID>       撤销只读镜像并保留本机终端");
     println!("  doctor                     Check the local installation");
     println!("  pair                       Create a Passkey pairing code");
     println!("  devices list|revoke <id>   Manage paired devices");
@@ -727,6 +729,18 @@ pub async fn run(args: &[String]) -> i32 {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e}");
+                1
+            }
+        },
+        #[cfg(windows)]
+        "mirror" => match open_db().and_then(|db| {
+            crate::windows_mirror::command(&db, &parsed).map_err(|e| {
+                format!("无法管理只读镜像，请核对接入开关、账号、工作区、CLI 和控制台。{e}")
+            })
+        }) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
                 1
             }
         },

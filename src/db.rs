@@ -358,6 +358,29 @@ impl Db {
             .ok()
             == Some(1)
     }
+    #[cfg(windows)]
+    pub fn mirror_database(&self) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+    }
+
+    #[cfg(windows)]
+    pub fn remove_mirror(&self, user: i64, id: &str, registration: &str) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM app_config WHERE key=? AND value=?",
+                params![format!("mirror:{user}:{id}"), registration],
+            )
+            .ok()
+            == Some(1)
+    }
+
     pub fn set_config(&self, key: &str, value: &str) {
         let guard = self.conn.lock().unwrap();
         let _ = guard.execute(

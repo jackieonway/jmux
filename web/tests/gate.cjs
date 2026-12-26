@@ -95,6 +95,8 @@ const restartPty = process.argv.includes("--pty-restart");
 const unit = restartPty && process.argv.includes("--systemd")
   ? path.basename(home) + ".service" : null;
 async function main() {
+  const mirrors = process.argv.includes("--mirrors")
+    ? require("./mirrors.cjs")({home,opts,until}) : null;
   const shared = process.argv.includes("--shared")
     ? await require("./dual.cjs")({
         home,
@@ -332,6 +334,7 @@ async function main() {
     }),
   );
   assert(!leaked);
+  if (mirrors) return mirrors(page);
   if (shared) return shared(page);
   if (restartPty) {
     return require("./pty-restart.cjs")({

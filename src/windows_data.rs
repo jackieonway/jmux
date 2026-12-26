@@ -173,6 +173,21 @@ impl User {
 
 /// 代理 IPC 只给当前用户访问，不继承管理员组或其他本机用户的权限。
 pub fn private_pipe(name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    with_user_acl(|attrs| {
+        // SAFETY: 描述符由 with_user_acl 持有至管道创建完成。
+        unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .max_instances(1)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, attrs.cast())
+        }
+    })
+}
+
+pub(crate) fn with_user_acl<T>(
+    create: impl FnOnce(*mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     let sid = User::current()?.sid_text()?;
     let sddl: Vec<_> = format!("D:P(A;;GA;;;{sid})")
         .encode_utf16()
@@ -193,11 +208,7 @@ pub fn private_pipe(name: &str) -> io::Result<tokio::net::windows::named_pipe::N
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        tokio::net::windows::named_pipe::ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
-            .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name, (&raw mut attrs).cast())
+        create(&raw mut attrs)
     }
 }
 

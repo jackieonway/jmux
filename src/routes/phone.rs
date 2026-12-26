@@ -11,13 +11,17 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+#[cfg(not(windows))]
+use axum::http::Uri;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Map, Value};
 
 use crate::auth::require_auth;
 use crate::errors::AppError;
-use crate::routes::{parse_json_object, query_params, query_string};
+use crate::routes::parse_json_object;
+#[cfg(not(windows))]
+use crate::routes::{query_params, query_string};
 use crate::state::AppState;
 use crate::tmux::{
     allowed_model_values, assert_fresh_external_tmux_target, background_wait_count,
@@ -375,7 +379,9 @@ pub async fn archive_claude(
         return session_not_found().into_response();
     }
     #[cfg(windows)]
-    if kind != "dedicated" {
+    if (kind == "dedicated" && !crate::capabilities::Capability::Terminal.enabled())
+        || (kind == "session" && !crate::windows_mirror::enabled())
+    {
         return session_not_found().into_response();
     }
     let deleting = args.get("delete").and_then(Value::as_bool) == Some(true);
@@ -383,6 +389,22 @@ pub async fn archive_claude(
     static MANAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = MANAGE.lock().await;
     let key = format!("{}{id}", archive_prefix(user, kind));
+    #[cfg(windows)]
+    let key = if kind == "session" {
+        let Some(epoch) = args
+            .get("generation")
+            .and_then(|g| g["epoch"].as_str())
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+        else {
+            return session_not_found().into_response();
+        };
+        if id.parse::<uuid::Uuid>().is_err() {
+            return session_not_found().into_response();
+        }
+        format!("{key}:{epoch}")
+    } else {
+        key
+    };
     let previous = state
         .db
         .get_config(&key)
@@ -395,6 +417,9 @@ pub async fn archive_claude(
         stored
     } else {
         match kind {
+            #[cfg(windows)]
+            "session" => crate::windows_mirror::row(&state.db, user, id),
+            #[cfg(not(windows))]
             "session" => match scan_host_sessions(Some(id)).await {
                 Ok((_, mut map)) => map.remove(id).map(|v| v.summary),
                 Err(e) => return e.into_response(),
@@ -449,6 +474,25 @@ pub async fn archive_claude(
     json_response(StatusCode::OK, &json!({"archived":archived}))
 }
 
+#[cfg(windows)]
+pub async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let user = match require_auth(&state, &headers) {
+        Ok(s) => s.user.id,
+        Err(r) => return r,
+    };
+    let Ok(mut sessions) = crate::windows_mirror::list(&state.db, user) else {
+        return discovery_unavailable().into_response();
+    };
+    if let Err(e) = mark_archived(&state, user, "session", &mut sessions) {
+        return e.into_response();
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({"discovery":"ok","sessions":sessions,"serverTime":iso_from_ms(now_ms())}),
+    )
+}
+
+#[cfg(not(windows))]
 pub async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let session = match require_auth(&state, &headers) {
         Ok(s) => s,
@@ -487,6 +531,26 @@ pub async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMa
     )
 }
 
+#[cfg(windows)]
+pub async fn session_detail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let user = match require_auth(&state, &headers) {
+        Ok(s) => s.user.id,
+        Err(r) => return r,
+    };
+    let Some(row) = crate::windows_mirror::row(&state.db, user, &id) else {
+        return session_not_found().into_response();
+    };
+    json_response(
+        StatusCode::OK,
+        &json!({"session":row,"messages":[],"hasMore":false,"cursorLost":false,"total":0}),
+    )
+}
+
+#[cfg(not(windows))]
 pub async fn session_detail(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
