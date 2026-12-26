@@ -19,7 +19,7 @@ await run(
     });
     p.setDefaultTimeout(4000);
     await p.goto(base + "/#/list");
-    const cards = p.locator(".swipe"),
+    const cards = p.locator(".terminal-session"),
       first = cards.first();
     await first.waitFor();
     assert.equal(await cards.count(), 4);
@@ -62,17 +62,19 @@ await run(
       await p.waitForTimeout(380);
     };
     await gesture(0, -90, 6);
-    await first.locator(".action").waitFor();
-    await gesture(1, -80, 5);
-    assert.equal(await p.locator(".action").count(), 1);
-    await cards.nth(1).locator(".action").waitFor();
+    const modal = p.getByRole("dialog", { name: "会话操作" });
+    await modal.waitFor();
+    const rect = await first.boundingBox();
+    assert(rect && rect.x < 26 && rect.width > 340, "操作层不得挤压终端卡片");
+    await p.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
     await gesture(1, -5, 110);
-    assert.equal(await p.locator(".action").count(), 0);
     assert(count >= 2);
-    await first.locator(".more").click();
-    await first.locator(".enter").click();
+    const more = first.getByRole("button", {name:"更多操作"});
+    await more.click();
+    await modal.getByRole("button", {name:"关闭"}).click();
+    assert(await more.evaluate(el => el === document.activeElement));
     assert(p.url().endsWith("#/list"));
-    assert.equal(await p.locator(".action").count(), 0);
     assert.equal(await p.getByText(/结束|写入/).count(), 0);
     failed = true;
     await p.locator(".scope button").click();

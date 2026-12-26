@@ -45,25 +45,26 @@ await run(
     assert(!frames.some((f) => ["rename", "close"].includes(f)));
     await p.goto(base + "/#/new");
     await p.getByLabel("名称").fill("test");
-    const cwd = p.getByLabel("工作目录");
-    const parent = btn("上一级");
-    const option = (path) => p.locator(`datalist option[value="${path}"]`)
-      .waitFor({ state: "attached" });
-    await option("/home/demo/project");
-    assert.equal(await cwd.inputValue(), "/home/demo");
+    const cwd = btn("选择目录");
+    await p.getByText("/home/demo",{exact:true}).waitFor();
+    assert.equal(await btn("详情").count(), 0);
+    await cwd.click();
+    const parent = btn("上一级"), pathInput = p.getByLabel("目录路径");
+    await btn("project").waitFor();
     await parent.click();
-    assert.equal(await cwd.inputValue(), "/home");
+    assert.equal(await pathInput.inputValue(), "/home");
     await parent.click();
-    assert.equal(await cwd.inputValue(), "/");
+    assert.equal(await pathInput.inputValue(), "/");
     assert(await parent.isDisabled());
-    await option("/srv");
-    await btn("srv/").click();
-    assert.equal(await cwd.inputValue(), "/srv");
+    await btn("srv").click();
+    assert.equal(await pathInput.inputValue(), "/srv");
     await btn("主目录").click();
-    assert.equal(await cwd.inputValue(), "/home/demo");
-    await cwd.fill("~/p");
-    await option("/home/demo/project");
-    await cwd.fill("/srv/手动 目录");
+    assert.equal(await pathInput.inputValue(), "/home/demo");
+    await p.getByLabel("搜索子目录").fill("proj");
+    await btn("project").waitFor();
+    await pathInput.fill("/srv/手动 目录");
+    await btn("使用此目录").click();
+    await p.getByText("/srv/手动 目录",{exact:true}).waitFor();
     await btn("创建专用会话").click();
     const request = p.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/dedicated"));
     await btn("确认创建").click();
@@ -90,6 +91,7 @@ await run(
       const prefix = new URL(req.url, "http://localhost").searchParams.get("prefix");
       const suggestions = {
         "~": ["/home/demo/project"],
+        "/home/demo": ["/home/demo/project"],
         "~/p": ["/home/demo/project"],
         "/home": ["/home/demo"],
         "/": ["/home", "/srv"],

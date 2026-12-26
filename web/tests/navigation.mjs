@@ -32,8 +32,14 @@ await run(async ({ browser, base, state }) => {
   }
   await nav.nth(2).click();
   await nav.nth(3).click();
+  await p.setViewportSize({width:320,height:780});
+  for (const row of await p.locator(".settings-choice").all()) {
+    const [label, control, line] = await row.evaluate(el => [el.firstElementChild.getBoundingClientRect().toJSON(),el.lastElementChild.getBoundingClientRect().toJSON(),el.getBoundingClientRect().toJSON()]);
+    assert(control.width >= 108 && control.left >= label.right + 8 && control.right <= line.right + 1);
+    assert(Math.abs(label.y + label.height / 2 - (control.y + control.height / 2)) < 2);
+  }
   const count = state.requests.length;
-  await p.locator("select").selectOption("dark");
+  await p.getByLabel("主题", {exact:true}).selectOption("dark");
   assert.equal(state.requests.length, count);
   await p.setViewportSize({ width: 844, height: 390 });
   for (const [i, q] of ["alpha", "beta"].entries()) {
@@ -50,10 +56,8 @@ await run(async ({ browser, base, state }) => {
   }
   await nav.first().click();
   await p.locator(".list .primary").click();
-  await p.locator(".compact button").last().click();
-  await p.locator("dialog").waitFor();
-  await p.goBack();
-  await p.locator("dialog").waitFor({ state: "hidden" });
+  assert(await p.getByRole("button", {name:"选择目录"}).isDisabled());
+  assert.equal(await p.getByRole("button", {name:"详情"}).count(),0);
   await p.locator("[data-route=new]").waitFor();
   await p.locator(".compact button").first().click();
   await p.locator("[data-route=list]").waitFor();

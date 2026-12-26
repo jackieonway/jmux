@@ -91,6 +91,9 @@ function cleanupFixtureBrokers() {
   for (const pid of [...found].sort((a,b) => b-a)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
 }
 let browser;
+const restartPty = process.argv.includes("--pty-restart");
+const unit = restartPty && process.argv.includes("--systemd")
+  ? path.basename(home) + ".service" : null;
 async function main() {
   const shared = process.argv.includes("--shared")
     ? await require("./dual.cjs")({
@@ -103,7 +106,9 @@ async function main() {
         until,
       })
     : null;
-  const claudeChat = process.argv.includes("--claude-chat")
+  const claudeChat = process.argv.includes("--claude-questions")
+    ? await require("./claude-questions.cjs")({ home, env, listen, until })
+    : process.argv.includes("--claude-chat")
     ? await require("./claude-chat.cjs")({ home, env, listen, until })
     : null;
   const claude = process.argv.includes("--claude")
@@ -188,7 +193,7 @@ async function main() {
     RP_ID: "jmux.test",
     ...(shared
       ? { JMUX_TASK_WRITE: "1", JMUX_UPLOAD: "1", JMUX_APPROVAL: "1", JMUX_TERMINAL_WRITE: "1" }
-      : pty || claude || claudeChat
+      : pty || restartPty || claude || claudeChat
         ? { JMUX_TERMINAL_WRITE: "1", ...(claudeChat ? { JMUX_UPLOAD: "1" } : {}) }
         : settings
           ? { JMUX_PREFERENCES: "1" }
@@ -198,10 +203,24 @@ async function main() {
   const code = execFileSync(bin, ["pair"], opts)
     .toString()
     .match(/Pairing code: (\S+)/)[1];
-  env.PATH = home;
-  const service = start(bin, ["start"]);
+  // Simulate a systemd PATH that cannot resolve the fixture CLI without JMux.
+  if (claudeChat) {
+    env.PATH = path.join(home, 'no-cli-here');
+    env.JMUX_DISCOVERED_CLI_PATH = path.join(home, 'old-cli');
+    env.JMUX_CLI_PATH = home;
+  } else env.PATH = home;
+  if (unit) {
+    execFileSync("systemd-run", [
+      "--user", "--quiet", "--collect", "--unit=" + unit,
+      "--working-directory=" + home, "/usr/bin/env", "-i",
+      "XDG_RUNTIME_DIR=" + process.env.XDG_RUNTIME_DIR,
+      ...Object.entries(env).map(([key, value]) => key + "=" + value),
+      bin, "start",
+    ]);
+  }
+  const service = unit ? null : start(bin, ["start"]);
   let serviceLeak = false;
-  for (const stream of [service.stdout, service.stderr]) {
+  for (const stream of service ? [service.stdout, service.stderr] : []) {
     let tail = "";
     stream.on("data", (chunk) => {
       const text = tail + chunk;
@@ -285,11 +304,12 @@ async function main() {
   await page.locator("h1").click();
   await page.waitForTimeout(200);
   await page.evaluate(() => document.fonts.ready);
-  const shot = await page.screenshot();
+  const masked = () => page.screenshot({animations:"disabled",caret:"hide"});
+  const shot = await masked();
   await page.fill("#pair-code", "a".repeat(code.length));
   await page.locator("h1").click();
   await page.waitForTimeout(200);
-  assert(shot.equals(await page.screenshot()));
+  assert(shot.equals(await masked()));
   await page.fill("#pair-code", code);
   await page.click("#pair-go");
   await page.locator("nav").waitFor();
@@ -311,6 +331,24 @@ async function main() {
   );
   assert(!leaked);
   if (shared) return shared(page);
+  if (restartPty) {
+    return require("./pty-restart.cjs")({
+      page, home, until, unit,
+      async restart() {
+        if (unit) execFileSync("systemctl", ["--user", "restart", unit]);
+        else {
+          service.kill("SIGKILL");
+          await once(service, "exit");
+          start(bin, ["start"]);
+        }
+        await until(() =>
+          fetch("http://127.0.0.1:" + port + "/health")
+            .then((r) => r.ok)
+            .catch(() => false),
+        );
+      },
+    });
+  }
   if (pty) return pty(page);
   if (claudeChat) return claudeChat(page);
   if (claude) return claude(page);
@@ -422,6 +460,9 @@ main()
         child.kill();
         await once(child, "exit");
       }
+    if (unit) {
+      try { execFileSync("systemctl", ["--user", "stop", unit]); } catch {}
+    }
     cleanupFixtureBrokers();
     fs.rmSync(home, { recursive: true });
   });

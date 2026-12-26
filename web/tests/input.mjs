@@ -89,20 +89,32 @@ await run(
     await p.getByText("示例文件内容").waitFor();
     await button("插入引用").click();
     await p.locator("dialog").waitFor({ state: "hidden" });
-    assert((await p.inputValue("#msg")).includes("@/demo/next.txt"));
-    await button("模型与技能").click();
-    await p.locator("select").first().selectOption("m1");
-    await p.locator("select").last().selectOption("high");
+    assert((await p.inputValue("#msg")).includes("@next.txt"));
+    await button("技能与命令").click();
+    const palette = p.getByRole("region", {name:"技能与命令"});
+    await palette.getByRole("button", {name:/内置命令/}).click();
+    await palette.getByRole("searchbox").fill("compact");
+    assert.equal(await palette.locator(".palette-row").count(),1);
+    await palette.getByRole("button", {name:"关闭"}).click();
+    await p.locator(".model-summary").click();
+    const models = p.getByRole("region", {name:"选择模型"});
+    assert.equal(await p.locator(".option-tabs").count(),0);
+    await models.getByRole("button", {name:/m1/}).click();
+    await models.getByRole("button", {name:"Ultra"}).click();
+    await models.getByRole("button", {name:"关闭"}).click();
     const writesBeforeCommands = state.writes.length;
-    await button("命令").click();
-    await p.getByText("压缩当前对话历史，减少上下文占用。").waitFor();
+    await button("技能与命令").click();
+    await palette.getByRole("button", {name:/内置命令/}).click();
+    await palette.getByRole("button", {name:/compact/}).click();
+    await p.getByRole("dialog", {name:"内置命令"}).getByText("压缩当前对话历史，减少上下文占用。").waitFor();
+    assert.equal(await p.locator(".option-tabs").count(),0);
     assert.equal(state.writes.length, writesBeforeCommands);
-    await button("技能").click();
-    const c = p.getByRole("checkbox");
-    for (const i of [3, 1, 5, 0, 2, 4, 6, 7]) await c.nth(i).check();
-    assert(await c.nth(8).isDisabled());
-    await button("关闭").click();
-    await p.locator("dialog").waitFor({ state: "hidden" });
+    await p.getByRole("dialog").getByRole("button", {name:"关闭"}).click();
+    await palette.getByRole("button", {name:/技能/}).click();
+    const skills = palette.locator(".palette-row");
+    for (const i of [3, 1, 5, 0, 2, 4, 6, 7]) await skills.nth(i).click();
+    assert(await skills.nth(8).isDisabled());
+    await palette.getByRole("button", {name:"关闭"}).click();
     const input = p.getByLabel("添加文件");
     const png = await p.evaluate(
       () => document.createElement("canvas").toDataURL().split(",")[1],
@@ -138,20 +150,21 @@ await run(
     await p.click("#send");
     await p.locator("footer [role=alert]").waitFor();
     assert.equal(data.model, "m1");
-    assert.equal(data.effort, "high");
+    assert.equal(data.effort, "ultra");
     assert.deepEqual(data.skillIds, ["3", "1", "5", "0", "2", "4", "6", "7"]);
     assert.equal(data.images.length, 1);
     assert.equal(data.attachments[0].name, "notes.txt");
     assert.equal(Buffer.from(data.attachments[0].data, "base64").toString(), "hello");
-    assert.equal(await p.inputValue("#msg"), data.text);
+    assert.equal(data.text, (await p.inputValue("#msg")).replace("@next.txt","@/demo/next.txt"));
     await go("two");
     assert.equal(await p.inputValue("#msg"), "");
     assert.equal(await p.locator(".selection button").count(), 0);
     assert(!(await p.evaluate(() => window.urls.size)));
-    await button("模型与技能").click();
-    assert(await p.locator("select").first().isDisabled());
+    await p.locator(".model-summary").click();
+    await p.getByText(/可预先选择下一轮/).waitFor();
+    assert(await p.getByRole("region", {name:"选择模型"}).getByRole("button", {name:/m1/}).isEnabled());
     await p.keyboard.press("Escape");
-    await p.locator("dialog").waitFor({ state: "hidden" });
+    await p.getByRole("region", {name:"选择模型"}).waitFor({state:"hidden"});
     for (const height of [400, 844]) {
       await p.setViewportSize({ width: 390, height });
       assert((await p.locator("#send").boundingBox()).y + 44 <= height);
@@ -173,7 +186,7 @@ await run(
         skills: ids.map((id) => ({ name: "skill" + id, id, scope: "user" })),
       };
     if (path.endsWith("models"))
-      return { models: [{ model: "m1", efforts: ["high"] }] };
+      return { models: [{ model: "m1", efforts: ["high", "ultra"] }] };
     if (path.endsWith("/release")) return {};
     if (path.endsWith("/file")) return {path:"next.txt", content:"示例文件内容"};
     if (path.endsWith("/files") || path.endsWith("/messages")) {

@@ -7,6 +7,7 @@ const choice = {
   description: "test",
 };
 const options = [{ label: "A" }, { label: "B" }];
+let asyncQuestion, asyncReply;
 let prompts = [choice],
   revision = 0,
   ws,
@@ -103,6 +104,28 @@ await run(
     await update([], "task.turn.started");
     await gone();
     await page.fill("#msg", "未发送的草稿");
+    asyncQuestion = {
+      token: "async:turn:item", kind: "questions",
+      questions: [{ id: "0", question: "选一个", options, isOther: true },
+                  { id: "1", question: "补充说明", isOther: true }],
+    };
+    await update([], "task.item.completed");
+    await page.locator("dialog:modal").waitFor();
+    await page.getByRole("radio").last().check();
+    await page.getByRole("textbox", { name: "补充说明" }).fill("中文回答");
+    await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith("/messages")),
+      button("提交回答").click(),
+    ]);
+    assert.equal(asyncReply.expectedTurnId, turn);
+    assert.deepEqual(JSON.parse(asyncReply.text.split("\n")[1]), [
+      {question:"选一个",answer:"B"},{question:"补充说明",answer:"中文回答"},
+    ]);
+    asyncQuestion = undefined;
+    await update([], "task.item.completed");
+    await gone();
+    assert.equal(await page.inputValue("#msg"), "未发送的草稿");
+    console.log("异步提问弹出、选项和自定义输入、保留草稿通过");
     await update([choice]);
     await open();
     bootId = "restarted";
@@ -150,7 +173,7 @@ await run(
         assetRevision: state.revision,
         bootId: "demo",
         protocolVersion: 2,
-        capabilities: { approval: true },
+        capabilities: { approval: true, taskWrite: true },
       };
     if (path.endsWith("/one")) {
       if (!auth) {
@@ -163,7 +186,8 @@ await run(
         attachment: "bound",
         prompts,
         messages: [],
-        actions: [],
+        asyncQuestion,
+        actions: ["send"],
         activeTurnId: turn,
         lastStoredTurnId: turn,
         status: "active",
@@ -180,6 +204,15 @@ await run(
         },
         messages: [],
       };
+    if (path.endsWith("/messages")) {
+      let body = "";
+      req.on("data", x => (body += x));
+      req.on("end", () => {
+        asyncReply = JSON.parse(body);
+        res.writeHead(204).end();
+      });
+      return false;
+    }
     if (path.includes("/prompts/")) {
       let body = "";
       req.on("data", (x) => (body += x));

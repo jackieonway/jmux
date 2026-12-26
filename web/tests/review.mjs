@@ -199,8 +199,8 @@ async function capture(browser, u, theme, bad, demo = false) {
       }
     }
     if (u === "U03") {
-      await page.locator(".swipe").last().waitFor();
-      assert.equal(await page.locator(".swipe").count(), 3);
+      await page.locator(".terminal-session").last().waitFor();
+      assert.equal(await page.locator(".terminal-session").count(), 3);
       if (demo) {
         await pause(700);
         await page.fill("input", "构建");
@@ -210,27 +210,16 @@ async function capture(browser, u, theme, bad, demo = false) {
         await pause(700);
         await page.locator(".chips button").first().click();
         await pause(500);
-        const cdp = await page.context().newCDPSession(page);
-        for (const x of [270, 240, 200, 150, 90]) {
-          await cdp.send("Input.dispatchTouchEvent", {
-            type: x === 270 ? "touchStart" : "touchMove",
-            touchPoints: [{ x, y: 261 }],
-          });
-          await pause(55);
-        }
-        await cdp.send("Input.dispatchTouchEvent", {
-          type: "touchEnd",
-          touchPoints: [],
-        });
-        await page.locator(".action").waitFor();
+        await page.getByRole("button", {name:"更多操作"}).first().click();
+        await page.getByRole("dialog", {name:"会话操作"}).waitFor();
         await pause(800);
-        await page.locator(".enter").first().click();
+        await page.getByRole("dialog", {name:"会话操作"}).getByRole("button", {name:"关闭"}).click();
       }
       if (bad || demo) {
         failure = true;
         await page.locator(".scope button").click();
         await page.locator("[role=alert]").waitFor();
-        assert.equal(await page.locator(".swipe").count(), 3);
+        assert.equal(await page.locator(".terminal-session").count(), 3);
         if (demo) {
           await pause(900);
           failure = false;
@@ -307,12 +296,12 @@ async function capture(browser, u, theme, bad, demo = false) {
         const q = (s) => rect(document.querySelector(s));
         return {
           header: q("header"),
-          card: q(".host,.swipe,.task-card"),
+          card: q(".host,.terminal-session,.task-card"),
           nav: q("nav"),
           icon: q("nav svg"),
           bubble: q(".mine"),
           composer: q(".composer"),
-          next: rect(document.querySelectorAll(".swipe,.task-card")[1]),
+          next: rect(document.querySelectorAll(".terminal-session,.task-card")[1]),
         };
       });
       await page.screenshot({

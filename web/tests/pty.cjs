@@ -46,7 +46,15 @@ open('done','w').close()
       await page.goto(new URL("/#/new", page.url()).href);
       await page.getByRole("button", { name: /Claude/ }).click();
       await page.getByLabel("名称").fill("test");
-      await page.getByLabel("工作目录").fill("/");
+      const selectDir = async (path) => {
+        await btn(page, "选择目录").click();
+        await page.getByLabel("目录路径").fill(path);
+        await btn(page, "使用此目录").click();
+      };
+      const removed = home + "/removed";
+      fs.mkdirSync(removed);
+      await selectDir(removed);
+      fs.rmdirSync(removed);
       await btn(page, "创建专用会话").click();
       await page.keyboard.press("Escape");
       await page.locator("dialog").waitFor({ state: "hidden" });
@@ -56,13 +64,13 @@ open('done','w').close()
       await page.getByText(/创建被拒绝/).waitFor();
       assert.equal(posts, 1);
       assert.equal((await sessions()).length, 0);
-      await page.getByLabel("工作目录").fill("~");
+      await selectDir(home);
       await btn(page, "创建专用会话").click();
       await btn(page, "确认创建").evaluate((b) => {
         b.click();
         b.click();
       });
-      await btn(page, "终端").click();
+      await btn(page, "打开终端").click();
       await btn(page, "连接").waitFor();
       assert.equal(posts, 2);
       const rows = await sessions();
@@ -86,7 +94,7 @@ open('done','w').close()
       const rival = await page.context().newPage();
       rival.setDefaultTimeout(5000);
       await rival.goto(page.url());
-      await btn(rival, "终端").click();
+      await btn(rival, "打开终端").click();
       await btn(rival, "连接").click();
       await rival.getByText(/已断开或占用/).waitFor();
       assert.equal(await rival.locator(".keys").count(), 0);
@@ -128,6 +136,7 @@ open('done','w').close()
       await page.goto(new URL("/#/new", page.url()).href);
       await page.getByRole("button", { name: /Claude/ }).click();
       await page.getByLabel("名称").fill("fulltest");
+      await selectDir(home);
       await page.getByLabel("权限").selectOption("full");
       await page.getByLabel("思考强度").selectOption("high");
       await btn(page, "创建专用会话").click();
@@ -135,7 +144,7 @@ open('done','w').close()
       await btn(page, "确认创建").click();
       await until(() => get("args")?.includes("dangerously-skip-permissions"));
       assert.match(get("args"), /'--effort', 'high'/);
-      await btn(page, "终端").click();
+      await btn(page, "打开终端").click();
       await btn(page, "连接").waitFor();
       await btn(page, "连接").click();
       await btn(page, "结束").click();

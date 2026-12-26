@@ -4,6 +4,7 @@ import { run } from './server.mjs';
 const cwd = '/home/demo/' + 'workspace/'.repeat(8) + 'app';
 const pane = { id: 'pane', provider: 'codex', title: '桌面窗口', projectPath: cwd,
   generation: { pid: 42, startedAtMs: 123 }, tmux: { paneId: '%4' }, transcript: 'unavailable' };
+const bound = { id:'matched', provider:'codex', title:'会话绑定终端', cwd, codexThreadId:'task' };
 const owned = { id: 'owned', provider: 'codex', title: '移动端进程', cwd };
 let state = 'both', creation;
 await run(async ({ browser, base }) => {
@@ -25,6 +26,8 @@ await run(async ({ browser, base }) => {
     await btn('打开终端').tap();
   };
   await p.goto(base + '/#/list');
+  await p.getByText('移动端进程', {exact:true}).waitFor();
+  assert.equal(await p.getByText('会话绑定终端', {exact:true}).count(), 0);
   await btn(/桌面窗口/).tap();
   await p.locator('.terminal-pane').getByText(/已连接/).waitFor();
   assert.equal(await btn(/^对话$/).count(), 0);
@@ -84,7 +87,7 @@ await run(async ({ browser, base }) => {
       });
       return false;
     }
-    return { sessions: state === 'empty' ? [] : [owned] };
+    return { sessions: state === 'empty' ? [] : [owned, bound] };
   }
   if (path.endsWith('/release')) return {};
 });

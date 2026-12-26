@@ -24,6 +24,7 @@ module.exports = async ({
   let count = 0,
     hold = false,
     ws;
+  let questionAnswer;
   const modelPort = await listen(
     http.createServer(async (req, res) => {
       let raw = "";
@@ -43,6 +44,22 @@ module.exports = async ({
         response: { id: "resp_" + n, status: "in_progress", output: [] },
       });
       await wait(250);
+      if (process.env.JMUX_QUESTION_TEST && n === 2) {
+        const item = {
+          type: "function_call", id:"fc_ask", call_id:"fixture_ask", name:"request_user_input",
+          arguments: JSON.stringify({questions:[{id:"color", header:"Color", question:"Choose a color", options:[
+            {label:"Blue", description:"Blue sky"}, {label:"Green",description:"Green tree"},
+          ]}]}),
+        };
+        send("response.output_item.added", {output_index:0,item});
+        send("response.output_item.done", {output_index:0,item});
+        send("response.completed",{response:{id:"resp_2",status:"completed",output:[item]}});
+        res.end();
+        return;
+      }
+      if (process.env.JMUX_QUESTION_TEST && n === 3) {
+        questionAnswer = JSON.parse(JSON.parse(raw).input.at(-1).output);
+      }
       if (process.env.JMUX_APPROVAL_TEST && n === 3) {
         const tools = JSON.parse(raw).tools.map((t) => t.name);
         const name = tools.includes("exec_command")
@@ -94,7 +111,7 @@ module.exports = async ({
     }),
   );
   const skill = home + "/.codex/skills/local-example";
-  if (process.env.JMUX_INPUT_TEST) {
+  if (process.env.JMUX_INPUT_TEST || process.env.JMUX_LAUNCH_TEST) {
     fs.mkdirSync(skill, { recursive: true });
     fs.writeFileSync(
       skill + "/SKILL.md",
@@ -118,6 +135,7 @@ module.exports = async ({
     "-c",
     "check_for_update_on_startup=false",
   ];
+  if (process.env.JMUX_QUESTION_TEST) cliArgs.push("-c","features.default_mode_request_user_input=true");
   async function launch() {
     const child = start("codex", cliArgs);
     child.stdout.resume();
@@ -183,7 +201,9 @@ module.exports = async ({
     fs.mkdirSync(home+"/my project/文件目录",{recursive:true});
     fs.writeFileSync(home+"/my project/文件目录/HelloWorld.rs","demo");
     const cli = require("node:child_process").execFileSync("which", ["codex"], opts).toString().trim();
-    fs.symlinkSync(cli, home + "/codex");
+    // JMux's PATH contains only the fixture HOME. The CLI is user-installed.
+    fs.mkdirSync(home + "/.local/bin", {recursive:true});
+    fs.symlinkSync(cli, home + "/.local/bin/codex");
     fs.symlinkSync(process.execPath, home + "/node");
     fs.symlinkSync("/usr/bin/tmux", home + "/tmux");
     opts.env.JMUX_TMUX_SOCKETS = JSON.stringify([{ path: home + "/test.sock" }]);
@@ -257,15 +277,15 @@ module.exports = async ({
         await page.locator('.terminal-pane [role=status]').filter({hasText: '已连接'}).waitFor();
         await page.waitForFunction(() => /codex|openai/i.test(document.querySelector('.xterm-rows')?.textContent || ''));
       };
-      tmux("new-session", "-d", "-s", "isolated", home + "/codex", "--sandbox", "read-only");
+      tmux("new-session", "-d", "-s", "isolated", home + "/.local/bin/codex", "--sandbox", "read-only");
       try {
         await live();
         await page.fill('#msg','@hlwrs');
         await page.getByRole('option',{name:/HelloWorld/}).click();
-        assert.equal(await page.inputValue('#msg'),`@${home}/my project/文件目录/HelloWorld.rs `);
+        assert.equal(await page.inputValue('#msg'),"@HelloWorld.rs ");
         await page.fill('#msg','@文目');
         await page.getByRole('option',{name:/文件目录/}).click();
-        assert.equal(await page.inputValue('#msg'),`@${home}/my project/文件目录 `);
+        assert.equal(await page.inputValue('#msg'),"@文件目录 ");
         await page.fill('#msg','');
         await open();
         await connected();
@@ -286,11 +306,23 @@ module.exports = async ({
         assert.equal(writes.length, 0);
         assert.equal(count, 1);
         await page.goto(new URL('/#/new',page.url()).href);
-        await btn('my project/').click();
-        await btn('文件目录/').click();
-        assert.equal(await page.getByLabel('工作目录').inputValue(),'~/my project/文件目录/');
+        await btn('选择目录').click();
+        await page.getByLabel('目录路径').fill(home);
+        await btn('my project').click();
+        await btn('文件目录').click();
+        assert.equal(await page.getByLabel('目录路径').inputValue(),home+'/my project/文件目录');
         await btn('上一级').click();
-        await btn('文件目录/').waitFor();
+        await btn('文件目录').waitFor();
+        await page.goto(new URL('/#/new/codex-terminal',page.url()).href);
+        await btn("选择目录").click();
+        await page.getByLabel("目录路径").fill(home);
+        await btn("使用此目录").click();
+        await btn("创建专用会话").click();
+        await btn("确认创建").click();
+        await connected();
+        assert.notEqual(await target.getAttribute("data-target"), id);
+        assert.equal(count, 1);
+        console.log('独立 Codex 终端从用户安装目录启动成功');
         console.log('目录选择与文件、目录模糊检索通过');
         console.log('真实 Codex 终端直达原线程并复用 PTY，未选中同目录镜像或发送输入');
       } finally { tmux('kill-server'); ws.close(); }
@@ -311,6 +343,85 @@ module.exports = async ({
         page.click(button),
       ]);
       assert.equal(r.status(), 204);
+    }
+    if (process.env.JMUX_LAUNCH_TEST) {
+      const button = name => page.getByRole("button", { name, exact: true });
+      const startForm = async () => {
+        await page.goto(new URL("/#/new", page.url()).href);
+        await button("选择目录").click();
+        await page.getByLabel("目录路径").fill(home);
+        await button("使用此目录").click();
+      };
+      const create = async () => {
+        await button("创建 Codex 任务").click();
+        const result = page.waitForResponse(r => r.url().endsWith("/dedicated") && r.request().method()==="POST");
+        await button("确认创建").click();
+        const res = await result;
+        assert.equal(res.status(), 201, await res.text());
+        const data=(await res.json()).data;
+        assert.equal(data.kind,"codex");
+        await page.locator('[data-route=codex-task]').waitFor();
+        await live();
+        return data.id;
+      };
+      try {
+        await startForm();
+        const blank = await create();
+        assert.equal(count,1);
+        const turns=await call("thread/read",{threadId:blank});
+        assert.equal(turns.thread.id,blank);
+        await page.fill("#msg","first-after-empty");
+        await post("#send","messages");
+        await message("fixture-reply-2");
+        console.log("空白任务未产生模型请求，首条消息成功");
+        await startForm();
+        await page.getByLabel("名称").fill("中文项目 甲");
+        const input=page.getByLabel("初始提示");
+        await input.fill("/");
+        await page.getByRole("option",{name:"/review"}).click();
+        assert.equal(await input.inputValue(),"/review ");
+        await input.fill("$local");
+        await page.getByRole("option",{name:/local-example/}).click();
+        await input.pressSequentially("@input");
+        await page.getByRole("option",{name:/input.txt/}).click();
+        assert.equal(await input.inputValue(),"$local-example @"+home+"/input.txt ");
+        const id=await create();
+        await message("fixture-reply-3");
+        const task=await call("thread/read",{threadId:id,includeTurns:true});
+        assert.equal(task.thread.name,"中文项目 甲");
+        const items=task.thread.turns[0].items;
+        assert(items.some(item=>item.type==="userMessage" && item.content.some(c=>c.type==="skill" && c.name==="local-example")));
+        console.log("中文名称、首轮技能、命令与文件引用通过");
+        await startForm();
+        await input.fill("/goal 检查测试项目");
+        const goalThread=await create();
+        const {goal}=await call("thread/goal/get",{threadId:goalThread});
+        assert.equal(goal.objective,"检查测试项目");
+        await call("thread/goal/clear",{threadId:goalThread});
+        console.log("新建时 /goal 设置了真实目标");
+      } finally {
+        ws.close();
+        // The isolated App Server can wait indefinitely for goal workers at shutdown.
+        if (cli.exitCode === null && cli.signalCode === null) {
+          cli.kill("SIGKILL");
+          await once(cli,"exit");
+        }
+      }
+      return;
+    }
+    if (process.env.JMUX_QUESTION_TEST) {
+      await page.fill("#msg", "fixture-question");
+      await post("#send", "messages");
+      try {
+        await page.getByRole("radio").last().check();
+        await page.getByRole("button",{name:"提交回答"}).click();
+        await message("fixture-reply-3");
+        assert.deepEqual(questionAnswer, {answers:{color:{answers:["Green"]}}});
+        console.log("App Server 提问、选择与提交通过");
+      } finally {
+        ws.close();
+      }
+      return;
     }
     if (saved) {
       const loaded = async () => (await call("thread/loaded/list", {})).data.includes(threadId);
@@ -449,7 +560,7 @@ module.exports = async ({
     await page.goto(new URL("/#/new", page.url()).href);
     await page.getByLabel("名称").fill("native_test");
     await page.getByLabel("初始提示").fill("native-start-fixture");
-    await page.getByRole("button", {name:"创建专用会话",exact:true}).click();
+    await page.getByRole("button", {name:"创建 Codex 任务",exact:true}).click();
     await page.getByRole("button", {name:"确认创建",exact:true}).click();
     await page.locator("[data-route=codex-task]").waitFor();
     const createdId = await page.locator("[data-route=codex-task]").getAttribute("data-target");
