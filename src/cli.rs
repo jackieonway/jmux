@@ -364,10 +364,52 @@ fn run_devices(parsed: &ParsedArgs) -> i32 {
     }
 }
 
+// Keep only the first executable directory per tool, not the whole login shell PATH.
+fn cli_dirs(path: &std::ffi::OsStr) -> String {
+    let mut tools = vec!["claude", "codex", "node", "tmux"];
+    let mut dirs = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let Some(name) = dir.to_str() else { continue };
+        if !dir.is_absolute()
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\\' | '%'))
+        {
+            continue;
+        }
+        let before = tools.len();
+        tools.retain(|tool| !crate::config::executable(&dir.join(tool)));
+        if before != tools.len() {
+            dirs.push(name.to_owned());
+        }
+        if tools.is_empty() {
+            break;
+        }
+    }
+    dirs.join(":")
+}
+
+#[cfg(unix)]
+#[test]
+fn install_only_records_executable_tool_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let bin = base.join("tools with spaces");
+    std::fs::create_dir_all(&bin).unwrap();
+    for file in [base.join("claude"), bin.join("claude")] {
+        std::fs::write(file, "test").unwrap();
+    }
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths([std::path::Path::new("."), &base, &bin, &bin]).unwrap();
+    assert_eq!(cli_dirs(&path), bin.to_str().unwrap());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 fn unit_contents(exec_path: &str) -> String {
+    let dirs = cli_dirs(&std::env::var_os("PATH").unwrap_or_default());
     format!(
         "[Unit]\nDescription=JMux server\nAfter=network.target\n\n\
-[Service]\nType=simple\nExecStart={exec_path} start\nRestart=on-failure\nRestartSec=3\n\n\
+[Service]\nType=simple\nEnvironment=\"JMUX_DISCOVERED_CLI_PATH={dirs}\"\nExecStart={exec_path} start\nRestart=on-failure\nRestartSec=3\n\n\
 [Install]\nWantedBy=default.target\n"
     )
 }

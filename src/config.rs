@@ -242,6 +242,40 @@ pub fn write_env_file(
     Ok(())
 }
 
+pub fn executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+pub fn configure_cli_path() {
+    let Some(extra) =
+        std::env::var_os("JMUX_CLI_PATH").or_else(|| std::env::var_os("JMUX_DISCOVERED_CLI_PATH"))
+    else {
+        return;
+    };
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = Vec::new();
+    for dir in std::env::split_paths(&extra).chain(std::env::split_paths(&inherited)) {
+        if dir.is_absolute() && !paths.contains(&dir) {
+            paths.push(dir);
+        }
+    }
+    if !paths.is_empty() {
+        if let Ok(path) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", path);
+        }
+    }
+}
+
 /// Loads the env file without overriding variables already present in the process.
 pub fn load_env_file() {
     let path = env_file_path();

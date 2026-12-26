@@ -769,17 +769,22 @@ pub async fn session_send(
     )
 }
 
+pub(super) async fn claude_catalog(state: &AppState) -> Option<Value> {
+    let _guard = state.claude_refresh.lock().await;
+    if state.claude_models.lock().unwrap().is_stale() {
+        let catalog = probe_claude_models().await?;
+        state.claude_models.lock().unwrap().store(catalog);
+    }
+    Some(state.claude_models.lock().unwrap().snapshot())
+}
+
 pub async fn claude_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    let stale = state.claude_models.lock().unwrap().is_stale();
-    if stale {
-        if let Some(catalog) = probe_claude_models().await {
-            state.claude_models.lock().unwrap().store(catalog);
-        }
-    }
-    let snapshot = state.claude_models.lock().unwrap().snapshot();
+    let Some(snapshot) = claude_catalog(&state).await else {
+        return AppError::bare(503, "Claude model list unavailable").into_response();
+    };
     json_response(StatusCode::OK, &snapshot)
 }
 
@@ -801,13 +806,9 @@ pub async fn session_model(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let stale = state.claude_models.lock().unwrap().is_stale();
-    if stale {
-        if let Some(catalog) = probe_claude_models().await {
-            state.claude_models.lock().unwrap().store(catalog);
-        }
-    }
-    let catalog = state.claude_models.lock().unwrap().snapshot();
+    let Some(catalog) = claude_catalog(&state).await else {
+        return AppError::bare(503, "Claude model list unavailable").into_response();
+    };
     let allowed = allowed_model_values(&catalog);
     if !is_claude_model_value(&raw_model) || !allowed.contains(&raw_model) {
         return AppError::new(400, "INVALID_MODEL", "Unsupported Claude model.").into_response();

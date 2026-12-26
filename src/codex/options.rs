@@ -47,6 +47,52 @@ fn resolve(ids: &[Value], entries: &[Value]) -> Result<Vec<Value>, AppError> {
         })
         .collect()
 }
+#[tokio::test]
+async fn model_catalog_follows_pages_and_keeps_efforts() {
+    let rows=model_catalog(|q|async move {
+        assert_eq!(q["includeHidden"],false);
+        if q["cursor"].is_null(){Ok(json!({"data":[{"model":"one"},{"model":"hidden","hidden":true}],"nextCursor":"second"}))}
+        else {assert_eq!(q["cursor"],"second"); Ok(json!({"data":[{"model":"team/two","description":"test","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}]}))}
+    }).await.expect("two pages");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["model"], "team/two");
+    assert_eq!(rows[1]["efforts"], json!(["ultra"]));
+    assert_eq!(rows[1]["description"], "test");
+}
+
+async fn model_catalog<F, Fut>(mut fetch: F) -> Result<Vec<Value>, AppError>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, AppError>>,
+{
+    let mut list = vec![];
+    let mut cursor = Value::Null;
+    for _ in 0..16 {
+        let page = fetch(json!({"includeHidden":false,"limit":100,"cursor":cursor})).await?;
+        for m in page["data"].as_array().ok_or_else(stale)? {
+            if m["hidden"] != true && m["model"].is_string() {
+                let efforts: Vec<_> = m["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e["reasoningEffort"].as_str())
+                    .collect();
+                list.push(json!({"model":m["model"],"efforts":efforts,"default":m["isDefault"],"defaultEffort":m["defaultReasoningEffort"],"description":m["description"]}))
+            }
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            return Ok(list);
+        }
+    }
+    Err(stale())
+}
+
+impl super::CodexTasks {
+    pub async fn models(&self) -> Result<Vec<Value>, AppError> {
+        model_catalog(|params| self.rpc("model/list", params)).await
+    }
+}
 impl Runtime {
     async fn skills(&self, thread: &Value, reload: bool) -> Result<Vec<Value>, AppError> {
         let cwd = thread["cwd"].as_str().ok_or_else(stale)?;
@@ -58,32 +104,7 @@ impl Runtime {
         )
     }
     async fn models(&self) -> Result<Vec<Value>, AppError> {
-        let mut list = vec![];
-        let mut cursor = Value::Null;
-        for _ in 0..16 {
-            let page = self
-                .call(
-                    "model/list",
-                    json!({"includeHidden":false,"limit":100,"cursor":cursor}),
-                )
-                .await?;
-            for m in page["data"].as_array().ok_or_else(stale)? {
-                if m["hidden"] != true && m["model"].is_string() {
-                    let efforts: Vec<_> = m["supportedReasoningEfforts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| e["reasoningEffort"].as_str())
-                        .collect();
-                    list.push(json!({"model":m["model"],"efforts":efforts,"default":m["isDefault"],"defaultEffort":m["defaultReasoningEffort"],"description":m["description"]}))
-                }
-            }
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                return Ok(list);
-            }
-        }
-        Err(stale())
+        model_catalog(|params| self.call("model/list", params)).await
     }
     pub async fn goal(&self) -> Result<Value, AppError> {
         self.dispatch("thread/goal/get", json!({"threadId":self.thread}), None)

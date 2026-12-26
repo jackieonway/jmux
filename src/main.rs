@@ -76,6 +76,7 @@ async fn main() {
         return;
     }
 
+    config::configure_cli_path();
     if let Err(problems) = config::require_production_config() {
         config::print_config_problems(&problems);
         std::process::exit(1);

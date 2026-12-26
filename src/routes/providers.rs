@@ -303,18 +303,8 @@ pub async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match state
-        .codex
-        .rpc("model/list", json!({"includeHidden":false,"limit":100}))
-        .await
-    {
-        Ok(result) => {
-            let models: Vec<_> = result["data"].as_array().into_iter().flatten()
-                .filter(|m| m["hidden"] != true && m["model"].is_string())
-                .map(|m| json!({"model":m["model"],"default":m["isDefault"],"defaultEffort":m["defaultReasoningEffort"],"efforts":m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e|e["reasoningEffort"].as_str()).collect::<Vec<_>>() }))
-                .collect();
-            json_response(StatusCode::OK, &json!({"models":models}))
-        }
+    match state.codex.models().await {
+        Ok(models) => json_response(StatusCode::OK, &json!({"models":models})),
         Err(e) => e.into_response(),
     }
 }
@@ -382,24 +372,52 @@ pub async fn spawn_external(
     else {
         return AppError::bare(400, "Invalid startup options").into_response();
     };
-    if model.len() > 100
-        || model.starts_with('-')
-        || !model
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
-    {
+    if !model.is_empty() && !crate::tmux::is_claude_model_value(model) {
         return AppError::bare(400, "Invalid model").into_response();
     }
     if full_access != (permission == "full") {
         return AppError::bare(400, "Invalid permission").into_response();
     }
     let effort = body_obj.get("effort").map_or(Some(""), |v| v.as_str());
-    let Some(effort @ ("" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) = effort
+    let Some(effort @ ("" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")) =
+        effort
     else {
         return AppError::bare(400, "Invalid effort").into_response();
     };
     if cli == "codex" && effort == "max" || cli == "claude" && effort == "minimal" {
         return AppError::bare(400, "Invalid effort").into_response();
+    }
+    if effort == "ultra" {
+        let supported = if cli == "codex" {
+            state
+                .codex
+                .models()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|m| {
+                    (m["model"] == model || (model.is_empty() && m["default"] == true))
+                        && m["efforts"]
+                            .as_array()
+                            .is_some_and(|a| a.contains(&json!("ultra")))
+                })
+        } else {
+            super::phone::claude_catalog(&state)
+                .await
+                .unwrap_or_default()["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    (m["value"] == model || (model.is_empty() && m["value"] == "default"))
+                        && m["efforts"]
+                            .as_array()
+                            .is_some_and(|a| a.contains(&json!("ultra")))
+                })
+        };
+        if !supported {
+            return AppError::bare(400, "Unsupported Ultra effort").into_response();
+        }
     }
     let mut prompt: Option<String> = None;
     if let Some(raw) = body_obj.get("prompt") {

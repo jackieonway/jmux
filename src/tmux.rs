@@ -24,7 +24,6 @@ pub const MAX_RAW_TEXT: usize = 4000;
 pub const MAX_RAW_KEYS: usize = 32;
 pub const DEFAULT_PANE_ALIAS_OPTION: &str = "@jmux_alias";
 pub const PANE_TAG_OPTIONS: [&str; 2] = ["@jmux_cli_kind", "@jmux_full_access"];
-pub const FALLBACK_MODEL_ALIASES: [&str; 5] = ["default", "sonnet", "opus", "haiku", "opusplan"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -2166,7 +2165,7 @@ impl ClaudeModelCache {
         let guard = self.inner.lock().unwrap();
         match &guard.catalog {
             None => true,
-            Some(_) => now_ms() - guard.fetched_at_ms > 24 * 60 * 60 * 1000,
+            Some(_) => now_ms() - guard.fetched_at_ms > 5 * 60 * 1000,
         }
     }
 
@@ -2219,11 +2218,24 @@ pub fn allowed_model_values(catalog: &Value) -> HashSet<String> {
             })
             .unwrap_or_default()
     } else {
-        FALLBACK_MODEL_ALIASES
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+        HashSet::new()
     }
+}
+
+#[test]
+fn model_identifiers_and_expiry() {
+    for model in ["team/model-v1:fast", "sonnet[1m]", "provider:model"] {
+        assert!(is_claude_model_value(model));
+    }
+    for model in ["-x", "a//b", "a/../b", "/model", "a b", "a\nb", "a;cmd"] {
+        assert!(!is_claude_model_value(model));
+    }
+    let cache = ClaudeModelCache::default();
+    assert!(allowed_model_values(&cache.snapshot()).is_empty());
+    cache.store(json!({"source":"claude","models":[{"value":"team/model"}]}));
+    assert!(!cache.is_stale());
+    cache.inner.lock().unwrap().fetched_at_ms -= 301000;
+    assert!(cache.is_stale());
 }
 
 pub fn is_claude_model_value(value: &str) -> bool {
@@ -2231,10 +2243,65 @@ pub fn is_claude_model_value(value: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_ascii_alphanumeric()) || value.chars().count() > 100 {
+    if !(first.is_ascii_alphanumeric())
+        || value.len() > 256
+        || value.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '[' | ']' | '-'))
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '[' | ']' | '-' | '/' | ':'))
+}
+
+// In plan mode Claude can promote the "haiku" alias to Sonnet even for
+// third-party gateways. Pass the explicitly configured model ID instead.
+pub fn claude_gateway_model(alias: &str) -> Option<String> {
+    if !matches!(alias, "haiku" | "sonnet" | "opus") {
+        return None;
+    }
+    let key = format!("ANTHROPIC_DEFAULT_{}_MODEL", alias.to_ascii_uppercase());
+    std::env::var(&key)
+        .ok()
+        .or_else(|| {
+            let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crate::config::home_dir().join(".claude"));
+            let settings: Value =
+                serde_json::from_reader(fs::File::open(dir.join("settings.json")).ok()?).ok()?;
+            settings["env"][&key].as_str().map(str::to_owned)
+        })
+        .filter(|id| is_claude_model_value(id))
+}
+
+fn claude_efforts(entry: &serde_json::Map<String, Value>) -> Option<Vec<&str>> {
+    if entry.get("supportsEffort").and_then(Value::as_bool) == Some(false) {
+        Some(Vec::new())
+    } else {
+        entry
+            .get("supportedEffortLevels")
+            .or_else(|| entry.get("efforts"))
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|e| e.as_str())
+                    .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+                    .collect::<Vec<_>>()
+            })
+    }
+}
+
+#[test]
+fn custom_models_without_optional_effort_metadata() {
+    let custom = json!({"value":"team/model"});
+    assert_eq!(claude_efforts(custom.as_object().unwrap()), None);
+    let explicit = json!({"supportedEffortLevels":["high","ultra","other"]});
+    assert_eq!(
+        claude_efforts(explicit.as_object().unwrap()),
+        Some(vec!["high", "ultra"])
+    );
+    let disabled = json!({"supportsEffort":false,"supportedEffortLevels":["high"]});
+    assert_eq!(claude_efforts(disabled.as_object().unwrap()), Some(vec![]));
 }
 
 /// Asks the `claude` binary on PATH for its model list through the headless
@@ -2255,6 +2322,7 @@ pub async fn probe_claude_models() -> Option<Value> {
     ];
     let mut child = tokio::process::Command::new("claude")
         .args(args)
+        .kill_on_drop(true)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2300,7 +2368,7 @@ pub async fn probe_claude_models() -> Option<Value> {
             let mut models = Vec::new();
             let mut seen = HashSet::new();
             for item in raw_models {
-                if models.len() >= 64 {
+                if models.len() >= 1024 {
                     break;
                 }
                 let Some(entry) = item.as_object() else {
@@ -2347,9 +2415,12 @@ pub async fn probe_claude_models() -> Option<Value> {
                     .chars()
                     .take(200)
                     .collect();
+                let efforts = claude_efforts(entry);
                 models.push(json!({
                     "value": value,
+                    "gatewayModel": claude_gateway_model(&value),
                     "resolvedModel": resolved,
+                    "efforts":efforts,
                     "displayName": display_name,
                     "description": description,
                     "overflow": entry.get("overflow").and_then(|v| v.as_bool()).unwrap_or(false),
