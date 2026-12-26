@@ -176,6 +176,37 @@ async fn target_active(target: &tmux::VerifiedTmuxTarget, sender: &mut Sender) -
     true
 }
 
+// Windows 仅接入 Codex 任务事件，禁止复用 tmux 和旧聊天协议。
+fn event_supported(kind: &str, windows: bool) -> bool {
+    if windows {
+        matches!(kind, "task.subscribe" | "task.unsubscribe")
+    } else {
+        !kind.starts_with("chat.")
+    }
+}
+
+#[test]
+fn windows_event_protocol() {
+    for kind in ["task.subscribe", "task.unsubscribe"] {
+        assert!(event_supported(kind, true));
+        assert!(event_supported(kind, false));
+    }
+    for kind in [
+        "chat.send",
+        "chat.subscribe",
+        "pane.subscribe",
+        "pane.unsubscribe",
+        "discovery.subscribe",
+        "discovery.unsubscribe",
+        "task.write",
+        "task.subscribe.extra",
+    ] {
+        assert!(!event_supported(kind, true));
+    }
+    assert!(!event_supported("chat.send", false));
+    assert!(event_supported("discovery.subscribe", false));
+}
+
 /// Handles `GET /ws`, the authenticated event stream.
 pub async fn event_stream(
     State(state): State<Arc<AppState>>,
@@ -258,11 +289,11 @@ async fn event_socket_loop(state: Arc<AppState>, socket: WebSocket, token: Strin
                         let value = serde_json::from_str::<Value>(raw.as_ref()).ok();
                         let Some(value) = value else { continue };
                         let Some(kind) = value.get("type").and_then(|v| v.as_str()) else { continue };
-                        if cfg!(windows) || kind.starts_with("chat.") {
+                        if !event_supported(kind, cfg!(windows)) {
                             let error = json!({
                                 "type": "error",
                                 "code": "PROTOCOL_UNSUPPORTED",
-                                "message": "The legacy chat protocol has been removed.",
+                                "message": "Unsupported event protocol.",
                             });
                             if sender.send(text_frame(&error)).await.is_err() {
                                 break;

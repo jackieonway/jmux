@@ -440,6 +440,12 @@ impl CodexTasks {
             Some(view) => self.registry.bound(session, id, view)?,
             None => self.registry.open(&self.socket_path, session, id).await?,
         };
+        // 在读取状态之前记录基准，避免轮次在读取中结束却把旧状态标为最新。
+        let revisions = || {
+            let s = rt.snapshot.lock().unwrap();
+            (s.control, s.sequence)
+        };
+        let (mut rev, mut sequence) = revisions();
         let mut thread = rt.current().await?;
         #[cfg(windows)]
         let _pin = rt.verify_workspace()?;
@@ -461,12 +467,9 @@ impl CodexTasks {
                     }
                 })
                 .await?;
+            (rev, sequence) = revisions();
             thread = rt.current().await?;
         }
-        let (rev, sequence) = {
-            let s = rt.snapshot.lock().unwrap();
-            (s.control, s.sequence)
-        };
         let latest = rt.latest().await?;
         let mut result = summary(&thread);
         let page = if latest.is_null() {
@@ -583,16 +586,30 @@ async fn saved_history_never_resumes() {
             .await
             .unwrap();
         let mut pages = 0;
+        let mut changed = false;
         while let Some(Ok(Message::Text(raw))) = ws.next().await {
             let v: Value = serde_json::from_str(&raw).unwrap();
             let result = match v["method"].as_str().unwrap() {
                 "initialize" => json!({}),
                 "initialized" => continue,
-                "thread/list" => json!({"data":[{"id":thread,"status":{"type":"notLoaded"}}]}),
+                "thread/list" => {
+                    if !changed {
+                        // 初次读取正在进行，此时控制端通知状态发生变化。
+                        ws.send(Message::text(
+                            json!({"method":"thread/status/changed",
+                            "params":{"threadId":thread,"status":{"type":"idle"}}})
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                        changed = true;
+                    }
+                    json!({"data":[{"id":thread,"status":{"type":"notLoaded"}}]})
+                }
                 "thread/turns/list" => json!({"data":[{"id":"last","status":"completed"}]}),
                 "thread/items/list" => {
                     pages += 1;
-                    assert_eq!(v["params"]["cursor"].is_null(), pages == 1);
+                    assert_eq!(v["params"]["cursor"].is_null(), pages <= 2);
                     json!({"data":[{"turnId":"last","item":{"id":"item","text":"hello"}}],"nextCursor":"more"})
                 }
                 _ => panic!("unexpected RPC"),
@@ -602,11 +619,11 @@ async fn saved_history_never_resumes() {
             ))
             .await
             .unwrap();
-            if pages == 2 {
+            if pages == 3 {
                 break;
             }
         }
-        assert_eq!(pages, 2);
+        assert_eq!(pages, 3);
         let _ = wait.await;
     });
     let tasks = CodexTasks {
@@ -622,6 +639,8 @@ async fn saved_history_never_resumes() {
         version: 0,
         expires_at_seconds: 0,
     };
+    let changed = tasks.view(&session, &id).await.unwrap_err();
+    assert_eq!(changed.code.as_deref(), Some("CODEX_STALE"));
     let page = tasks.view(&session, &id).await.unwrap();
     assert_eq!(page["messages"][0]["text"], "hello");
     let next = tasks

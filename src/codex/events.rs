@@ -53,6 +53,10 @@ impl Subscription {
         session: Session,
         request: &Value,
     ) -> Result<(Self, Value), AppError> {
+        #[cfg(windows)]
+        if !crate::capabilities::can_read_tasks(state, session.user.id) {
+            return Err(stale());
+        }
         if request["protocolVersion"] != 1 {
             return Err(stale());
         }

@@ -55,7 +55,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
         send("response.completed", response=dict(id=rid, status="completed", output=outputs))
 
 
-def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1, extra_env=None):
+def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1, extra_env=None, timeout=75):
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
@@ -153,7 +153,7 @@ stream_max_retries = 0
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture"],
-                       env=env, cwd=workspace, check=True, timeout=75)
+                       env=env, cwd=workspace, check=True, timeout=timeout)
     finally:
         if terminal is not None:
             terminal.terminate()

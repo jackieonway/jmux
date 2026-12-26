@@ -7,6 +7,140 @@ use axum::{
 use std::{env, fs, net::SocketAddr};
 use tower::ServiceExt;
 
+mod event_stream {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::DuplexStream;
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{client::IntoClientRequest, Message},
+        WebSocketStream,
+    };
+
+    // 经真实的 Axum Upgrade 及事件路由，不监听系统端口。
+    struct Local(Option<DuplexStream>);
+    impl axum::serve::Listener for Local {
+        type Io = DuplexStream;
+        type Addr = ();
+        async fn accept(&mut self) -> (DuplexStream, ()) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+        fn local_addr(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) struct Stream {
+        ws: WebSocketStream<DuplexStream>,
+        listener: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            self.listener.abort();
+        }
+    }
+
+    impl Stream {
+        pub(super) async fn open(router: &axum::Router, token: &str, boot: &str) -> Self {
+            let (server, client) = tokio::io::duplex(65536);
+            let app = router
+                .clone()
+                .layer(axum::Extension(ConnectInfo(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    12345,
+                )))));
+            let listener = tokio::spawn(async move {
+                axum::serve(Local(Some(server)), app.into_make_service())
+                    .await
+                    .unwrap();
+            });
+            let mut req = "ws://127.0.0.1/ws".into_client_request().unwrap();
+            req.headers_mut()
+                .insert("origin", "http://127.0.0.1".parse().unwrap());
+            req.headers_mut()
+                .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
+            let (ws, _) = client_async(req, client).await.unwrap();
+            let mut connection = Self { ws, listener };
+            let hello = connection.read().await;
+            assert_eq!(hello["type"], "server_hello");
+            assert_eq!(hello["protocolVersion"], 2);
+            assert_eq!(hello["bootId"], boot);
+            connection
+        }
+
+        async fn read(&mut self) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match self.ws.next().await.unwrap().unwrap() {
+                        Message::Text(raw) => {
+                            let msg: Value = serde_json::from_str(&raw).unwrap();
+                            assert_ne!(
+                                msg["code"], "PROTOCOL_UNSUPPORTED",
+                                "Windows 拒绝了任务订阅"
+                            );
+                            if msg["type"] != "jmux_event" {
+                                return msg;
+                            }
+                        }
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => panic!("任务事件连接提前关闭"),
+                    }
+                }
+            })
+            .await
+            .expect("未收到任务事件")
+        }
+
+        pub(super) async fn subscribe(&mut self, view: &Value, stale: bool) {
+            let frame = json!({"type":"task.subscribe","threadId":view["id"],"attachment":view["attachment"],
+                "protocolVersion":1,"revision":view["revision"]});
+            self.ws
+                .send(Message::text(frame.to_string()))
+                .await
+                .unwrap();
+            let ack = self.read().await;
+            if stale {
+                assert_eq!(ack["kind"], "task.invalidated");
+            } else {
+                assert_eq!(ack["kind"], "task.snapshot");
+                assert_eq!(ack["threadId"], view["id"]);
+                assert_eq!(ack["revision"], view["revision"]);
+            }
+        }
+
+        pub(super) async fn turn(&mut self, view: &Value, id: &Value, end: &str) {
+            let mut revision = view["revision"].as_u64().unwrap();
+            let mut started = false;
+            loop {
+                let msg = self.read().await;
+                assert_eq!(msg["threadId"], view["id"]);
+                revision += 1;
+                assert_eq!(msg["revision"], revision);
+                if msg["kind"] == "task.turn.started" {
+                    assert_eq!(msg["turnId"], *id);
+                    started = true;
+                }
+                if msg["kind"] == end {
+                    assert!(started);
+                    assert_eq!(msg["turnId"], *id);
+                    break;
+                }
+            }
+            self.ws
+                .send(Message::text(
+                    json!({"type":"task.unsubscribe"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            self.ws.close(None).await.unwrap();
+        }
+    }
+}
+
 fn operation() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -65,7 +199,6 @@ async fn write_contract() {
         )
         .unwrap();
     let token = crate::auth::generate_token(&state, &owner, Some("fixture-device".into()));
-    let session = crate::auth::get_authenticated_session(&state, &token).unwrap();
     let router = crate::build_router(state.clone());
     let api = |path: &str, body: Value, expected: u16| {
         let app = router.clone();
@@ -255,6 +388,9 @@ async fn write_contract() {
             .count(),
         1
     );
+    let mut saved_events = event_stream::Stream::open(&router, &token, &state.boot_id).await;
+    saved_events.subscribe(&first, true).await;
+    saved_events.subscribe(&snapshot, false).await;
     let send = format!("{saved_path}/messages");
     crate::windows_data::verify_private_path(&crate::config::data_dir(), true).unwrap();
     let upload = crate::uploads::windows::fixture();
@@ -272,6 +408,11 @@ async fn write_contract() {
         api(&send, first_send.clone(), 204).await;
     }
     let second_turn = wait_for(client, &saved, "completed", 2).await;
+    saved_events
+        .turn(&snapshot, &second_turn["id"], "task.turn.completed")
+        .await;
+    drop(saved_events);
+    println!("真实 /ws 拒绝旧视图，已保存线程订阅、发送及同轮完成事件通过");
     assert_eq!(
         second_turn["items"][0]["content"][0]["text"],
         "fixture-resume"
@@ -291,6 +432,16 @@ async fn write_contract() {
     );
     println!("带提示任务和已保存线程原 ID 上图片与附件单次发起通过");
 
+    let mut fresh_events = event_stream::Stream::open(&router, &token, &state.boot_id).await;
+    fresh_events.subscribe(&fresh, false).await;
+    // 超过移动端 10 秒订阅超时和两次服务端授权检查，仍以原视图派发。
+    let idle = if env::var_os("JMUX_TEST_LONG_IDLE").is_some() {
+        TTL + Duration::from_secs(10)
+    } else {
+        Duration::from_secs(11)
+    };
+    tokio::time::sleep(idle).await;
+    println!("保持订阅 {} 秒后用原视图发送", idle.as_secs());
     let pending = write(&fresh, "fixture-wait-for-interrupt");
     api(&path, pending, 204).await;
     let active = wait_for(client, empty, "inProgress", 1).await;
@@ -313,6 +464,11 @@ async fn write_contract() {
     }
     let interrupted = wait_for(client, empty, "interrupted", 1).await;
     assert_eq!(interrupted["id"], active["id"]);
+    fresh_events
+        .turn(&fresh, &interrupted["id"], "task.turn.interrupted")
+        .await;
+    drop(fresh_events);
+    println!("真实 /ws 空白任务重连订阅与同轮中断事件通过");
     assert!(state
         .db
         .revoke_credential("fixture-device")

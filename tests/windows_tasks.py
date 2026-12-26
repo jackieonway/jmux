@@ -27,13 +27,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=Path(os.environ["LOCALAPPDATA"])
                         / "Programs/OpenAI/Codex/bin/codex.exe")
-    cli = parser.parse_args().cli.resolve(strict=True)
+    parser.add_argument("--long-idle", action="store_true", help="保持空白任务订阅超过五分钟后再发送")
+    args = parser.parse_args()
+    cli = args.cli.resolve(strict=True)
     assert cli.name.lower() == "codex.exe"
     binary = windows_control.candidate()
     windows_control.Responses = Delayed
     for read_only, terminal, task in [(0,1,1), (1,1,1), (0,0,1), (0,1,0)]:
         print(f"隔离任务回归 read_only={read_only} terminal={terminal} task={task}", flush=True)
         windows_control.run(binary, cli, True, "codex::runtime::windows_tasks::write_contract",
-                            restart=True, extra_env={
+                            restart=True, timeout=400 if args.long_idle else 75, extra_env={
+                                **({"JMUX_TEST_LONG_IDLE": "1"} if args.long_idle else {}),
                                 "JMUX_READ_ONLY":str(read_only), "JMUX_TERMINAL_WRITE":str(terminal),
                                 "JMUX_TASK_WRITE":str(task), "JMUX_UPLOAD":"1"})
