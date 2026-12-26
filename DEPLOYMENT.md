@@ -6,10 +6,10 @@
 
 必需条件：
 
-- Linux 或 WSL2 主机，长期运行，可访问 `tmux`。
+- 可长期运行的 Linux 或 WSL2 主机。使用一键安装脚本或查看已有共享窗格时需安装 `tmux`。
 - 一个域名，例如 `jmux.example.com`，并可将 A/AAAA 记录指向部署主机或代理。
 - 443 端口对外可达，或由隧道/托管代理提供 HTTPS。
-- 本机与移动设备使用同一 Codex App Server/CLI 用户环境；已有 tmux 会话可被发现。
+- 在主机上安装所需 CLI。服务账号需要能访问对应的配置、工作目录和 Codex App Server。
 - 反向代理必须支持 WebSocket Upgrade，因为 `/ws` 和 `/shell` 使用 WSS。
 
 JMux 不支持裸 IP 作为 `PUBLIC_ORIGIN`，因为 WebAuthn Passkey 不能可靠绑定公网 IP。不要直接把 JMux 监听地址暴露到公网；保持默认 `HOST=127.0.0.1`，由反向代理接入。
@@ -59,13 +59,13 @@ JMUX_FORCE=1
 |`jmux-linux-riscv64.tar.gz`|RISC-V 64|Linux musl|
 |`SHA256SUMS`|—|所有压缩包摘要|
 
-安装时替换 `<OWNER>`、`<REPO>` 和 `<VERSION>` 为实际值，并按 CPU 选择 `ASSET`。例如版本 `v1.0.0` 的 x86-64 包：
+以下以 `jackieonway/jmux` 的 `v1.0.0` x86-64 包为例。安装前确认仓库、版本和 CPU 架构，按需修改变量。
 
 ```bash
 set -euo pipefail
-OWNER=<OWNER>
-REPO=<REPO>
-VERSION=<VERSION>
+OWNER=jackieonway
+REPO=jmux
+VERSION=v1.0.0
 ASSET=jmux-linux-x86_64.tar.gz
 
 tmp=$(mktemp -d)
@@ -104,8 +104,8 @@ uname -m
 也可以使用 `gh` 下载指定架构：
 
 ```bash
-gh release download <VERSION> \
-  --repo <OWNER>/<REPO> \
+gh release download v1.0.0 \
+  --repo jackieonway/jmux \
   --pattern 'jmux-linux-x86_64.tar.gz' \
   --pattern 'SHA256SUMS'
 ```
@@ -146,19 +146,41 @@ jmux service restart
 jmux status
 ```
 
+### 3.1 实例数据与 CLI 配置
+
+同一用户下的可信实例可以使用日常登录账号的 `HOME`。Claude 默认读取 `~/.claude` 和 `~/.claude.json`，Codex 默认读取 `~/.codex`。如日常终端使用 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`，请为服务设置相同的路径。共享配置也会共享登录状态、权限、插件、钩子和会话历史。
+
+- `JMUX_DATA_DIR` 指向实例的私有数据目录，默认 `$HOME/.jmux`。使用根目录以外的绝对路径。不同实例使用不同目录，运维命令与其管理的服务使用相同目录。
+- 启动前设置 `JMUX_DATA_DIR` 或直接指定 `JMUX_ENV_FILE`。默认配置、数据库、PTY 套接字和上传文件均归属实例目录。显式指定的 `DATABASE_PATH` 优先。
+- `JMUX_WORKSPACE_HOME` 用于解析工作区相对起点。新建页从运行账号的系统主目录开始浏览。专用 CLI 继承服务的 `HOME`。
+- 调整 `HOME` 前先备份配置，固定原数据目录，并核对存活会话。旧 Claude 历史不会自动合并，回退时需恢复原配置和环境。
+
 ## 4. systemd 用户服务
 
 安装的服务单元位于 `~/.config/systemd/user/jmux.service`，执行 `jmux start`。启用 linger 可让用户在未登录图形会话时仍运行服务：
 
 ```bash
 sudo loginctl enable-linger "$USER"
-jmux service enable --now 2>/dev/null || true
 systemctl --user enable --now jmux
 systemctl --user status jmux
 journalctl --user -u jmux -f
 ```
 
-注意：`jmux service` 的子命令取决于当前二进制支持情况；若不支持 `enable`，直接使用 `systemctl --user`。停止服务只停止 JMux HTTP 实例，不要停止整个用户进程组。
+管理自定义实例时，将命令中的 `jmux` 替换为实际单元名。停止服务时只操作对应的 HTTP 服务单元。
+
+### 4.1 专用终端的后台运行
+
+Linux systemd 用户服务新建 Claude、Codex 专用终端时使用 `/usr/bin/systemd-run --user --scope`。需要可用的用户服务管理器和创建临时 scope 的权限。保留默认 `KillMode=control-group` 即可。可用以下命令查看独立会话。
+
+```bash
+systemctl --user list-units 'jmux-pty-*.scope'
+```
+
+每个账号的专用终端上限为 16 个。达到上限后列表和新建入口会显示已用名额。断开连接或归档会保持进程运行，需要选择「结束」才能释放名额。普通 Codex 任务不计入限额。
+
+关闭页面、断开终端或重启 HTTP 服务后，已独立运行的会话可继续执行任务。要停止任务，请在对应终端选择「结束」。重启时保留相同的数据库和 `JMUX_DATA_DIR`。资源版本变化时先刷新网页。主机重启、关闭 WSL 或停止整个用户管理器仍会终止进程。
+
+首次升级前检查 `systemctl --user status jmux.service`。旧版创建的终端仍可能属于原服务的控制组，升级无法自动迁移这些进程。直接运行 `jmux start` 时使用独立进程会话，外部管理器若终止整个控制组，组内终端也会退出。
 
 ## 5. 网络接入通用规则
 
@@ -204,7 +226,7 @@ jmux setup --yes \
 
 若 `frpc`、Caddy 或 nginx 与 JMux 分机，除 `CLIENT_IP_HEADER` 外还必须设置：
 
-```bash
+```text
 --host 0.0.0.0
 --trusted-proxies <PROXY_IP>/32
 ```
@@ -244,12 +266,12 @@ jmux setup --yes \
   --origin https://jmux.example.com \
   --rp-id jmux.example.com \
   --host 0.0.0.0 \
-  --trusted-proxies <CADDY_IP>/32 \
+  --trusted-proxies "${CADDY_IP:?请先设置 CADDY_IP}/32" \
   --client-ip-header x-forwarded-for \
   --proxy-hops 1
 ```
 
-示例中的 `<CADDY_IP>` 必须是实际连接 JMux 的源 IP。
+示例中的 `CADDY_IP` 必须是实际连接 JMux 的源 IP。
 
 ### 6.2 检查
 
@@ -380,7 +402,7 @@ jmux setup --yes \
   --rp-id my-jmux.example.com \
   --port 18787 \
   --host 0.0.0.0 \
-  --trusted-proxies <FRPC_IP>/32 \
+  --trusted-proxies "${FRPC_IP:?请先设置 FRPC_IP}/32" \
   --client-ip-header x-forwarded-for \
   --proxy-hops 1
 ```
@@ -473,10 +495,10 @@ Tailscale 适合只给自己设备使用。若使用 MagicDNS 域名提供 HTTPS
 
 ```bash
 jmux setup --yes \
-  --origin https://jmux.<tailnet-name>.ts.net \
-  --rp-id jmux.<tailnet-name>.ts.net \
-  --host <TAILSCALE_IP> \
-  --trusted-proxies <TAILSCALE_IP>/32 \
+  --origin "https://jmux.${TAILNET_NAME:?请先设置 TAILNET_NAME}.ts.net" \
+  --rp-id "jmux.$TAILNET_NAME.ts.net" \
+  --host "${TAILSCALE_IP:?请先设置 TAILSCALE_IP}" \
+  --trusted-proxies "${TAILSCALE_IP:?请先设置 TAILSCALE_IP}/32" \
   --client-ip-header none
 ```
 
@@ -500,7 +522,7 @@ jmux pair
 
 ```bash
 jmux devices list
-jmux devices revoke <id>
+jmux devices revoke "${CREDENTIAL_ID:?请先指定要撤销的设备凭据 ID}"
 ```
 
 撤销后对应会话和 WebSocket 连接会失效。
@@ -517,12 +539,7 @@ JMUX_TERMINAL_WRITE=1
 JMUX_UPLOAD=1
 ```
 
-重启服务：
-
-```bash
-jmux service restart
-curl https://jmux.example.com/api/jmux/capabilities
-```
+执行 `jmux service restart` 后，在已登录的浏览器中检查 `/api/jmux/capabilities` 返回的能力开关。
 
 不要在共享 tmux 会话上开启通用写入。需要输入时使用 JMux 新建的专用 PTY。
 
@@ -552,6 +569,7 @@ curl -i https://jmux.example.com/api/auth/status
 - `/ws` 与 `/shell` 的 WSS Upgrade 成功。
 - 旧标签页在版本更新后不能写。
 - `capabilities` 只显示已批准能力。
+- 用测试账号核对文件引用、技能、命令、模型切换和目标状态。Claude 目标依赖 CLI 的 `/goal` 与转录事件。
 
 ## 13. 备份与升级
 
@@ -577,7 +595,9 @@ sqlite3 "$HOME/.jmux/jmux.db" ".backup '$BACKUP_DIR/jmux.db'"
 |`clientIpSource=unresolved`|可能是显式 `CLIENT_IP_HEADER=none`；也可能是 `CLIENT_IP_HEADER` 与实际代理头不一致、`TRUSTED_PROXY_HOPS` 取值位置错误，或代理不在 `TRUSTED_PROXIES`|
 |所有请求 429|客户端 IP 未识别，多个用户共享限流桶|
 |配对失败|域名、HTTPS 证书、RP ID 或浏览器 Passkey 支持异常|
-|写请求 403|能力未启用，或旧页面的 boot/资源/协议标识过期|
+|写请求 403|检查账号和对应的能力开关|
+|写请求 409，`CLIENT_STALE`|刷新页面，核对服务启动标识、前端资源和协议版本|
+|新建终端 409，`PTY_LIMIT_REACHED`|查看已用名额，结束不再使用的专用终端，包括仍在运行的归档终端|
 
 查看服务日志：
 
@@ -586,3 +606,37 @@ journalctl --user -u jmux -f
 ```
 
 修改配置后执行 `jmux service restart`，不要只刷新浏览器。
+
+### Claude 专用会话启动排查
+
+以服务账号核对 `HOME`、`CLAUDE_CONFIG_DIR` 和网关配置，运行 `claude auth status`。新目录首次启动时，在终端核对路径并自行确认信任。不要把密钥写入仓库或排查记录。
+
+Claude 专用终端建立后观察两秒；期间退出会返回 `CLAUDE_STARTUP_EXIT`，新建页保留表单供重试。计划模式的输入框可通过 `shift+tab to cycle` 状态提示识别。配额采集脚本仅保存用量，不回显会话元数据。
+
+### CLI 路径与模型列表排查
+
+先比较终端与服务的可执行文件、账号和配置路径。下面的命令只输出路径相关变量。
+
+```bash
+command -v claude codex node tmux
+claude --version
+codex --version
+unit=jmux.service
+pid=$(systemctl --user show "$unit" -p MainPID --value)
+if [ "$pid" -gt 0 ]; then
+  readlink "/proc/$pid/exe"
+  tr '\0' '\n' < "/proc/$pid/environ" | rg '^(HOME|PATH|JMUX_DATA_DIR|JMUX_DISCOVERED_CLI_PATH|JMUX_CLI_PATH|JMUX_ENV_FILE|CODEX_HOME|CLAUDE_CONFIG_DIR)='
+fi
+```
+
+`/proc` 显示进程启动时的环境，另需核对实际的 `jmux.env`。切勿分享完整环境、Cookie 或密钥。
+
+1. **找不到 CLI**。标准用户单元在安装时记录工具目录。只替换二进制不会更新旧单元。可在配置中设置 `JMUX_CLI_PATH=/home/your-user/.local/bin:/home/linuxbrew/.linuxbrew/bin`，按实际位置填写可信的绝对目录，以冒号分隔。该值优先于 `JMUX_DISCOVERED_CLI_PATH`，不展开 `~` 或 Shell 变量。修改后重启对应服务。若需重新生成标准单元，先备份现有单元，再从永久安装路径运行 `jmux service install`。
+2. **Claude 列表不完整**。登录后查看 `GET /api/jmux/claude/models`。JMux 通过 CLI 的 `stream-json` 初始化协议获取目录，缓存 5 分钟。探测失败会返回 503，新建时仍可选择 CLI 默认模型。使用网关时核对同一配置下的 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` 和 `cache/gateway-models.json`。在同一账号下刷新 CLI 目录后再核对接口。
+3. **Claude 实际模型与选择不同**。计划模式可能把 `haiku` 别名转到 Sonnet。新建或切换时，JMux 优先读取服务环境和 Claude 用户配置 `settings.json` 的 `env` 中对应的 `ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL` 或 `ANTHROPIC_DEFAULT_OPUS_MODEL`。有有效映射时传完整模型 ID，否则传别名。选择「CLI 默认」时省略模型参数。Claude 的 `/model` 可能要求确认并修改后续会话默认值，页面按最近的成功回执或实际回复显示模型。
+4. **Codex 任务可见但终端打不开**。任务列表通过 App Server 套接字读取，启动终端还需要服务账号能执行 `codex`。JMux 先检查配置和服务的 PATH，找不到时依次检查 `$HOME/.local/bin/codex` 和 `${CODEX_HOME:-$HOME/.codex}/packages/standalone/current/bin/codex`。若返回 `CODEX_CLI_NOT_FOUND`，请确认文件有执行权限，或用 `JMUX_CLI_PATH` 指定可信安装目录。
+5. **Codex 模型缺失**。检查 `GET /api/providers/models`、App Server 的 `model/list` 结果和服务账号对 `$CODEX_HOME/app-server-control/app-server-control.sock` 的访问权限。界面只显示可见模型。推理强度取决于所选模型声明的能力。
+
+### 工作区外的 APK 产物目录
+
+若构建产物不在会话工作目录内，可在服务进程环境变量 `JMUX_APK_ROOTS` 中指定允许下载 APK 的绝对目录（Linux 用冒号分隔），重启生效。默认不开放；禁止根目录、符号链接、多硬链接和受保护目录。只放行 `.apk`，不扩大其他文件的下载范围。

@@ -9,7 +9,7 @@
 - Rust 1.85+
 - Node 22+
 - npm
-- tmux
+- tmux（共享窗格与相关集成测试）
 - Python 3（部分恢复、PTY 与准入测试）
 - Linux / WSL2
 
@@ -55,31 +55,66 @@ cargo build --release --locked --offline
 
 ## 4. 本地检查
 
+从仓库根目录运行。先按[本地构建](#3-本地构建)生成 Web 资源和发布二进制。修改前端后重新构建，再校验二进制内嵌的资源。
+
+### 4.1 基础检查
+
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --bin jmux
+cargo test --locked
 python3 web/tests/binary.py target/release/jmux candidate
-```
-
-前端单独检查：
-
-```bash
-cd web
-npx tsc --noEmit
-npm run build
-```
-
-隔离或端到端测试按目标选择：
-
-```bash
 python3 tests/recovery.py target/release/jmux
 python3 tests/terminal_admission.py
-node tests/claude-probe.cjs
-JMUX_TEST_BIN=target/release/jmux JMUX_STRESS=1 node tests/shared.cjs
 ```
 
-`web/tests/` 包含界面、实时、CLI、PTY、回滚、PWA、设置与截图矩阵测试；部分脚本需要 Playwright、Chromium、中文字体、`unshare` 或本地模型桩。
+### 4.2 浏览器与终端回归
+
+浏览器测试依赖 Playwright、Chromium 和中文字体。端到端用例使用隔离的 HOME、临时数据库、虚拟 Passkey 和本地模型桩。下列命令按需选择，使用调试版时先运行 `cargo build --locked` 并省略 `JMUX_TEST_BIN`。
+
+```bash
+export JMUX_TEST_BIN="$PWD/target/release/jmux"
+
+# 项目列表、归档、消息和移动端输入
+node web/tests/projects.mjs
+node web/tests/launch-projects.mjs
+node web/tests/codex-archive.mjs
+node web/tests/activity.mjs
+node web/tests/keyboard.mjs
+node web/tests/terminal-entry.mjs
+node web/tests/notifications.mjs
+node web/tests/prompts.mjs
+node web/tests/presentation.mjs
+node web/tests/claude-catalog.mjs
+
+# 独占输入、HTTP 进程异常退出、用户服务重启和账号名额限制
+node web/tests/gate.cjs --pty
+node web/tests/gate.cjs --pty-restart
+node web/tests/gate.cjs --pty-restart --systemd
+JMUX_LIMIT_TEST=1 node web/tests/gate.cjs --pty-restart
+```
+
+`--systemd` 用例会创建并清理临时用户单元。两项重启测试均核对原进程、离线输出回放和结束后的资源回收。名额测试验证前 16 个终端均可创建，第 17 个请求返回明确提示。
+
+### 4.3 真实 CLI 与本地模型桩
+
+按用例安装所需 CLI 和 tmux，并确保系统支持 `unshare -Urn`。测试账号与日常账号分开。提问测试只在隔离的 Codex App Server 启用默认模式提问。
+
+```bash
+export JMUX_TEST_BIN="$PWD/target/release/jmux"
+node tests/claude-probe.cjs
+JMUX_STRESS=1 node tests/shared.cjs
+unshare -Urn sh -ec 'ip link set lo up && exec node web/tests/gate.cjs --claude'
+unshare -Urn sh -ec 'ip link set lo up && exec node web/tests/gate.cjs --claude-chat'
+unshare -Urn sh -ec 'ip link set lo up && exec node web/tests/gate.cjs --claude-questions'
+JMUX_QUESTION_TEST=1 unshare -Urn sh -ec 'ip link set lo up && exec node web/tests/gate.cjs --shared'
+JMUX_LAUNCH_TEST=1 unshare -Urn sh -ec 'ip link set lo up && exec node web/tests/gate.cjs --shared'
+
+cd web
+JMUX_SAVED_TEST=1 bash tests/dual.sh
+JMUX_TERMINAL_TEST=1 bash tests/dual.sh
+JMUX_VISUAL_TEST=1 bash tests/dual.sh
+```
 
 ## 5. CI
 

@@ -9,7 +9,7 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 已存在的 tmux 窗格中的 Claude Code、Codex 只可观察，不向其注入按键、尺寸变化或审批答案。
 - Codex 通过同一 App Server 线程共享历史、实时消息和受约束控制；写操作必须绑定线程、轮次和视图。
 - 需要交互输入时，只使用 JMux 新建并独占的专用 PTY；不接管共享窗格，不把专用终端描述成原生共享。
-- 单二进制交付：Rust 服务内嵌前端资源、SQLite 与 CLI；运行时不依赖 Node 或独立前端服务。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
+- 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
 ## 2. 仓库结构
@@ -28,10 +28,7 @@ jmux/
     tests/              前端、真实 CLI、PTY、回滚和截图矩阵测试
   web/public/           PWA 图标、manifest、xterm.js 与许可证
   tests/                默认壳、共享会话、恢复、图标、准入与界面取证脚本
-  docs/                 文档目录
 ```
-
-仓库根的其他代码与配置不属于 JMux 运行时；上游目录只用于隔离取证，不复制到产品中。
 
 ## 3. 构建与运行形态
 
@@ -70,7 +67,9 @@ jmux/
 |`DATABASE_PATH`|SQLite 路径|
 |`JMUX_TMUX_SOCKETS`|显式 tmux socket 清单，最多 8 项|
 |`JMUX_SESSION_DAYS`|会话天数，1..365，默认 30|
-|`JMUX_WORKSPACE_HOME`|新建时的默认工作目录和专用 CLI HOME|
+|`JMUX_DATA_DIR`|实例私有目录，默认 `$HOME/.jmux`，保存配置、数据库、套接字和上传内容|
+|`JMUX_WORKSPACE_HOME`|解析工作区路径时的起点，默认使用服务的 `HOME`。新建页的账号目录由系统账号决定|
+|`JMUX_CLI_PATH`|优先搜索的可信 CLI 目录，未设置时使用安装阶段记录的 `JMUX_DISCOVERED_CLI_PATH`|
 |`JMUX_SESSION_WATCH_POLLING`|强制轮询转录变化|
 |`JMUX_LIVE_NOTIFY`|关闭窗格输入提醒|
 |`JMUX_CUSTOM_TERMINAL_AGENTS`|自定义终端 agent 定义|
@@ -162,13 +161,15 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 
 - 连接同用户 `${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock`，不是所有 CLI 进程都连接该实例。
 - `runtime.rs` 维护线程运行时、视图绑定、轮次与修订；陈旧视图、busy 状态和 URL 错误分别返回明确错误。
-- `history.rs` 提供活动线程和当前账号未归档目录的分页接口。前端分别遍历两个游标，按线程 ID 去重，活动状态优先；未读完或失败时显示部分统计。
+- `history.rs` 提供活动线程和当前账号未归档目录的分页接口。前端分别遍历两个游标，按线程 ID 去重，活动状态优先；未读完或失败时显示部分统计。「已归档 Codex 会话」单独从 App Server 读取归档目录，写权限开启后可恢复或确认后永久删除；服务端先检查目标仍属于当前账号的归档目录。会话终端按账号和线程复用，不出现在通用终端首页或选择器。
 - `notLoaded` 是已保存的就绪线程。读取历史、订阅 JMux 视图和起草消息不会唤醒它；发送时由 `actions.rs` 恢复指定线程，复核工作目录、状态和末轮后再发起新轮。
 - `actions.rs` 按线程、轮次、视图和请求 ID 校验发送/追问/中断/命令；拒绝过期目标，不猜审批赢家。
 - `prompts.rs` 只按服务端 questions 投影卡片，使用原请求 ID 答复；缺省单值，显式 multiSelect 且白名单选项才允许多选。
 - `events.rs` 不转发原始 daemon packet，不发布原始事件到全局总线；只投影可消费的 Task 事件，失效时要求重新订阅。
 - `images.rs` 依据 `X-JMux-View` 绑定的线程重新读取原消息，再从同一条消息解析图片引用。除工作目录外，Markdown 图片还可读取 `$CODEX_HOME/visualizations/YYYY/MM/DD/<当前线程 UUID>/` 内的生成图。不接受客户端传入的文件路径，拒绝跨线程、符号链接、多硬链接和无效图片。
 - `options.rs` 提交前重查模型和技能，最多 8 个技能；选项失效时保留草稿。
+
+Codex 有两种提问通道。`item/tool/requestUserInput` 使用原请求令牌及审批权限。`agentMessage.questions` 随助手消息到达，JMux 只显示最新轮次中尚无后续用户回复的提问。在没有阻塞请求时弹出选项或文本框，提交时按当前线程和轮次发送 `send_user_message_question_reply`，沿用任务写入权限并保留输入框草稿。
 
 ### 7.3 tmux 观察与专用 PTY
 
@@ -178,27 +179,29 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 - `realtime.rs` 仅在订阅时采集；watch channel 只保存完整状态，不拼接部分增量。
 - `tmux/approval.rs` 把屏幕视为证据而非请求 ID，必须同时匹配活动工具记录；当前不向共享窗格发送审批答案。
 - `dedicated.rs` 在 Linux 用 `openpty` 创建新终端，master 只由独立 broker 持有，slave 连接受限选项启动的指定 CLI；工作进程结束即关闭通道。
+- 每个账号最多 16 个存活的专用终端。Claude、独立 Codex 终端及绑定 Codex 线程的 PTY 共用限额。已绑定的线程可复用原终端。达到上限时返回 HTTP 409 和 `PTY_LIMIT_REACHED`，附带 `active` 和 `limit`。统计包含仍运行的归档终端，排除仅保留的归档记录。
+- 每个专用会话由一个单线程 `--pty-agent` 进程运行。手机断开时它继续读取输出，保留最近约 192 至 256 KiB 回放数据。重新连接只接入原进程，已有控制端时拒绝第二个写入者。明确结束会话或 CLI 退出后释放套接字和登记记录。
+- Linux systemd 用户服务通过 `systemd-run --user --scope` 把新会话放入独立控制组。HTTP 服务重启时后台进程继续持有 PTY。客户端收到新的 `server_hello.bootId` 后重新校验账号、能力和资源版本，同版本页面保留路由及草稿。终端输入不自动重发。
 - 专用终端只接受本机私有目录中的 UUID Unix socket；服务端复核数据库归属、握手、登录、版本和开关。
-- 已验证的“终端能力”包括隔离 PTY、控制字符、中文、断开/重连、独占和尺寸回收；不等于手机键盘、在线模型或完整交互 TUI 验收。
 
-### 7.4 Claude 观察边界
+### 7.4 Claude 对话与终端
 
 - 按进程证据读取 Claude 转录；无绑定显示不可用，不按目录猜测会话。
-- 已验证独立 CLI 进程退出后 `--resume` 返回同一会话 ID；没有证据证明任意既有 CLI 具备原生双端订阅或结构化多写协议。
-- 已有 tmux 会话保持只读；提示卡不发送按键，不通过转录恢复或屏幕哈希绕过。
-- 只有 JMux 新建并独占的 PTY 可交互；专用 PTY 的单行适配器测试不等于原生双端写入或交互式 Claude TUI。
-- 专用 Claude 以 `claudeSessionId` 和会话所有者核对转录。对话页从 PTY 读取提示状态，只有识别到空输入行和就绪栏才放行普通发送；文本或附件发出后等待转录确认。切到终端页时释放对话页的连接，点击「连接」后由终端接手，切回对话再重新连接。
-- 简单编号单选可在对话中操作。多选、多问题、计划确认或未识别的交互不能假设为单选；保留终端人工处理路径。共享会话不复用这条专用输入通道。
-
-- Claude 共享窗格与专用终端都支持左滑或更多菜单归档。归档只改变当前账号的列表可见性，按专用终端 UUID 或共享窗格 ID 和进程代次区分；仍存活的终端可从「已归档」恢复，不停止进程或删除转录。
+- 共享 tmux 窗格只读。转录和屏幕内容用于展示，交互输入仅发往当前账号拥有的专用 PTY。
+- 专用 Claude 以 `claudeSessionId` 和会话所有者核对转录。对话页从 PTY 读取提示状态，只有识别到空输入行和就绪栏才放行普通发送；文本或附件发出后等待转录确认。顶部终端按钮切换视图，底部工具栏提供附件、技能与命令、文件、草稿展开和连接状态；模型摘要打开模型与思考强度设置。页面按转录中最近的模型切换成功回执或实际回复更新摘要。编号提示在输入框上方展示原始上下文与选项，可切换原始提示。「收起提示」只折叠面板，不发送终端按键。切到终端页时释放对话页的连接，点击「连接」后由终端接手，切回对话再重新连接。
+- 专用 Claude 识别到 AskUserQuestion 的选项和自由输入项后直接展示提问面板。选项、文字和多选答案由用户确认提交。每一步核对同一终端的题目、焦点和输入回显，状态变化时停止操作，可从原始提示继续。多题由 Claude 逐题推进并保留最终提交确认。
+- Codex 和专用 Claude 共用文件预览与引用、技能和命令面板、模型选择器及目标栏。模型目录明确提供 `ultra` 才能选用，不映射为 `max`。Claude 的 `/effort` 可能同步更新 CLI 默认设置。
+- Claude 目标使用原生 `/goal`，不另建后台调度器。暂停时中断当前轮并清除原生目标，观察到同会话的清除记录后才按事件 ID 保存暂停状态；继续时重新设置目标，计时从该次启动开始。删除仅隐藏已完成、已清除或暂停的目标，不删除转录。审批等待时禁止操作目标。
+- 终端显示普通编号确认时可逐项选择。无法识别的交互由用户在原始终端处理。
+- Claude 共享窗格与专用终端都支持左滑或更多菜单归档。归档只改变当前账号的列表可见性，按专用终端 UUID 或共享窗格 ID 和进程代次区分；归档时保存列表快照，终端离线后仍能从「已归档」找到记录。恢复移除归档状态，不会重启已退出的终端；删除仅从当前账号的 JMux 列表移除该记录，不停止进程或删除原始转录。旧版归档若终端已离线且没有快照，则无法补建离线记录。终端与 Codex 索引共用固定位置的未归档／已归档分段控件。归档列表以紧凑行展示标题、项目和类型；会话操作通过卡片右上角入口或左滑打开底部弹层，删除在弹层内二次确认。
 
 ### 7.5 上传、工作区与操作去重
 
 - `JMUX_UPLOAD=1` 时每次最多 4 个文件、每个 10 MiB、完整 JSON 25 MiB；暂存目录限 256 MiB。
-- PNG/JPEG/GIF/WebP 解码并限制尺寸与并发行；其他文件保存在私有目录，通过路径交给 Codex 按需读取。
+- PNG/JPEG/GIF/WebP 解码并限制尺寸与并发数；其他文件保存在私有目录，通过路径交给 Codex 按需读取。
 - 未派发上传立即清除；已派发或结果未知保留至 24 小时过期，启动和每小时清理。
-- `workspace.rs` 在打开前固定路径组件，禁止“验证后再按名重开”的竞态；新建默认使用 `JMUX_WORKSPACE_HOME`（未配置时使用服务端用户的 HOME），可逐级浏览至 `/` 或手动输入绝对路径。目录建议每页 50 条，可显示隐藏目录，不跟随符号链接。
-- Codex 消息、目标和专用 Claude 对话使用同一个 `@` 建议组件。从当前工作目录或指定子目录递归匹配文件和目录名，按精确、前缀、子串、有序字符排列，插入绝对路径。每次最多访问 30000 项，深度 24，返回前 100 项；默认不深入依赖和构建目录，指定子目录后可单独检索。
+- `workspace.rs` 在打开前固定路径组件，禁止“验证后再按名重开”的竞态；可逐级浏览至 `/` 或手动输入绝对路径。目录建议每页 50 条，可显示隐藏目录，不跟随符号链接。
+- Codex 消息、目标和专用 Claude 对话使用同一个 `@` 建议组件。从当前工作目录或指定子目录递归匹配文件和目录名，按精确、前缀、子串、有序字符排列，提交时使用绝对路径。每次最多访问 30000 项，深度 24，返回前 100 项；默认不深入依赖和构建目录，指定子目录后可单独检索。
 - `operations.rs` 对同一目标串行化写操作，内存保留最多 600 秒、每组 512 条去重记录；重启不保留，未知结果不自动重放。
 
 ### 7.6 状态与通知
@@ -219,11 +222,27 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 - `features/` 包含时间线、Markdown、代码复制、草稿与附件、技能/模型选择、审批卡、工具面板、终端与安装提示。
 - `transport/` 封装服务端读取、Passkey、任务请求与版本兼容；写请求统一携带 boot/asset/protocol 头。
 - 主题、语言、字体和图标均为独立实现；保留 JMux 品牌，不复制上游品牌、文案、图标、字体或测试夹具。
-- 界面证据覆盖 U01–U14；生产部署前应完成目标设备与浏览器验收。
+
+### 8.1 移动端目录与消息编辑
+
+- 启用任务写入后，新建页的 Codex 任务显式传递 `kind=codex`。空白任务只创建并命名线程，不启动模型轮次，也不占 PTY 名额。独立 Codex 终端仍走专用终端入口。名称支持中文，任务未填名称时默认取可用的目录名。
+- 初始提示通过 `/api/providers/initial/{kind}` 查询技能和工作区文件。服务端校验账号、终端能力、客户端版本和工作目录。Codex 首轮重新校验技能 ID，`/goal` 和 `/review` 使用原生命令。项目分组优先显示末级目录，重名时补充区分所需的父目录。
+- 新建会话默认从运行账号的系统主目录开始浏览，不把服务进程的隔离 `HOME` 或 `JMUX_WORKSPACE_HOME` 当成表单默认值。目录弹层中的浏览与搜索不修改待提交路径，直至点击「使用此目录」。最终路径仍由服务端校验。
+- 消息编辑保留系统原生文本框和文件选择器。无键盘尺寸信号时不主动缩小页面，可在输入框聚焦时手动开启键盘避让。`@` 引用在草稿中显示短名和标签，未编辑的引用在提交时还原为完整路径。
+- Codex 的 `/` 工具栏打开非模态技能／内置命令搜索；模型摘要打开独立选择区。运行中选择模型只修改本机下一轮草稿，不会切换正在运行的轮次。历史气泡只隐藏可识别的桌面附件包装，保留原始会话数据与图片；无法识别的文本照常展示。
+- Codex 的模型选择为独立卡片：模型列表与当前／默认标识在上方，推理强度仅显示所选模型支持的选项；`/goal` 使用专用目标表单，保留与现有会话绑定的命令请求和保存结果。设置页逐行布局主题、语言和配额开关。
+- 安装版独立窗口直接接收文本框和原生文件控件的触摸，不使用脚本代理唤起系统选择器。编辑时补测视口变化，返回前台清理手动避让状态；不把页面聚焦当作系统键盘已打开。浏览器标签页保留既有交互路径。
+- Claude 对话页断线后仅重新连接原 PTY，不重发输入。前台重试间隔为 1、2、4、8、15 秒，恢复网络或返回前台时主动探测。服务端每 25 秒发送心跳，连续 50 秒收不到客户端帧时释放独占连接，保留后台进程。
+
+### 8.2 手机工作区文件
+
+Claude 和 Codex 的文件列表及本地文档链接支持预览不超过 5 MiB 的 UTF-8 文本和 PNG、JPEG、GIF、WebP 图片。会话工作目录内可手动打开 `.env` 和下载普通文件；额外的 APK 产物目录由 `JMUX_APK_ROOTS` 显式指定。对话链接与文件详情使用同一个服务端返回的可下载大小决定按钮，下载按原始字节传输，不套用预览上限。保留会话校验、禁止符号链接和多硬链接、受保护目录限制及禁止缓存。预览图片支持双指缩放、拖动和按钮复位。
+
+下载先通过鉴权 POST 获取绑定用户、设备和会话版本的 5 分钟临时地址，系统下载器用 GET 获取文件，可用 HEAD 和单段 Range 重试。服务端固定文件描述符，按 256 KiB 分块读取，返回 UTF-8 文件名并请求代理关闭响应缓冲，默认不在页面中构建完整 Blob。文件详情另提供 64 MiB 以内的校验下载，保存前核对响应类型及完整字节数。目录路径及视图凭据不放入 URL。HTML/HTM 支持源码、交互和全屏预览。独立的 iframe 沙箱允许内嵌脚本、事件、样式和数据图片，不开放同源权限、表单、弹窗或顶层导航。CSP 禁用外部脚本和网络请求。片段路由在预览内部更新；PDF 使用本地打包的 PDF.js 按页渲染、翻页和缩放。两类预览同样限制 5 MiB。
+
+**移动端兼容**：不超过 64 MiB 的 APK 可选择「打包为 ZIP 下载」。页面以鉴权 POST 直接接收，显示进度，30 秒无数据可重试；按文件原名封装为无损 ZIP，收齐预期字节后才显示保存链接，支持文件分享的浏览器另有「分享 ZIP」。中途关闭详情会取消接收。PDF 使用兼容版 PDF.js；缺少 Worker 或 Promise.withResolvers 时在页面线程处理，普通渲染失败时也会尝试此路径。错误码 PDF-OPEN / PDF-PAGE 分别表示打开或页面绘制失败。
 
 ## 9. 验收体系
-
-### 9.1 分层原则
 
 1. 纯逻辑与 Rust 单元测试；
 2. Axum 全中间件与 in-process HTTP 契约；
@@ -232,49 +251,7 @@ SQLite 由 `src/db.rs` 管理，启动时执行幂等 schema。主要表：
 
 本地桩、合成响应、虚拟认证器和隔离 CLI 不能替代在线模型、真实设备或生产部署验收。
 
-### 9.2 常用命令
-
-从 `jmux/` 运行：
-
-```bash
-cargo check --locked --offline
-cargo test --locked --offline
-cargo clippy --locked --offline --all-targets -- -D warnings
-cargo build --release --locked --offline
-python3 tests/recovery.py target/release/jmux
-python3 tests/terminal_admission.py
-node tests/claude-probe.cjs
-JMUX_TEST_BIN=target/release/jmux JMUX_STRESS=1 node tests/shared.cjs
-```
-
-前端构建：
-
-```bash
-cd web
-npm ci --offline --no-audit --no-fund
-npm run build
-cd ..
-cargo test --locked --offline --bin jmux
-cargo clippy --locked --offline --all-targets -- -D warnings
-cargo build --release --locked --offline
-```
-
-构建后在 `web/` 验证移动端项目统计、输入法、时间线与终端入口。后五项使用隔离网络、临时 HOME 与本地模型桩，需支持 `unshare -Urn` 并已安装相应 CLI 和 tmux。
-
-```bash
-cd web
-node tests/projects.mjs
-node tests/keyboard.mjs
-node tests/activity.mjs
-node tests/terminal-entry.mjs
-node tests/notifications.mjs
-export JMUX_TEST_BIN=../target/release/jmux
-JMUX_SAVED_TEST=1 bash tests/dual.sh
-JMUX_TERMINAL_TEST=1 bash tests/dual.sh
-JMUX_VISUAL_TEST=1 bash tests/dual.sh
-unshare -Urn sh -ec 'ip link set lo up; exec node tests/gate.cjs --claude'
-unshare -Urn sh -ec 'ip link set lo up; exec node tests/gate.cjs --claude-chat'
-```
+构建和回归命令集中在[开发文档](DEVELOPMENT.md#4-本地检查)。上线前按[部署清单](DEPLOYMENT.md#12-验证清单)核对实际网络和设备。
 
 ## 10. 发布与回退
 
@@ -290,6 +267,6 @@ unshare -Urn sh -ec 'ip link set lo up; exec node tests/gate.cjs --claude-chat'
 
 - 浏览器脚本使用隔离测试目录、虚拟 Passkey、本地模型桩和临时 HTTPS/WSS；不得连接用户日常服务或凭据。
 - 日志去掉查询串、Cookie、请求和响应正文；配对码、二维码和挑战不得写入日志或报告。
-- `doctor` 只读检查目录、数据库和部署配置；`uninstall` 默认保留数据，`--purge --yes` 才删除 `~/.jmux/`。
+- `doctor` 只读检查目录、数据库和部署配置；`uninstall` 默认保留数据，`--purge --yes` 才删除实例数据目录。
 - 终止流程只停止 JMux HTTP 实例；不要停止整个进程组、复制存活 socket 或复活已撤销设备。
 - 任何真实写能力开放前，先确认动作去重、目标隔离、撤销断流、资源回收和回滚路径。
