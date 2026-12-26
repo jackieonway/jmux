@@ -25,6 +25,7 @@ export function Terminals({
 }) {
   const mirrors = !!server.capabilities.mirrorRead;
   const chat = !!server.capabilities.claudeChat;
+  const history = !!server.capabilities.claudeHistory;
   const [shared, save] = useState<TerminalRow[]>([]),
     [dedicated, keep] = useState<TerminalRow[]>([]),
     [error, fail] = useState(false),
@@ -83,7 +84,7 @@ export function Terminals({
   const [kind, chooseKind] = useState("all");
   const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (provider === "all" || row.provider === provider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
   const selected = visible.find(row => rowKey(row) === open);
-  const canArchive = (row: TerminalRow) => chat && row.provider === "claude" && !!server.capabilities.preferences;
+  const canArchive = (row: TerminalRow) => history && row.provider === "claude" && !!server.capabilities.preferences;
   async function archive(row:TerminalRow, deleting = false) {
     if (saving || !canArchive(row)) return;
     expand(""); setSaving(true); setArchiveError(false);
@@ -170,7 +171,7 @@ export function Terminals({
         {unavailable && (
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
-        {chat && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
+        {history && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
         {controls}
         {codexOnly ? (
           <p className="sub px-5">{server.providers?.codex?.available
@@ -212,7 +213,7 @@ export function Terminals({
           return (
             <article className={`terminal-session ${archiveMode ? "swipe-compact" : ""}`} key={key} data-key={key}>
               <div className="card" data-tone={state}>
-                <button className="enter" onClick={() => archiveMode ? expand(key) : go(terminalPath(row, !chat))}>
+                <button className="enter" onClick={() => archiveMode ? expand(key) : go(terminalPath(row, !chat && !(history && row.provider === "claude" && row.claudeSessionId === row.id)))}>
                   <span className="row-title">
                     <span className="logo" data-provider={row.provider}>
                       <Icon

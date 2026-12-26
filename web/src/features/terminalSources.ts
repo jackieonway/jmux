@@ -1,7 +1,7 @@
 import { read } from "../transport/read";
 import type { Row } from "./filter";
 
-type Result = { active?: number; limit?: number; sessions: (Row & { cwd?: string; archived?:boolean; generation?:unknown; codexThreadId?:string; archiveOnly?:boolean })[]; discovery?: string; tmuxRuntime?: string };
+type Result = { active?: number; limit?: number; sessions: (Row & { cwd?: string; archived?:boolean; generation?:unknown; codexThreadId?:string; claudeSessionId?:string; archiveOnly?:boolean })[]; discovery?: string; tmuxRuntime?: string };
 
 export async function terminalSource(dedicated: boolean, signal: AbortSignal) {
   const path = dedicated ? "/api/providers/dedicated" : "/api/jmux/sessions";

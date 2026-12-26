@@ -101,12 +101,12 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     read<{sessions:{id:string;title?:string;provider:string;claudeSessionId?:string}[]}>("/api/providers/dedicated", c.signal).then(result => {
       const entry = result.sessions.find(row => row.id === id);
       setTitle(entry?.title || "");
-      const supported = server.capabilities.claudeChat === true && entry?.provider === "claude" && entry.claudeSessionId === id;
+      const supported = server.capabilities.claudeHistory === true && entry?.provider === "claude" && entry.claudeSessionId === id;
       setChatAvailable(supported);
       setScreen(supported && !initialTerminal ? "chat" : "terminal");
     }).catch(() => { if (!c.signal.aborted) setScreen("terminal"); });
     return () => c.abort();
-  }, [id, initialTerminal,server.capabilities.claudeChat]);
+  }, [id, initialTerminal,server.capabilities.claudeHistory]);
   useEffect(() => {
     if (screen !== "chat") return;
     const c = new AbortController();
@@ -130,7 +130,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     return () => { c.abort(); clearInterval(timer); };
   }, [screen, id, pending]);
   useEffect(() => {
-    if (screen !== "chat" || !server.capabilities.terminalWrite || !emulator.current) return;
+    if (screen !== "chat" || !server.capabilities.claudeChat || !server.capabilities.terminalWrite || !emulator.current) return;
     setDisconnected(false);
     let cancelled = false;
     let ws: WebSocket | undefined;
@@ -359,7 +359,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     const first = detail?.messages[0];
     if (!first) return;
     const page = await read<Detail>(`${base}/history?before=${encodeURIComponent(first.id)}`, new AbortController().signal);
-    if (page.cursorLost) throw Error();
+    if (page.session.id !== id || page.cursorLost) throw Error();
     setDetail(old => old ? { ...old, messages: [...new Map([...page.messages, ...old.messages].map(row => [row.id, row])).values()], hasMore: page.hasMore } : page);
   }
   async function send() {
@@ -425,6 +425,13 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
   </header>;
   if (screen === "loading") return <>{header}<main>{t("加载中…", "Loading…")}</main></>;
   if (!chat) return <>{header}<TerminalPane autoConnect={initialTerminal} id={id} server={server} t={t} menu={menu} /></>;
+  if (!server.capabilities.claudeChat) return <div className="dedicated-chat conversation" data-phase="offline">
+    {header}
+    <small className="px-4">{t("对话记录 · 只读", "History · Read only")}</small>
+    {error && <p role="alert">{error}</p>}
+    {!error && !detail && <p>{t("正在读取对话…", "Loading conversation…")}</p>}
+    {detail && <Timeline provider="Claude" t={t} rows={transcript(detail.messages, base, true).map(row=>({...row,pictures:[]}))} earlier={detail.hasMore ? earlier : undefined} />}
+  </div>;
   return <div className="dedicated-chat conversation" data-phase={connected ? "live" : "offline"}>
     {header}
     {connected && <span className="sr-only">{t("已连接 Claude", "Connected to Claude")}</span>}

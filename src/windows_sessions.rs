@@ -77,7 +77,10 @@ impl Replay {
     }
 }
 
+mod claude;
+
 struct Terminal {
+    claude: Option<claude::Binding>,
     info: Mutex<Value>,
     replay: Arc<Mutex<Replay>>,
     updated: watch::Sender<()>,
@@ -311,6 +314,7 @@ impl Sessions {
         let updated = watch::channel(()).0;
         let ring = replay.clone();
         let wake = updated.clone();
+        let started = std::time::SystemTime::now();
         let child = conpty::spawn(&program, &args, &dir.path, move |b| {
             ring.lock().unwrap().append(b);
             wake.send_replace(());
@@ -321,6 +325,7 @@ impl Sessions {
             "dedicated":true,"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
         let (tx, rx) = mpsc::sync_channel::<Pending>(32);
         let term = Arc::new(Terminal {
+            claude: claude::Binding::new(&spec, key.1, &child.process, started),
             info: Mutex::new(info.clone()),
             replay,
             updated,

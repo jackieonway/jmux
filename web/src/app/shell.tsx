@@ -45,7 +45,7 @@ export function Shell({ server }: { server: Server }) {
     dedicated: t("专用终端", "Dedicated"),
     "codex-task": "Codex",
   };
-  const { taskRead, mirrorRead, claudeChat, quota } = server.capabilities;
+  const { taskRead, mirrorRead, claudeHistory, quota } = server.capabilities;
   const supported = (tab: string) => {
     if (tab === "codex-task") return taskRead;
     if (tab === "terminal" || tab === "session") return mirrorRead;
@@ -183,7 +183,7 @@ export function Shell({ server }: { server: Server }) {
           </header>}
           {route.name === "dedicated" ? (
             <DedicatedSession
-              terminal={!claudeChat || route.terminal}
+              terminal={!claudeHistory || route.terminal}
               back={back}
               drafts={claudeDrafts}
               menu={{ open: panel, back, panel: route.panel }}

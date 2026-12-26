@@ -342,3 +342,30 @@ pub fn running_marker() -> io::Result<OwnedHandle> {
         Ok(OwnedHandle::from_raw_handle(h))
     }
 }
+
+/// 使用已经打开的文件句柄核对所有者，不按路径二次查询。
+pub fn owns_file(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let Ok(user) = User::current() else {
+        return false;
+    };
+    // SAFETY: 文件和当前用户令牌一直有效，owner 指针仅在描述符释放前使用。
+    unsafe {
+        let (mut owner, mut sd) = (null_mut(), null_mut());
+        if GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        ) != 0
+        {
+            return false;
+        }
+        let _sd = Local(sd);
+        !owner.is_null() && EqualSid(owner, user.sid()) != 0
+    }
+}

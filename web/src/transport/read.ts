@@ -16,6 +16,7 @@ export type Server = {
     tmuxDiscovery?: boolean;
     terminalRecovery?: boolean;
     claudeChat?: boolean;
+    claudeHistory?: boolean;
     terminalWrite?: boolean;
     preferences?: boolean;
     taskWrite?: boolean;
@@ -38,6 +39,7 @@ export function normalizeServer(server: Server): Server {
     notifications: enabled(c.notifications),
     mirrorRead: enabled(c.mirrorRead ?? (legacy ? c.tmuxDiscovery : undefined)),
     claudeChat: enabled(c.claudeChat),
+    claudeHistory: c.claudeHistory === true || enabled(c.claudeChat),
   }};
 }
 

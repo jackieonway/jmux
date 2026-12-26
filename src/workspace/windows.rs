@@ -35,6 +35,10 @@ fn valid(name: &str) -> bool {
 }
 
 fn local(input: &str) -> Option<PathBuf> {
+    local_path(input, false)
+}
+
+fn local_path(input: &str, private_config: bool) -> Option<PathBuf> {
     let s = input.replace('/', "\\");
     let b = s.as_bytes();
     if b.len() < 3 || b.len() > 4096 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" {
@@ -44,7 +48,7 @@ fn local(input: &str) -> Option<PathBuf> {
     let tail = s[3..].strip_suffix('\\').unwrap_or(&s[3..]);
     if !tail.is_empty() {
         for name in tail.split('\\') {
-            if !valid(name) {
+            if !valid(name) && !(private_config && name.eq_ignore_ascii_case(".claude")) {
                 return None;
             }
             path.push(name);
@@ -61,11 +65,17 @@ fn pin(path: &Path, identity: &mut Sha256) -> Option<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
+    identify(&file, path, identity, true)?;
+    Some(file)
+}
+
+fn identify(file: &File, path: &Path, identity: &mut Sha256, directory: bool) -> Option<()> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file 持有此次查询的目录句柄，输出缓冲区有效。
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-            != FILE_ATTRIBUTE_DIRECTORY
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
     {
         return None;
     }
@@ -101,7 +111,42 @@ fn pin(path: &Path, identity: &mut Sha256) -> Option<File> {
     ] {
         identity.update(v.to_le_bytes());
     }
-    Some(file)
+    Some(())
+}
+
+/// 只允许按固定布局打开本机 CLI 的确切 UUID。绝不扫描相邻项目或导入私人历史。
+pub fn claude_transcript(cwd: &str, session: uuid::Uuid) -> Option<(File, String)> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home_dir().join(".claude"));
+    let config = local_path(config.to_str()?, true)?;
+    let project: String = cwd
+        .encode_utf16()
+        .map(|unit| {
+            u8::try_from(unit)
+                .ok()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(char::from)
+                .unwrap_or('-')
+        })
+        .collect();
+    let parent = config.join("projects").join(project);
+    let pinned = open(&parent, "")?;
+    let path = pinned.path.join(format!("{session}.jsonl"));
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+        .ok()?;
+    let mut identity = Sha256::new();
+    identity.update(pinned.id.as_bytes());
+    identify(&file, &path, &mut identity, false)?;
+    if !crate::windows_data::owns_file(&file) {
+        return None;
+    }
+    Some((file, format!("{:x}", identity.finalize())))
 }
 
 fn open(root: &Path, input: &str) -> Option<Directory> {

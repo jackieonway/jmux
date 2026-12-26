@@ -385,28 +385,7 @@ fn claude_messages(
                 return Err(failed());
             }
             let (messages, observed) = crate::transcript::read_claude_session(file, id);
-            if let Some(effort) = observed.effort {
-                meta["effort"] = json!(effort);
-            }
-            let mut goal = observed.goal;
-            if !goal.is_null() {
-                let end = if goal["status"] == "active" {
-                    crate::util::now_ms()
-                } else {
-                    goal["at"].as_i64().unwrap_or_default()
-                };
-                let elapsed = (end - goal["start"].as_i64().unwrap_or(end)).max(0) / 1000;
-                goal["timeUsedSeconds"] = json!(elapsed);
-                let saved = &meta["goalControl"];
-                if saved["event"] == goal["event"] {
-                    if saved["status"] == "deleted" {
-                        goal = Value::Null;
-                    } else if saved["status"] == "paused" {
-                        goal["status"] = json!("paused");
-                    }
-                }
-            }
-            meta["goal"] = goal;
+            crate::transcript::apply_claude_state(&mut meta, observed);
             messages
         }
         Err(_) if !path.exists() => Vec::new(),
@@ -414,41 +393,6 @@ fn claude_messages(
     };
     Ok((meta, messages))
 }
-fn active_claude_model(messages: &[crate::transcript::NormalizedMessage]) -> Option<&str> {
-    messages.iter().rev().find_map(|m| {
-        if m.role == "user" {
-            let stdout = m
-                .content
-                .strip_prefix("<local-command-stdout>Set model to ")?;
-            let model = stdout
-                .trim_start_matches('`')
-                .split(['`', ' ', '<', '\n'])
-                .next()?;
-            return crate::tmux::is_claude_model_value(model).then_some(model);
-        }
-        m.model
-            .as_deref()
-            .filter(|id| !id.trim().is_empty() && !id.starts_with('<'))
-    })
-}
-
-#[test]
-fn model_switch_takes_effect_before_next_response() {
-    use crate::transcript::NormalizedMessage;
-    let answer = |id: &str| NormalizedMessage {
-        role: "assistant".into(),
-        model: Some(id.into()),
-        ..Default::default()
-    };
-    let mut rows = vec![answer("previous"), NormalizedMessage {
-        role:"user".into(), content:"<local-command-stdout>Set model to `gateway/model` and saved as your default for new sessions</local-command-stdout>".into(),
-        ..Default::default()
-    }];
-    assert_eq!(active_claude_model(&rows), Some("gateway/model"));
-    rows.push(answer("actual"));
-    assert_eq!(active_claude_model(&rows), Some("actual"));
-}
-
 pub fn claude_history(
     state: &AppState,
     user: i64,
@@ -456,19 +400,7 @@ pub fn claude_history(
     before: Option<&str>,
 ) -> Result<Value, AppError> {
     let (meta, messages) = claude_messages(state, user, id)?;
-    let cwd = meta["cwd"].as_str().ok_or_else(failed)?;
-    let observed_model = active_claude_model(&messages);
-    let model = observed_model.map(str::to_owned).or_else(|| {
-        meta["model"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned)
-    });
-    let page = crate::transcript::slice_history_page(&messages, 100, before);
-    let (messages, has_more, total, cursor_lost) = crate::transcript::history_page_json(&page);
-    Ok(
-        json!({"goal":meta["goal"],"session":{"id":id,"title":meta["title"],"provider":"claude","model":model,"effort":meta["effort"],"cwd":cwd},"messages":messages,"hasMore":has_more,"total":total,"cursorLost":cursor_lost}),
-    )
+    crate::transcript::dedicated_history(&meta, &messages, id, before)
 }
 
 // Only annotate a confirmed native goal event. Never drive a terminal from HTTP.

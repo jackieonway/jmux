@@ -73,12 +73,27 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     #[cfg(target_os = "linux")]
     let mut sessions = crate::dedicated::list(&state, session.user.id);
     #[cfg(windows)]
-    let sessions = state.terminals.list(session.user.id);
+    let mut sessions = {
+        let terminals = state.terminals.clone();
+        let user = session.user.id;
+        if crate::capabilities::Capability::Terminal.enabled() {
+            let Ok(rows) =
+                tokio::task::spawn_blocking(move || terminals.transcript_rows(user)).await
+            else {
+                return AppError::bare(503, "Terminal list unavailable").into_response();
+            };
+            if require_auth(&state, &headers).is_err() {
+                return AppError::bare(401, "Unauthorized").into_response();
+            }
+            rows
+        } else {
+            terminals.list(user)
+        }
+    };
     #[cfg(not(any(windows, target_os = "linux")))]
     let mut sessions = Vec::<serde_json::Value>::new();
 
     let active = sessions.len();
-    #[cfg(not(windows))]
     if let Err(e) = super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions)
     {
         return e.into_response();
@@ -106,7 +121,27 @@ pub async fn dedicated_history(
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(e) => e.into_response(),
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let terminals = state.terminals.clone();
+        let user = session.user.id;
+        let detail =
+            tokio::task::spawn_blocking(move || terminals.history(user, &id, before.as_deref()))
+                .await;
+        if let Err(r) = require_auth(&state, &headers) {
+            return r;
+        }
+        match detail {
+            Ok(Some(data)) => json_response(StatusCode::OK, &data),
+            _ => AppError::new(
+                404,
+                "TRANSCRIPT_UNAVAILABLE",
+                "未找到可核验的 Claude 转录，请使用原终端。",
+            )
+            .into_response(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (id, before);
         AppError::bare(503, "Unsupported platform").into_response()

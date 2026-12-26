@@ -90,6 +90,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "contractVersion":1,"taskRead":linux,"codexControl":control,
         "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":linux,
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux,
+        "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
     }})).into_response()
@@ -154,6 +155,10 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             if (path.starts_with("/api/jmux/")
                 || path.starts_with("/api/providers/")
                 || path.starts_with("/api/settings/"))
+                && !(matches!(
+                    path,
+                    "/api/providers/dedicated/{id}/history" | "/api/jmux/claude/archive"
+                ) && Terminal.enabled())
                 && !matches!(
                     path,
                     "/api/jmux/capabilities"

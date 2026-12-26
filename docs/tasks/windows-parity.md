@@ -72,12 +72,12 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | --- | --- | --- | --- | --- | --- |
 | P01 | 对齐能力契约与入口判断 | COMPLETED | - | 3195082 | 能力矩阵、兼容解析及路由契约测试 |
 | P02 | 支持显式多工作区 | COMPLETED | P01 | 0b5bef9 | 多根解析、选择器及原生路径回归 |
-| P03 | 验证并接入 Codex 本机控制通道 | IN_PROGRESS | P01 | - | 传输适配、协议夹具与 Windows 原生可行性记录 |
+| P03 | 验证并接入 Codex 本机控制通道 | BLOCKED | P01 | - | 传输适配、协议夹具与 Windows 原生可行性记录 |
 | P04 | 恢复 Codex 项目与历史浏览 | NOT_STARTED | P02、P03 | - | 项目页、只读详情和双游标回归 |
 | P05 | 接通 Codex 新建与轮次写入 | NOT_STARTED | P04 | - | 新建与轮次控制链路、协议及浏览器测试 |
 | P06 | 对齐 Codex 审批、提问和目标 | NOT_STARTED | P05 | - | 交互卡片、命令适配与竞争测试 |
 | P07 | 绑定 Codex 会话终端与归档操作 | NOT_STARTED | P05 | - | 线程归属校验、终端选择与归档回归 |
-| P08 | 绑定 Claude 转录与历史归档 | IN_PROGRESS | P02 | - | 转录定位、历史接口、归档列表及隔离夹具 |
+| P08 | 绑定 Claude 转录与历史归档 | COMPLETED | P02 | - | 转录定位、历史接口、归档列表及隔离夹具 |
 | P09 | 接通 Claude 对话与交互工具 | NOT_STARTED | P08 | - | 聊天入口、控制接口、转录回执及交互夹具 |
 | P10 | 对齐工作区引用与文件预览 | NOT_STARTED | P05、P09 | - | Windows 文件读取接口、引用与预览用例 |
 | P11 | 对齐上传和附件派发 | NOT_STARTED | P10 | - | 两条附件链路与限额、清理测试 |
@@ -88,7 +88,7 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | cbe1511 | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
 | P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
 | P18 | 明确接入只读镜像 | NOT_STARTED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
-| P19 | 统一独立 Codex 卡片自动连接 | COMPLETED | P01 | - | 统一入口与三端浏览器回归 |
+| P19 | 统一独立 Codex 卡片自动连接 | COMPLETED | P01 | 57c0e20 | 统一入口与三端浏览器回归 |
 | P20 | 建立逐页与逐操作对照回归 | NOT_STARTED | P06、P11、P12、P14、P15、P17、P18、P19 | - | 可重复运行的自动化矩阵、脱敏对照索引及差异清单 |
 | P21 | 验收同一候选四环境实机矩阵 | NOT_STARTED | P20 | - | 拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据 |
 
@@ -175,7 +175,7 @@ P01。
 ### P03 · 验证并接入 Codex 本机控制通道
 
 #### 状态
-IN_PROGRESS
+BLOCKED
 
 #### 目标
 让 Windows 能对同一用户的 App Server 发起请求并订阅事件。
@@ -207,6 +207,8 @@ P01。
 
 #### 备注
 Q2 仅约定探测顺序，真实可用性待验。
+
+2026-12-26 · Q2 优先探测本机共享端点。Win11 x64 26300 普通用户，%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\codex.exe --version 为 0.130.0-alpha.5。现有 App Server 未暴露 app-server-control.sock，未发现受支持的同实例控制地址。--remote unix:// 返回 invalid remote address，仅支持 ws/wss。未接管桌面进程。隔离运行 python -X utf8 tests/windows_control.py，原生 AF_UNIX + 官方 app-server proxy --sock 通过初始化、非空 model/list、临时线程跨连接回读、已落盘线程恢复、同一 turn/started、重连、超时、宽 ACL 和伪造端点拒绝。空线程起初没有 rollout，等待本地测试轮次落盘后通过。按验收约定单独启动的服务仅作验证，不能证明既有用户线程或不同登录用户间的隔离。恢复需同用户已运行且明确提供共享控制的实例和可对照的授权测试线程。未提交 src/codex.rs、src/codex/runtime.rs、src/codex/windows_control.rs、src/windows_data.rs 的 verify_private_dir、tests/windows_control.py。
 
 ### P04 · 恢复 Codex 项目与历史浏览
 
@@ -355,7 +357,7 @@ P05。
 ### P08 · 绑定 Claude 转录与历史归档
 
 #### 状态
-IN_PROGRESS
+COMPLETED
 
 #### 目标
 在正确的 Claude 会话读取历史并管理归档。
@@ -376,8 +378,8 @@ CLI 会话标识、转录归属、历史分页、归档快照与恢复。
 转录定位、历史接口、归档列表及隔离夹具。
 
 #### 验收标准
-- [ ] 同目录两个 Claude 会话、伪造 ID、文件轮换、分页及绑定缺失均不串记录，无可靠绑定时仍能打开原终端。
-- [ ] 归档后进程保活且计入容量，离线快照仍可查。恢复不重启进程，二次确认删除只移除 JMux 记录。
+- [x] 同目录两个 Claude 会话、伪造 ID、文件轮换、分页及绑定缺失均不串记录，无可靠绑定时仍能打开原终端。
+- [x] 归档后进程保活且计入容量，离线快照仍可查。恢复不重启进程，二次确认删除只移除 JMux 记录。
 
 #### 风险
 Windows CLI 安装方式可能改变配置目录。
@@ -387,6 +389,8 @@ P02。
 
 #### 备注
 P09 验证聊天写入，P18 验证镜像记录。
+
+2026-12-26 · 见[历史与归档验证](../validation/windows-claude.md)。Win11 普通账号 Claude Code 2.1.76 + 回环桩核对本机记录结构，ConPTY 合成双会话 claude_binding_contract 及 windows_contract 通过，伪造、跨账号、轮换、分页、归档保活和删除均覆盖。WSL2 64/64、严格 clippy、fmt、5 组浏览器通过。
 
 ### P09 · 接通 Claude 对话与交互工具
 
@@ -864,7 +868,7 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 
 ## 5. 当前执行指针
 
-- 当前单元 **P03**，状态 `IN_PROGRESS`。见第 4 节备注和第 9 节。
+- 当前单元 **P09**，状态 `NOT_STARTED`。见第 4 节备注和第 9 节。
 - 首次执行记录 `git status --short --branch`、`git worktree list`、本地及远端基线。当前工作区包含大量首版已修改及未跟踪文件，单独检出 f1897fb 会缺少实现。优先从已有首版可追溯提交建立后续工作区。尚无该提交时，先在隔离副本核验必要源码和差异，保留来源清单，不把原改动计入 P 提交。若无法安全分离，记录具体路径和恢复条件，继续独立验证。
 - W01 的 Windows 10 缺口不阻止 P01 或独立开发，仍约束最终交接。P01 后优先验证 P03，P02、P13、P16 和 P19 可独立推进，检查第 3 节依赖后再调整顺序。遇阻回填第 4 节备注及第 9 节证据。
 - 执行分支（Execution Branch）为 `feature/windows-parity`，独立工作树 `../jmux-parity`。原分支 `feature/windows-x64@f1897fb`，已 fetch，dev 与 origin/dev 均为 ee19475。
@@ -880,9 +884,7 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 | 2026-12-26 | 三端点独立 Codex 终端卡片统一自动连接，保留独占和冲突提示 | 用户确认 | P19 同步改变 Linux 与 WSL2 的既有交互 |
 | 2026-12-26 | 默认沿用首版双 Windows 验收，另列 Linux 与 WSL2，采用同版实测 | 既有双系统要求及本次对齐范围 | P20 模拟与 P21 实机独立记录 |
 | 2026-12-26 | Q1–Q5 采用下表建议作为规划假设，未确认的上游可用性由原生测试决定 | 避免将设计选项记成已实现事实 | 执行时记录实际选择及偏差，不能据此跳过验收 |
-
 | 2026-12-26 | 用户授权连续执行 P01–P21，逐阶段测试、本地提交，受阻转到依赖满足的单元 | 保护原现场，按第 5 节采用独立副本，优先 Win11，Q1–Q5 按默认执行 | 不合并、推送、发布、部署或改防火墙 |
-
 | 2026-12-26 | 用户授权并行，P02、P13、P16 在独立临时副本验证，P03 优先原生探测 | P01 已通过 | 主工作树按阶段串行集成及提交 |
 
 ## 7. 待决问题
@@ -904,8 +906,9 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 | `/tmp/jmux-parity-01a2b136`、Windows `%LOCALAPPDATA%\Temp\jmux-parity-01a2b136` | P01 | 台账辅助脚本、日志、原生构建与隔离测试 | 结束进程后移除两个新建目录 | ACTIVE |
 | 临时目录 jmux-p02-01a2b136、jmux-parity-p13-01a2b136（/tmp 与 Windows %LOCALAPPDATA%\Temp 下） | P02、P13 | 并行测试 | 各自清除后复核 | CLEANED |
 | Windows %LOCALAPPDATA%\Temp\jmux-p16-01a2b136 | P16 | 并行验证 | 无存活进程，已删除副本 | CLEANED |
-| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p08-01a2b136 | P08 | 并行隔离测试 | 复核清理 | ACTIVE |
+| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p08-01a2b136 | P08 | 并行隔离测试 | 已清理并复核 | CLEANED |
 | `/tmp/jmux-parity-p19-01a2b136` | P19 | 并行隔离测试 | 已确认删除 | CLEANED |
+| `/tmp/jmux-parity-comparison-01a2b136` | P20 前置检查 | 合成数据对照 | 清理构建副本 | ACTIVE |
 
 仅用 `ACTIVE`、`CLEANED`。登记一次性脚本、测试账号目录、数据库、临时代理、IPC、证书、浏览器资料、截图和安装副本。写明归属、清理方法及复查结果，禁止记录凭据。长期单测、可复用合成夹具、脱敏报告随对应单元交付。首版产物仍由 W 台账管理，不删除既有用户材料。
 
@@ -962,6 +965,10 @@ PENDING
 
 - P19 · 独立 Codex 专用卡片直接尝试一次独占连接，手动断开不抢回。回退匹配 Web 即可。
 
+- P03 · 既有 Windows 控制通道未获验证，保持任务接口关闭，不设置公网监听，不改变原 CLI。
+
+- P08 · claudeHistory 需可靠绑定，归档复用 app_config 快照，不保存对话正文，无新配置与迁移。
+
 ### 发布后检查与回退计划
 
 - [ ] 获准上线后核对健康响应、版本、配对、旧连接失效、控制通道、任务归属、下载、配额、推送与原进程接回。发现越权、错误目标、重复写入或孤儿进程时立即停用相关能力并记录影响范围。
@@ -978,3 +985,5 @@ PENDING
 | v0.5 | 2026-12-26 | P13 COMPLETED，增加 Windows 网络、Linux 容量与 CLI 检测，未知及过期按字段展示。无新增配置与迁移。 |
 | v0.6 | 2026-12-26 | P16 COMPLETED，新增同一 exe 内部代理及私有管道。P17 前保留进程内默认策略，无配置或数据迁移。 |
 | v0.7 | 2026-12-26 | P19 COMPLETED，独立 Codex 专用卡片直接尝试一次独占连接，手动断开不抢回。回退匹配 Web 即可。 |
+| v0.8 | 2026-12-26 | P03 BLOCKED，既有 Windows 控制通道未获验证，保持任务接口关闭，不设置公网监听，不改变原 CLI。 |
+| v0.9 | 2026-12-26 | P08 COMPLETED，claudeHistory 需可靠绑定，归档复用 app_config 快照，不保存对话正文，无新配置与迁移。 |

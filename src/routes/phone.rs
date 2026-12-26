@@ -374,6 +374,10 @@ pub async fn archive_claude(
     if !matches!(kind, "session" | "dedicated") || id.is_empty() || id.len() > 256 {
         return session_not_found().into_response();
     }
+    #[cfg(windows)]
+    if kind != "dedicated" {
+        return session_not_found().into_response();
+    }
     let deleting = args.get("delete").and_then(Value::as_bool) == Some(true);
     let user = session.user.id;
     static MANAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -395,6 +399,12 @@ pub async fn archive_claude(
                 Ok((_, mut map)) => map.remove(id).map(|v| v.summary),
                 Err(e) => return e.into_response(),
             },
+            #[cfg(windows)]
+            "dedicated" => state
+                .terminals
+                .list(user)
+                .into_iter()
+                .find(|v| v["id"] == id),
             #[cfg(target_os = "linux")]
             "dedicated" => crate::dedicated::list(&state, user)
                 .into_iter()

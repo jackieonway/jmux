@@ -499,6 +499,10 @@ fn parse_transcript_line(line: &str, fallback_id: &str) -> Option<Vec<Normalized
         return None;
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
+    parse_transcript_value(&value, fallback_id)
+}
+
+fn parse_transcript_value(value: &Value, fallback_id: &str) -> Option<Vec<NormalizedMessage>> {
     let obj = value.as_object()?;
     let entry_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let timestamp = obj
@@ -897,6 +901,89 @@ impl ClaudeState {
         }
     }
 }
+pub fn apply_claude_state(meta: &mut Value, observed: ClaudeState) {
+    if let Some(effort) = observed.effort {
+        meta["effort"] = json!(effort);
+    }
+    let mut goal = observed.goal;
+    if !goal.is_null() {
+        let end = if goal["status"] == "active" {
+            crate::util::now_ms()
+        } else {
+            goal["at"].as_i64().unwrap_or_default()
+        };
+        let elapsed = (end - goal["start"].as_i64().unwrap_or(end)).max(0) / 1000;
+        goal["timeUsedSeconds"] = json!(elapsed);
+        let saved = &meta["goalControl"];
+        if saved["event"] == goal["event"] {
+            if saved["status"] == "deleted" {
+                goal = Value::Null;
+            } else if saved["status"] == "paused" {
+                goal["status"] = json!("paused");
+            }
+        }
+    }
+    meta["goal"] = goal;
+}
+
+fn active_claude_model(messages: &[crate::transcript::NormalizedMessage]) -> Option<&str> {
+    messages.iter().rev().find_map(|m| {
+        if m.role == "user" {
+            let stdout = m
+                .content
+                .strip_prefix("<local-command-stdout>Set model to ")?;
+            let model = stdout
+                .trim_start_matches('`')
+                .split(['`', ' ', '<', '\n'])
+                .next()?;
+            return crate::tmux::is_claude_model_value(model).then_some(model);
+        }
+        m.model
+            .as_deref()
+            .filter(|id| !id.trim().is_empty() && !id.starts_with('<'))
+    })
+}
+
+#[test]
+fn model_switch_takes_effect_before_next_response() {
+    use crate::transcript::NormalizedMessage;
+    let answer = |id: &str| NormalizedMessage {
+        role: "assistant".into(),
+        model: Some(id.into()),
+        ..Default::default()
+    };
+    let mut rows = vec![answer("previous"), NormalizedMessage {
+        role:"user".into(), content:"<local-command-stdout>Set model to `gateway/model` and saved as your default for new sessions</local-command-stdout>".into(),
+        ..Default::default()
+    }];
+    assert_eq!(active_claude_model(&rows), Some("gateway/model"));
+    rows.push(answer("actual"));
+    assert_eq!(active_claude_model(&rows), Some("actual"));
+}
+
+pub fn dedicated_history(
+    meta: &Value,
+    messages: &[NormalizedMessage],
+    id: &str,
+    before: Option<&str>,
+) -> Result<Value, AppError> {
+    let cwd = meta["cwd"]
+        .as_str()
+        .ok_or_else(|| AppError::bare(404, "Session unavailable"))?;
+    let observed_model = active_claude_model(messages);
+    let model = observed_model.map(str::to_owned).or_else(|| {
+        meta["model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    });
+    let page = crate::transcript::slice_history_page(messages, 100, before);
+    let (messages, has_more, total, cursor_lost) = crate::transcript::history_page_json(&page);
+    Ok(
+        json!({"goal":meta["goal"],"session":{"id":id,"title":meta["title"],"provider":"claude","model":model,"effort":meta["effort"],"cwd":cwd},"messages":messages,"hasMore":has_more,"total":total,"cursorLost":cursor_lost}),
+    )
+}
+
 pub fn read_claude_session(mut file: fs::File, id: &str) -> (Vec<NormalizedMessage>, ClaudeState) {
     let mut state = ClaudeState::default();
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -929,6 +1016,60 @@ pub fn read_claude_session(mut file: fs::File, id: &str) -> (Vec<NormalizedMessa
         }
     }
     (merge_tool_results(raw), state)
+}
+
+/// Windows 仅呈现通过会话和启动目录双重校验的主线程记录。
+#[cfg(windows)]
+pub fn verified_claude_session(
+    mut file: fs::File,
+    id: &str,
+    cwd: &str,
+) -> Option<(Vec<NormalizedMessage>, ClaudeState)> {
+    const HISTORY_BYTES: u64 = 32 * 1024 * 1024;
+    let size = file.metadata().ok()?.len();
+    let start = size.saturating_sub(HISTORY_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(size - start).read_to_end(&mut buf).ok()?;
+    let mut state = ClaudeState::default();
+    let mut messages = Vec::new();
+    let mut verified = false;
+    let mut lines = buf.split_inclusive(|c| *c == b'\n');
+    if start > 0 {
+        lines.next();
+    }
+    for line in lines {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let row: Value = serde_json::from_slice(line).ok()?;
+        if row["isSidechain"] == true {
+            continue;
+        }
+        if !matches!(
+            row["type"].as_str(),
+            Some("user" | "assistant" | "attachment" | "system")
+        ) {
+            continue;
+        }
+        if row["sessionId"] != id
+            || row["cwd"]
+                .as_str()
+                .is_none_or(|path| !path.eq_ignore_ascii_case(cwd))
+        {
+            return None;
+        }
+        let uuid = row["uuid"].as_str().filter(|s| !s.is_empty())?;
+        verified = true;
+        state.observe(&row, id);
+        if let Some(mut turns) = parse_transcript_value(&row, uuid) {
+            messages.append(&mut turns);
+        }
+    }
+    verified.then(|| (merge_tool_results(messages), state))
 }
 
 /// Loads normalized Claude messages from the persisted session record path.
