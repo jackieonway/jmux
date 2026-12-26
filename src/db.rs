@@ -326,6 +326,26 @@ impl Db {
             .flatten()
     }
 
+    pub fn config_values_with_prefix(&self, prefix: &str) -> rusqlite::Result<Vec<String>> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard
+            .prepare("SELECT value FROM app_config WHERE key GLOB (? || '*') AND value != ''")?;
+        let rows = stmt.query_map(params![prefix], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn compare_pty(&self, id: uuid::Uuid, old: &str, value: &str) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE app_config SET value=? WHERE key=? AND value=?",
+                params![value, format!("pty:{id}"), old],
+            )
+            .ok()
+            == Some(1)
+    }
     #[cfg(target_os = "linux")]
     pub fn update_pty(&self, id: uuid::Uuid, value: &str) -> bool {
         self.conn

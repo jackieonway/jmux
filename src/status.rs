@@ -772,7 +772,6 @@ if out:
     except Exception:
         pass
 PY
-printf '%s' "$input"
 "#;
 
 pub fn enable_claude_quota() -> Result<(), crate::errors::AppError> {

@@ -19,6 +19,7 @@ use crate::state::AppState;
 
 use crate::util::json_response;
 
+pub(crate) const TERMINAL_LIMIT: usize = 16;
 const MAX_SPAWN_PROMPT_LENGTH: usize = 16_000;
 
 fn valid_spawn_name(name: &str) -> bool {
@@ -65,8 +66,15 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     #[cfg(not(target_os = "linux"))]
     let mut sessions = Vec::<serde_json::Value>::new();
 
-    super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions);
-    json_response(StatusCode::OK, &json!({"sessions":sessions}))
+    let active = sessions.len();
+    if let Err(e) = super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions)
+    {
+        return e.into_response();
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({"sessions":sessions,"active":active,"limit":TERMINAL_LIMIT}),
+    )
 }
 
 pub async fn dedicated_history(
@@ -221,6 +229,31 @@ pub async fn dedicated_attachments(
     }
 }
 
+pub async fn dedicated_goal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let parsed = match parse_json_body(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    #[cfg(target_os = "linux")]
+    match crate::dedicated::mark_goal(&state, session.user.id, &id, &parsed) {
+        Ok(v) => json_response(StatusCode::OK, &v),
+        Err(e) => e.into_response(),
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (session, id, parsed);
+        AppError::bare(503, "Unsupported platform").into_response()
+    }
+}
 pub async fn dedicated_skills(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -528,25 +561,41 @@ pub async fn dir_suggestions(
         return AppError::bare(403, "Disabled").into_response();
     }
     let params = query_params(&uri);
-    let home = crate::config::workspace_home();
+    let home = if params.get("scope").is_some_and(|v| v == "account") {
+        crate::config::account_home()
+    } else {
+        crate::config::workspace_home()
+    };
     let prefix = params.get("prefix").map(String::as_str).unwrap_or_default();
     let page = params.get("page").and_then(|v| v.parse().ok()).unwrap_or(0);
-    match directory_page(
+    match directory_page_matching(
         &home,
         prefix,
         page,
         params.get("hidden").is_some_and(|v| v == "1"),
+        params.get("q").map(String::as_str).unwrap_or(""),
     ) {
         Some(data) => json_response(StatusCode::OK, &json!({"success":true,"data":data})),
         None => AppError::bare(400, "Directory unavailable").into_response(),
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn directory_page(
     home: &Path,
     input: &str,
     page: usize,
     hidden: bool,
+) -> Option<serde_json::Value> {
+    directory_page_matching(home, input, page, hidden, "")
+}
+
+fn directory_page_matching(
+    home: &Path,
+    input: &str,
+    page: usize,
+    hidden: bool,
+    query: &str,
 ) -> Option<serde_json::Value> {
     if input.len() > 4096 || input.chars().any(char::is_control) {
         return None;
@@ -562,6 +611,7 @@ fn directory_page(
     let exact = (fragment != ".")
         .then(|| crate::workspace::open(&path, true).ok())
         .flatten();
+    let exact_directory = exact.is_some();
     let (dir, parent, fragment) = if let Some(dir) = exact {
         (dir, path.as_path(), "")
     } else {
@@ -572,6 +622,7 @@ fn directory_page(
         (crate::workspace::open(parent, true).ok()?, parent, fragment)
     };
     let filter = fragment.to_lowercase();
+    let query = query.trim().to_lowercase();
     let mut dirs: Vec<_> = crate::workspace::entries(&dir)
         .ok()?
         .flatten()
@@ -581,6 +632,7 @@ fn directory_page(
                 || !crate::workspace::allowed(&name)
                 || (!hidden && !fragment.starts_with('.') && name.starts_with('.'))
                 || !name.to_lowercase().starts_with(&filter)
+                || !name.to_lowercase().contains(&query)
             {
                 return None;
             }
@@ -590,7 +642,7 @@ fn directory_page(
     dirs.sort();
     let start = page.saturating_mul(50);
     Some(
-        json!({"home":home, "suggestions":dirs.get(start..dirs.len().min(start.saturating_add(50))).unwrap_or_default(),"hasMore":dirs.len()>start.saturating_add(50),"fullAccessEnabled":true}),
+        json!({"home":home, "exact":exact_directory, "suggestions":dirs.get(start..dirs.len().min(start.saturating_add(50))).unwrap_or_default(),"hasMore":dirs.len()>start.saturating_add(50),"fullAccessEnabled":true}),
     )
 }
 

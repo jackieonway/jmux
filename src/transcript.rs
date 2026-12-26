@@ -601,7 +601,7 @@ fn parse_transcript_line(line: &str, fallback_id: &str) -> Option<Vec<Normalized
                     ..Default::default()
                 };
                 if let Some((name, args)) = parse_command_echo(text) {
-                    if name == "/model" {
+                    if name.starts_with('/') {
                         msg.command_name = Some(name.clone());
                         msg.command_args = Some(args);
                         msg.is_local_command = true;
@@ -837,7 +837,68 @@ pub fn read_claude_transcript(path: &Path) -> Vec<NormalizedMessage> {
     read_claude_file(file)
 }
 
-pub fn read_claude_file(mut file: fs::File) -> Vec<NormalizedMessage> {
+pub fn read_claude_file(file: fs::File) -> Vec<NormalizedMessage> {
+    read_claude_session(file, "").0
+}
+
+#[derive(Default)]
+pub struct ClaudeState {
+    pub goal: Value,
+    pub effort: Option<String>,
+}
+impl ClaudeState {
+    fn observe(&mut self, row: &Value, id: &str) {
+        if row["sessionId"] != id || row["isSidechain"] == true {
+            return;
+        }
+        let a = &row["attachment"];
+        if row["type"] == "attachment" && a["type"] == "goal_status" && a["met"].is_boolean() {
+            let (Some(condition), Some(event), Some(at)) = (
+                a["condition"].as_str(),
+                row["uuid"].as_str(),
+                row["timestamp"]
+                    .as_str()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()),
+            ) else {
+                return;
+            };
+            let now = at.timestamp_millis();
+            let start = if self.goal["objective"] == condition && self.goal["status"] == "active" {
+                self.goal["start"].as_i64().unwrap_or(now)
+            } else {
+                now
+            };
+            self.goal = json!({"objective":condition,"event":event,"start":start,"at":now,"status":if a["met"]==true {"complete"}else{"active"}});
+        }
+        if row["type"] == "system"
+            && row["commandRun"]["command"] == "goal"
+            && row["commandRun"]["args"] == "clear"
+            && self.goal["status"] == "complete"
+        {
+            self.goal["status"] = json!("cleared");
+        }
+        if row["type"] == "user" || row["type"] == "system" {
+            let text = row["message"]["content"]
+                .as_str()
+                .or_else(|| row["content"].as_str())
+                .unwrap_or_default();
+            if let Some(level) = text
+                .strip_prefix("<local-command-stdout>Set effort level to ")
+                .and_then(|s| s.split_whitespace().next())
+            {
+                if matches!(
+                    level,
+                    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "auto"
+                ) && !text.contains("Effort isn't used")
+                {
+                    self.effort = Some(level.to_string());
+                }
+            }
+        }
+    }
+}
+pub fn read_claude_session(mut file: fs::File, id: &str) -> (Vec<NormalizedMessage>, ClaudeState) {
+    let mut state = ClaudeState::default();
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     // Bound memory on very large transcripts: read the last 32 MiB.
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -854,11 +915,20 @@ pub fn read_claude_file(mut file: fs::File) -> Vec<NormalizedMessage> {
     let text = String::from_utf8_lossy(&buf);
     let mut raw: Vec<NormalizedMessage> = Vec::new();
     for (index, line) in text.lines().enumerate() {
+        if !id.is_empty()
+            && (line.contains("goal_status")
+                || line.contains("commandRun")
+                || line.contains("Set effort level to "))
+        {
+            if let Ok(row) = serde_json::from_str(line) {
+                state.observe(&row, id);
+            }
+        }
         if let Some(mut messages) = parse_transcript_line(line, &format!("line-{index}")) {
             raw.append(&mut messages);
         }
     }
-    merge_tool_results(raw)
+    (merge_tool_results(raw), state)
 }
 
 /// Loads normalized Claude messages from the persisted session record path.
@@ -1489,7 +1559,10 @@ fn collect_skills_from_dir(root: &Path, scope: &str, out: &mut Vec<Value>) {
             .and_then(|s| s.to_str())
             .unwrap_or("skill")
             .to_string();
-        let id = format!("{scope}:{}", fallback);
+        let id = format!(
+            "{scope}:{}",
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        );
         out.push(json!({
             "id": id,
             "name": if name.is_empty() { fallback } else { name },
@@ -1517,7 +1590,10 @@ pub fn discover_session_skills(project_path: Option<&str>) -> Vec<Value> {
         }
     }
     {
-        let base = crate::config::workspace_home().join(".claude");
+        let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::config::home_dir().join(".claude"));
         collect_skills_from_dir(&base.join("skills"), "user", &mut skills);
         collect_skills_from_dir(&base.join("commands"), "user", &mut skills);
     }

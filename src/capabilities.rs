@@ -94,7 +94,11 @@ fn required(path: &str) -> Option<Capability> {
     if path == "/api/providers/dedicated/{id}/files" {
         return None;
     }
-    if path == "/api/providers/dedicated" || path == "/codex-tasks/{id}/terminal" {
+    if path == "/api/providers/dedicated/{id}/goal"
+        || path == "/api/providers/initial/{kind}"
+        || path == "/api/providers/dedicated"
+        || path == "/codex-tasks/{id}/terminal"
+    {
         return Some(Terminal);
     }
     if path.starts_with("/codex-tasks/") {

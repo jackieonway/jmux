@@ -298,19 +298,56 @@ fn archive_key(user: i64, kind: &str, id: &str) -> String {
     format!("claude-archive:{user}:{kind}:{id}")
 }
 
-pub(super) fn mark_archived(state: &AppState, user: i64, kind: &str, rows: &mut [Value]) {
-    for row in rows.iter_mut().filter(|v| v["provider"] == "claude") {
+fn archive_prefix(user: i64, kind: &str) -> String {
+    format!("claude-library:{user}:{kind}:")
+}
+
+pub(super) fn mark_archived(
+    state: &AppState,
+    user: i64,
+    kind: &str,
+    rows: &mut Vec<Value>,
+) -> Result<(), AppError> {
+    let records: Vec<Value> = state
+        .db
+        .config_values_with_prefix(&archive_prefix(user, kind))
+        .map_err(|_| AppError::bare(500, "Archive lookup failed"))?
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .collect();
+    rows.retain_mut(|row| {
+        if row["provider"] != "claude" {
+            return true;
+        }
         let Some(id) = row["id"].as_str() else {
-            continue;
+            return true;
         };
-        let key = archive_key(user, kind, id);
-        let archived = state
+        if let Some(record) = records
+            .iter()
+            .find(|v| v["id"] == id && v["generation"] == row["generation"])
+        {
+            row["archived"] = record["archived"].clone();
+            return record["deleted"] != true;
+        }
+        let legacy = state
             .db
-            .get_config(&key)
-            .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-            .is_some_and(|value| value == row["generation"]);
-        row["archived"] = json!(archived);
+            .get_config(&archive_key(user, kind, id))
+            .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            .is_some_and(|v| v == row["generation"]);
+        row["archived"] = json!(legacy);
+        true
+    });
+    for mut record in records {
+        if record["archived"] == true
+            && !rows
+                .iter()
+                .any(|row| row["id"] == record["id"] && row["generation"] == record["generation"])
+        {
+            record["archiveOnly"] = json!(true);
+            rows.push(record);
+        }
     }
+    Ok(())
 }
 
 /// Per-account visibility only. Never send an input or close a pane on archive.
@@ -334,27 +371,63 @@ pub async fn archive_claude(
     ) else {
         return AppError::bare(400, "Invalid archive request").into_response();
     };
+    if !matches!(kind, "session" | "dedicated") || id.is_empty() || id.len() > 256 {
+        return session_not_found().into_response();
+    }
+    let deleting = args.get("delete").and_then(Value::as_bool) == Some(true);
     let user = session.user.id;
-    let row = match kind {
-        "session" => match scan_host_sessions(Some(id)).await {
-            Ok((_, mut map)) => map.remove(id).map(|v| v.summary),
-            Err(e) => return e.into_response(),
-        },
-        #[cfg(target_os = "linux")]
-        "dedicated" => crate::dedicated::list(&state, user)
-            .into_iter()
-            .find(|v| v["id"] == id),
-        _ => None,
+    static MANAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MANAGE.lock().await;
+    let key = format!("{}{id}", archive_prefix(user, kind));
+    let previous = state
+        .db
+        .get_config(&key)
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+    let stored = previous.filter(|r| {
+        args.get("generation") == Some(&r["generation"])
+            || (kind == "dedicated" && r["generation"].is_null())
+    });
+    let row = if !archived && stored.as_ref().is_some_and(|r| r["archived"] == true) {
+        stored
+    } else {
+        match kind {
+            "session" => match scan_host_sessions(Some(id)).await {
+                Ok((_, mut map)) => map.remove(id).map(|v| v.summary),
+                Err(e) => return e.into_response(),
+            },
+            #[cfg(target_os = "linux")]
+            "dedicated" => crate::dedicated::list(&state, user)
+                .into_iter()
+                .find(|v| v["id"] == id),
+            _ => None,
+        }
     };
-    let Some(row) = row.filter(|r| {
+    let Some(mut row) = row.filter(|r| {
         r["provider"] == "claude"
             && (kind == "dedicated" || args.get("generation") == Some(&r["generation"]))
     }) else {
         return session_not_found().into_response();
     };
-    let key = archive_key(user, kind, id);
+    if !archived
+        && row["archived"] != true
+        && !state
+            .db
+            .get_config(&archive_key(user, kind, id))
+            .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            .is_some_and(|v| v == row["generation"])
+    {
+        return session_not_found().into_response();
+    }
+    if (deleting && archived) || require_auth(&state, &headers).is_err() {
+        return AppError::bare(400, "Invalid archive request").into_response();
+    }
+    // A delete is a per-account tombstone, not a tmux kill or transcript unlink.
+    row["archived"] = json!(archived);
+    row["deleted"] = json!(deleting);
     let value = if archived {
-        row["generation"].to_string()
+        row.to_string()
+    } else if deleting {
+        json!({"id":id,"generation":row["generation"],"deleted":true,"archived":false}).to_string()
     } else {
         String::new()
     };
@@ -362,6 +435,7 @@ pub async fn archive_claude(
     if state.db.get_config(&key) != Some(value) {
         return AppError::bare(500, "Archive failed").into_response();
     }
+    state.db.set_config(&archive_key(user, kind, id), "");
     json_response(StatusCode::OK, &json!({"archived":archived}))
 }
 
@@ -371,12 +445,16 @@ pub async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMa
         Err(r) => return r,
     };
     if !is_tmux_available().await {
+        let mut sessions = vec![];
+        if let Err(e) = mark_archived(&state, session.user.id, "session", &mut sessions) {
+            return e.into_response();
+        }
         return json_response(
             StatusCode::OK,
             &json!({
                 "tmuxRuntime": "unavailable",
                 "discovery": "ok",
-                "sessions": [],
+                "sessions": sessions,
                 "serverTime": iso_from_ms(now_ms())
             }),
         );
@@ -385,7 +463,9 @@ pub async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMa
         Ok(result) => result,
         Err(err) => return err.into_response(),
     };
-    mark_archived(&state, session.user.id, "session", &mut sessions);
+    if let Err(e) = mark_archived(&state, session.user.id, "session", &mut sessions) {
+        return e.into_response();
+    }
     json_response(
         StatusCode::OK,
         &json!({

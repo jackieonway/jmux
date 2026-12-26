@@ -50,8 +50,7 @@ use routes::ClientMeta;
 use state::{build_auth_cookie, AppState};
 use util::json_response;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|s| s == "--pty-agent") {
@@ -60,6 +59,12 @@ async fn main() {
         }
         return;
     }
+    run(args);
+}
+
+// PTY agents only poll local fds. Keep them independent of the web runtime.
+#[tokio::main]
+async fn run(args: Vec<String>) {
     let options = cli::parse_args(&args).options;
     for (flag, key) in [("port", "SERVER_PORT"), ("database-path", "DATABASE_PATH")] {
         if let Some(value) = options.get(flag) {
@@ -314,6 +319,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/dedicated/{id}/history",
             get(routes::providers::dedicated_history),
+        )
+        .route(
+            "/dedicated/{id}/goal",
+            post(routes::providers::dedicated_goal),
         )
         .route(
             "/dedicated/{id}/skills",

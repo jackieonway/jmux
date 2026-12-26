@@ -471,18 +471,31 @@ async fn dedicated_loop(
         return;
     }
     let mut buf = [0u8; 16384];
+    let mut ping = interval(Duration::from_secs(PING_SECS));
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_seen = tokio::time::Instant::now();
     let mut tick = interval(Duration::from_secs(AUTH_CHECK_SECS));
     loop {
         tokio::select! {
             _=tick.tick()=>if !session_active(&state,&token,sender).await {break;},
+            _=ping.tick()=>{
+                // Drop only the stale viewer, not the broker or its child.
+                if last_seen.elapsed() >= Duration::from_secs(2 * PING_SECS)
+                    || sender.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
             data=pipe.read(&mut buf)=>{
                 let Ok(n)=data else{break};if n==0{break;}
                 if sender.send(Message::Binary(buf[..n].to_vec().into())).await.is_err(){break;}
             }
             frame=receiver.next()=>{
+                last_seen = tokio::time::Instant::now();
                 let raw=match frame {Some(Ok(Message::Text(s)))=>s,Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,_=>break};
                 let Ok(value)=serde_json::from_str::<Value>(&raw) else{break};
                 match value["type"].as_str(){
+                    Some("probe") => {
+                        if sender.send(text_frame(&json!({"type":"alive"}))).await.is_err(){break;}
+                        continue;
+                    }
                     Some("input") if value["data"].as_str().is_some_and(|s|s.len()<=16384)=>{},
                     Some("close"|"rename") if value["sessionId"]==id=>{},
                     Some("resize") if value["cols"].as_u64().is_some_and(|n|(10..=500).contains(&n)) && value["rows"].as_u64().is_some_and(|n|(3..=200).contains(&n))=>{},

@@ -28,31 +28,49 @@ async function check(revoked = false) {
       );
     const info = await fetch("/api/jmux/capabilities", { cache: "no-store" });
     if (!info.ok) throw Error();
-    const data = await info.json();
+    let data = await info.json();
     if (current !== generation) return;
     if (!data?.assetRevision || !Number.isInteger(data.protocolVersion)) throw Error();
     if (!compatible(data)) return root.render(<StartupNotice />);
     root.render(<Shell key={current} server={data} />);
     if (location.protocol === "https:") {
+      const sameViewer = async (active: WebSocket) => {
+        const response = await fetch("/api/auth/status", { cache: "no-store" });
+        if (!response.ok) throw Error();
+        const viewer: Auth = await response.json();
+        if (current !== generation || active !== socket) return false;
+        if (viewer.isAuthenticated && viewer.user?.id === auth.user?.id) return true;
+        void check(true);
+        return false;
+      };
       const monitor = () => {
         if (generation !== current) return;
-        socket = new WebSocket("/ws");
-        socket.onclose = async () => {
+        const active = new WebSocket("/ws");
+        socket = active;
+        // A restarted server has a new boot ID. Keep the route and drafts, but
+        // revalidate the viewer and capabilities before reconnecting a terminal.
+        active.onmessage = async (event) => {
+          if (current !== generation || active !== socket) return;
+          try {
+            const hello = JSON.parse(event.data);
+            if (hello.type !== "server_hello" || hello.bootId === data.bootId) return;
+            if (!(await sameViewer(active))) return;
+            const response = await fetch("/api/jmux/capabilities", { cache: "no-store" });
+            if (!response.ok) throw Error();
+            const next = await response.json();
+            if (current !== generation || active !== socket) return;
+            if (next.bootId !== hello.bootId) throw Error();
+            if (!compatible(next)) return root.render(<StartupNotice />);
+            data = next;
+            root.render(<Shell key={current} server={data} />);
+          } catch {
+            active.close();
+          }
+        };
+        active.onclose = async () => {
           if (current !== generation) return;
           try {
-            const response = await fetch("/api/auth/status", {
-              cache: "no-store",
-            });
-            const next: Auth = await response.json();
-            if (current !== generation) return;
-            if (
-              !response.ok ||
-              !next.isAuthenticated ||
-              next.user?.id !== auth.user?.id
-            ) {
-              void check(true);
-              return;
-            }
+            if (!(await sameViewer(active))) return;
           } catch {
             /* 断网期间等待恢复 */
           }

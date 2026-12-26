@@ -63,6 +63,38 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// Account home, which may differ from the service's isolated HOME or workspace root.
+pub fn account_home() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buffer = vec![0u8; 16 * 1024];
+        let mut result = std::ptr::null_mut();
+        // SAFETY: libc writes into the supplied record and buffer; the directory is copied before either drops.
+        unsafe {
+            if libc::getpwuid_r(
+                libc::geteuid(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            ) == 0
+                && !result.is_null()
+                && !(*result).pw_dir.is_null()
+            {
+                let value = std::ffi::CStr::from_ptr((*result).pw_dir).to_bytes();
+                let path = PathBuf::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(value),
+                );
+                if path.is_absolute() {
+                    return path;
+                }
+            }
+        }
+    }
+    home_dir()
+}
+
 pub fn workspace_home() -> PathBuf {
     std::env::var_os("JMUX_WORKSPACE_HOME")
         .filter(|v| !v.is_empty())
@@ -71,7 +103,11 @@ pub fn workspace_home() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    home_dir().join(DATA_ROOT_NAME)
+    // Keep per-instance state separate without changing the CLI account HOME.
+    std::env::var_os("JMUX_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.parent().is_some())
+        .unwrap_or_else(|| home_dir().join(DATA_ROOT_NAME))
 }
 
 pub fn env_file_path() -> PathBuf {
