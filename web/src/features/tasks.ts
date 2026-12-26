@@ -5,6 +5,7 @@ export type Task = Row & {
   cwd?: string;
   activeFlags?: string[] | null;
   projectId?: string;
+  archiveRevision?: string;
   updatedAt?: number;
   parentThreadId?: string;
   agentNickname?: string;

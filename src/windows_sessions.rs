@@ -78,9 +78,11 @@ impl Replay {
 }
 
 mod claude;
+mod codex;
 
 struct Terminal {
     claude: Option<claude::Binding>,
+    codex: Option<codex::Binding>,
     info: Mutex<Value>,
     replay: Arc<Mutex<Replay>>,
     updated: watch::Sender<()>,
@@ -261,7 +263,10 @@ impl Sessions {
             .unwrap()
             .get(&(user, id.parse().ok()?))?
             .clone()?;
-        if term.closed.load(Ordering::Acquire) || term.attached.swap(true, Ordering::AcqRel) {
+        if term.codex.as_ref().is_some_and(|binding| !binding.valid())
+            || term.closed.load(Ordering::Acquire)
+            || term.attached.swap(true, Ordering::AcqRel)
+        {
             return None;
         }
         Some(Connection {
@@ -296,7 +301,7 @@ impl Sessions {
         program.command_line(&args).map_err(|_| {
             AppError::new(400, "INVALID_PROMPT", "Windows 命令行过长或含有无效字符")
         })?;
-        self.start(slot, spec, program, args)
+        self.start(slot, spec, program, args, None)
     }
 
     fn start(
@@ -305,11 +310,18 @@ impl Sessions {
         spec: Launch,
         program: provider_cli::Program,
         args: Vec<String>,
+        bound: Option<(codex::Binding, windows::Directory)>,
     ) -> Result<Value, AppError> {
         let key = slot.1;
-        let dir = windows::recheck(&spec.root, &spec.cwd, &spec.directory_id).ok_or_else(|| {
-            AppError::new(409, "WORKSPACE_CHANGED", "工作目录已改变，请重新选择。")
-        })?;
+        let (binding, dir) = match bound {
+            Some((binding, dir)) => (Some(binding), dir),
+            None => (
+                None,
+                windows::recheck(&spec.root, &spec.cwd, &spec.directory_id).ok_or_else(|| {
+                    AppError::new(409, "WORKSPACE_CHANGED", "工作目录已改变，请重新选择。")
+                })?,
+            ),
+        };
         let replay = Arc::new(Mutex::new(Replay::default()));
         let updated = watch::channel(()).0;
         let ring = replay.clone();
@@ -322,9 +334,10 @@ impl Sessions {
         .map_err(|_| failed())?;
         drop(dir);
         let info = json!({"id":key.1.to_string(),"provider":spec.cli,"owner":spec.user,"title":spec.name,
-            "dedicated":true,"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
+            "dedicated":true,"codexThreadId":binding.as_ref().map(|b|&b.id),"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
         let (tx, rx) = mpsc::sync_channel::<Pending>(32);
         let term = Arc::new(Terminal {
+            codex: binding,
             claude: claude::Binding::new(&spec, key.1, &child.process, started),
             info: Mutex::new(info.clone()),
             replay,
@@ -463,6 +476,7 @@ mod tests {
                 spec,
                 program,
                 vec!["-e".into(), js.into(), flood.to_string()],
+                None,
             )
         };
         assert!(spawn(root.join("jmux-missing.exe"), false).is_err());

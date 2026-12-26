@@ -94,6 +94,16 @@ impl CodexTasks {
         params: Value,
         wait: std::time::Duration,
     ) -> Result<Value, AppError> {
+        self.rpc_checked(method, params, wait, || Ok(())).await
+    }
+
+    async fn rpc_checked(
+        &self,
+        method: &str,
+        params: Value,
+        wait: std::time::Duration,
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Value, AppError> {
         let path = self.socket_path.clone();
         let method = method.to_string();
         let fut = async move {
@@ -130,6 +140,7 @@ impl CodexTasks {
                 "method": method,
                 "params": params
             });
+            verify()?;
             ws.send(Message::Text(request.to_string().into()))
                 .await
                 .map_err(|_| codex_offline())?;

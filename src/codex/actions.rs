@@ -107,6 +107,13 @@ impl Runtime {
         let cmd = body["command"].as_str().ok_or_else(invalid)?;
         if cmd == "archive" {
             let thread = self.current().await?;
+            #[cfg(windows)]
+            let _pin = {
+                if thread["cwd"] != body["expectedRoot"] {
+                    return Err(stale());
+                }
+                self.verify_workspace()?
+            };
             if !matches!(
                 thread["status"]["type"].as_str(),
                 Some("idle" | "notLoaded")

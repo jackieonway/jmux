@@ -28,6 +28,13 @@ fn authorized_rows(page: &Value, loaded: Option<&HashSet<&str>>) -> Result<Vec<V
         .collect())
 }
 
+#[cfg(windows)]
+fn archive_revision(thread: &Value, directory: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let identity = json!([thread["id"], thread["cwd"], thread["updatedAt"], directory]);
+    json!(format!("{:x}", Sha256::digest(identity.to_string())))
+}
+
 fn summary(thread: &Value) -> Value {
     json!({"id":thread["id"],"title":thread["name"].as_str().or(thread["preview"].as_str()),
         "cwd":thread["cwd"],"status":thread["status"]["type"].as_str().or(thread["status"].as_str()),"activeFlags":thread["status"]["activeFlags"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"parentThreadId":thread["parentThreadId"],"agentNickname":thread["agentNickname"],"agentRole":thread["agentRole"]})
@@ -310,7 +317,19 @@ impl CodexTasks {
         params["archived"] = json!(archived);
         let page = self.rpc("thread/list", params).await?;
         #[cfg(windows)]
-        let tasks = authorized_rows(&page, None)?;
+        let tasks = {
+            let mut rows = authorized_rows(&page, None)?;
+            if archived {
+                for row in &mut rows {
+                    let dir = crate::workspace::windows::open_thread(
+                        row["cwd"].as_str().ok_or_else(stale)?,
+                    )
+                    .ok_or_else(stale)?;
+                    row["archiveRevision"] = archive_revision(row, &dir.id);
+                }
+            }
+            rows
+        };
         #[cfg(not(windows))]
         let tasks: Vec<_> = page["data"]
             .as_array()
@@ -320,6 +339,70 @@ impl CodexTasks {
             .collect();
         Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
     }
+    #[cfg(windows)]
+    pub(crate) async fn manage_windows_archive(
+        &self,
+        id: &str,
+        delete: bool,
+        body: &Value,
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Value, AppError> {
+        let mut params = scope(None);
+        params["archived"] = json!(true);
+        params["includedThreadIds"] = json!([id]);
+        params["useStateDbOnly"] = json!(true);
+        let page = self.rpc("thread/list", params).await?;
+        let row = page["data"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+            .ok_or_else(stale)?;
+        if !matches!(row["status"]["type"].as_str(), Some("idle" | "notLoaded"))
+            || row["cwd"] != body["expectedRoot"]
+        {
+            return Err(stale());
+        }
+        let dir = crate::workspace::windows::open_thread(row["cwd"].as_str().ok_or_else(stale)?)
+            .ok_or_else(stale)?;
+        if archive_revision(row, &dir.id) != body["archiveRevision"] {
+            return Err(stale());
+        }
+        if delete {
+            // 工作区逐级只共享读。若固定了 CODEX_HOME，官方 CLI 在删除线程后
+            // 无法替换名称索引，必须在任何删除写入前拒绝这类目录。
+            let home = self
+                .socket_path
+                .parent()
+                .and_then(|p| p.parent())
+                .ok_or_else(stale)?;
+            if dir
+                .path
+                .ancestors()
+                .any(|p| p.as_os_str().eq_ignore_ascii_case(home.as_os_str()))
+            {
+                return Err(AppError::new(
+                    409,
+                    "CODEX_HOME_CONFLICT",
+                    "工作区位于 Codex 配置目录内，请在本机管理该线程。",
+                ));
+            }
+        }
+        let method = if delete {
+            "thread/delete"
+        } else {
+            "thread/unarchive"
+        };
+        let result = self
+            .rpc_checked(
+                method,
+                json!({"threadId":id}),
+                std::time::Duration::from_secs(15),
+                verify,
+            )
+            .await;
+        drop(dir);
+        result
+    }
+    #[cfg(not(windows))]
     pub async fn manage_archived(&self, id: &str, delete: bool) -> Result<Value, AppError> {
         let mut params = scope(None);
         params["archived"] = json!(true);

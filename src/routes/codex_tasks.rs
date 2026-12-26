@@ -107,11 +107,14 @@ pub async fn manage_archived(
     if let Err(err) = require_thread_id(&id) {
         return err.into_response();
     }
-    let delete = match parse_json_body(&body) {
-        Ok(v) if v["action"] == "restore" => false,
-        Ok(v) if v["action"] == "delete" => true,
-        Ok(_) => return bare_bad_request(),
+    let parsed = match parse_json_body(&body) {
+        Ok(v) => v,
         Err(err) => return err.into_response(),
+    };
+    let delete = match parsed["action"].as_str() {
+        Some("restore") => false,
+        Some("delete") if !cfg!(windows) || parsed["confirmed"] == true => true,
+        _ => return bare_bad_request(),
     };
     // Serialize archive-management mutations so a concurrent restore cannot race a delete.
     static MANAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -119,7 +122,36 @@ pub async fn manage_archived(
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match state.codex.manage_archived(&id, delete).await {
+    #[cfg(windows)]
+    let result = {
+        let session = match require_auth(&state, &headers) {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let verify = || {
+            if !crate::capabilities::Capability::Task.enabled()
+                || !crate::capabilities::can_read_tasks(&state, session.user.id)
+                || require_auth(&state, &headers).is_err()
+            {
+                return Err(crate::codex::runtime::stale());
+            }
+            Ok(())
+        };
+        state
+            .launches
+            .run(
+                &session.user.id.to_string(),
+                &format!("archived:{id}"),
+                &parsed,
+                state
+                    .codex
+                    .manage_windows_archive(&id, delete, &parsed, verify),
+            )
+            .await
+    };
+    #[cfg(not(windows))]
+    let result = state.codex.manage_archived(&id, delete).await;
+    match result {
         Ok(_) => json_response(StatusCode::OK, &json!({"ok":true})),
         Err(err) => err.into_response(),
     }
@@ -139,6 +171,18 @@ pub async fn task_terminal(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    // 在操作去重命中之前验证视图，避免释放后的旧页面重取终端标识。
+    if let Err(err) = require_thread_id(&id) {
+        return err.into_response();
+    }
+    let stale = crate::codex::runtime::stale;
+    let Some(view) = parsed["attachment"].as_str() else {
+        return stale().into_response();
+    };
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(err) => return err.into_response(),
+    };
     let result = state
         .launches
         .run(
@@ -146,10 +190,6 @@ pub async fn task_terminal(
             &format!("terminal:{id}"),
             &parsed,
             async {
-                let stale = crate::codex::runtime::stale;
-                require_thread_id(&id)?;
-                let view = parsed["attachment"].as_str().ok_or_else(stale)?;
-                let rt = state.codex.registry.bound(&session, &id, view)?;
                 let detail = rt.current().await?;
                 let cwd = detail["cwd"]
                     .as_str()
@@ -177,7 +217,30 @@ pub async fn task_terminal(
                     .await?;
                     Ok(json!({"id":meta["id"],"threadId":meta["codexThreadId"]}))
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                {
+                    let state = state.clone();
+                    let user = session.user.id;
+                    let thread = id.clone();
+                    let attachment = view.to_owned();
+                    let directory = rt.pin_workspace(cwd)?;
+                    tokio::task::spawn_blocking(move || {
+                        state
+                            .terminals
+                            .resume_codex(&state.codex, user, &thread, directory, || {
+                                if !crate::capabilities::Capability::Terminal.enabled()
+                                    || !crate::capabilities::can_read_tasks(&state, user)
+                                    || require_auth(&state, &headers).is_err()
+                                {
+                                    return Err(stale());
+                                }
+                                rt.verify(&session, &attachment)
+                            })
+                    })
+                    .await
+                    .map_err(|_| stale())?
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
                 Err(stale())
             },
         )
@@ -528,10 +591,6 @@ pub async fn task_command(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    #[cfg(windows)]
-    if parsed["command"] == "archive" {
-        return AppError::new(403, "CONTROL_DISABLED", "未启用任务归档。").into_response();
-    }
     let Some(view) = parsed["attachment"].as_str() else {
         return bare_bad_request();
     };

@@ -44,6 +44,8 @@ Windows 的原请求审批与阻塞提问单独受 `JMUX_APPROVAL=1` 控制，�
 
 初始输入沿用选目录时的根与目录身份。Codex 绑定线程与当前视图，Claude 绑定当前账号的专用进程与已核验转录。文件接口只接受当前工作目录及其下级，拒绝跨根、私有配置、设备路径、重解析点和多硬链接。搜索保留名称排序、深度与数量限制。预览从已核验的文件句柄读取，限 5 MiB。图片请求在服务端复查原消息与附件索引，线程可视化目录仅允许对应线程。视图凭据随请求头或正文传递。
 
+Windows 的[线程终端与归档](validation/windows-task-terminal.md)沿用已验证的控制端点。任务终端用 `codex resume --remote unix:// <UUID>`，按账号和线程串行复用，端点或根目录换代时拒绝。列表隐藏绑定终端，容量仍计入。归档校验视图和末轮，恢复及删除再次核对当前账号的归档列表、目录对象和版本。删除必须另有明确确认。
+
 ### Windows 本地目录契约
 
 `GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
@@ -142,6 +144,7 @@ jmux/
 |providers.*.available / kinds|分别解析本机 CLI 和启动类型|已安装 CLI 可选 terminal|
 |taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|实例所有者及有效授权根 / 2 秒内 model/list 成功|
 |taskWrite / approval|按各自配置|关闭|
+|taskTerminal / taskArchive|按原有任务入口和写权限|控制服务就绪且具备终端写或任务写，分别授权|
 |terminalWrite / preferences|按配置|按配置|
 |mirrorRead / tmuxDiscovery|提供只读镜像|显式授权后提供只读快照，tmuxDiscovery 保持关闭|
 |claudeHistory|提供专用 Claude 历史|需终端授权及可靠绑定，管理归档另需偏好授权|

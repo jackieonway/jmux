@@ -111,6 +111,8 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/{id}/skills"
             | "/api/jmux/codex-tasks/{id}/messages"
             | "/api/jmux/codex-tasks/{id}/interrupt"
+            | "/api/jmux/codex-tasks/{id}/terminal"
+            | "/api/jmux/codex-tasks/{id}/archived"
             | "/api/jmux/codex-tasks/{id}/commands"
             | "/api/jmux/codex-tasks/{id}/goal"
             | "/api/jmux/codex-tasks/{id}/prompts/{prompt}"
@@ -152,7 +154,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,
-        "taskTerminal":linux,"taskModels":read,"taskGoal":read,"taskArchive":linux,
+        "taskTerminal":linux || (control && Terminal.enabled()),"taskModels":read,"taskGoal":read,"taskArchive":linux || (control && Task.enabled()),
         "fileRead":files,"download":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),

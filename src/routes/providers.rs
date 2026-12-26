@@ -94,6 +94,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     let mut sessions = Vec::<serde_json::Value>::new();
 
     let active = sessions.len();
+    // 绑定终端计入容量，只允许从所属任务页打开。
+    #[cfg(windows)]
+    sessions.retain(|v| v["codexThreadId"].is_null());
     if let Err(e) = super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions)
     {
         return e.into_response();

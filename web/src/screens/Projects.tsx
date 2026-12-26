@@ -58,7 +58,7 @@ export function Projects({
       const view: View = await response.json();
       if (view.id !== id || !view.attachment) throw Error();
       attachment = view.attachment;
-      const result = await fetch(base + "/commands", {method:"POST", headers:headers(server), body:JSON.stringify({command:"archive", attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+      const result = await fetch(base + "/commands", {method:"POST", headers:headers(server), body:JSON.stringify({command:"archive", expectedRoot:view.cwd, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
       if (!result.ok) throw Error();
       setArchived(previous => new Set(previous).add(id));
       reveal(""); await Promise.all([active.load(), saved.load()]);
@@ -66,16 +66,29 @@ export function Projects({
     finally { if (attachment) void fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/release`, {method:"POST",headers:headers(server),body:JSON.stringify({attachment})}).catch(() => {}); setArchiving(""); }
   }
   async function manage(id: string, action: "restore" | "delete") {
-    if (archiving || !canArchive) return;
+    if (archiving || !canArchive || !selected || selected.id !== id) return;
     reveal(""); setArchiving(id); setArchiveError("");
     try {
       const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/archived`, {
-        method:"POST", headers:headers(server), body:JSON.stringify({action}),
+        method:"POST", headers:headers(server), body:JSON.stringify({action,
+          ...(selected.archiveRevision ? {expectedRoot:selected.projectPath, archiveRevision:selected.archiveRevision,
+            confirmed:action==="delete",operationId:crypto.randomUUID()} : {})}),
       });
-      if (!response.ok) throw Error();
+      if (!response.ok) {
+        if ((await response.json()).code === "CODEX_HOME_CONFLICT") {
+          setArchiveError(t("工作区位于 Codex 配置目录内，请在本机管理此会话。", "The workspace is inside the Codex configuration directory. Manage this session locally."));
+          return;
+        }
+        throw Error();
+      }
       setArchived(previous => { const next = new Set(previous); if (action === "restore") next.delete(id); return next; });
       await Promise.all([library.load(), active.load(), saved.load()]);
-    } catch { setArchiveError(t("操作失败，请刷新归档列表后重试。", "Could not update archive. Refresh and retry.")); }
+    } catch {
+      setArchiveError(action === "delete"
+        ? t("删除结果未确认，请核对本机会话和归档列表。", "Deletion not confirmed. Check local sessions and the archive.")
+        : t("操作失败，请刷新归档列表后重试。", "Could not update archive. Refresh and retry."));
+      if (action === "delete") await Promise.all([library.load(), active.load(), saved.load()]);
+    }
     finally { setArchiving(""); }
   }
   const { controls, visible } = useFilter(

@@ -59,7 +59,7 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
-    workspace = base / "work" if case.endswith("::write_contract") else home
+    workspace = base / "work" if case.endswith(("::write_contract", "::terminal_contract")) else home
     workspace.mkdir(exist_ok=True)
     sock = home / "app-server-control" / "app-server-control.sock"
     server = terminal = None

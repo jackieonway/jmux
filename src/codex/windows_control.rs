@@ -108,6 +108,33 @@ fn pin(path: &Path) -> Result<Vec<std::fs::File>, AppError> {
     Ok(held)
 }
 
+impl CodexTasks {
+    /// --remote unix:// 按 CODEX_HOME 解析，同一程序只接入已核验的默认端点。
+    pub(crate) fn resume_endpoint(&self) -> Result<(Vec<std::fs::File>, [u32; 5]), AppError> {
+        use std::os::windows::io::AsRawHandle;
+        if self.socket_path != Self::new().socket_path {
+            return Err(invalid_owner());
+        }
+        let handles = pin(&self.socket_path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let endpoint = handles.last().ok_or_else(invalid_owner)?;
+        // SAFETY: 句柄在返回后仍由调用方持有，系统写入完整的信息结构。
+        if unsafe { GetFileInformationByHandle(endpoint.as_raw_handle(), &mut info) } == 0 {
+            return Err(invalid_owner());
+        }
+        Ok((
+            handles,
+            [
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+                info.ftCreationTime.dwHighDateTime,
+                info.ftCreationTime.dwLowDateTime,
+            ],
+        ))
+    }
+}
+
 pub(super) async fn connect_control(path: &Path) -> Result<ControlStream, AppError> {
     let held = pin(path)?;
     let cli = crate::provider_cli::resolve("codex").ok_or_else(codex_offline)?;

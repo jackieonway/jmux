@@ -301,3 +301,7 @@ async fn write_contract() {
     drop((router, state));
     fs::remove_dir_all(db).unwrap();
 }
+
+mod terminal {
+    include!("windows_terminal_test.rs");
+}
