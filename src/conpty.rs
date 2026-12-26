@@ -44,11 +44,23 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(w)
 }
 
-fn environment() -> Vec<u16> {
+fn environment(agent: Option<&str>) -> Vec<u16> {
     let mut vars = env::vars_os()
         .filter(|(key, _)| !private(key) && !key.eq_ignore_ascii_case("TERM"))
         .collect::<Vec<_>>();
     vars.push(("TERM".into(), "xterm-256color".into()));
+    if let Some(bootstrap) = agent {
+        vars.push(("JMUX_AGENT".into(), bootstrap.into()));
+        for name in [
+            "JMUX_CLI_PATH",
+            "JMUX_WORKSPACE_HOME",
+            "JMUX_WORKSPACE_ROOTS",
+        ] {
+            if let Some(value) = env::var_os(name) {
+                vars.push((name.into(), value));
+            }
+        }
+    }
     vars.sort_by_cached_key(|(k, _)| k.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
     for (k, v) in vars {
@@ -59,6 +71,56 @@ fn environment() -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+/// 子代理需要自己的原生控制台和独立的标准流。只传一次性引导材料，
+/// 不继承宿主文件句柄、控制台事件或服务端私有环境。
+pub fn spawn_agent(bootstrap: &str) -> io::Result<OwnedHandle> {
+    #[cfg(not(test))]
+    let (path, args) = (env::current_exe()?, vec!["--pty-agent".into()]);
+    #[cfg(test)]
+    let (path, args) = match env::var_os("JMUX_TEST_AGENT_BINARY") {
+        Some(path) if Path::new(&path).is_absolute() => (path.into(), vec!["--pty-agent".into()]),
+        Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        None => (
+            env::current_exe()?,
+            vec![
+                "--exact".into(),
+                "windows_sessions::agent::tests::agent_entry".into(),
+            ],
+        ),
+    };
+    let program = Program {
+        exe: path,
+        script: None,
+    };
+    let exe = wide(program.exe.as_os_str())?;
+    let mut line = program.command_line(&args)?;
+    let block = environment(Some(bootstrap));
+    let mut pi = PROCESS_INFORMATION::default();
+    let info = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: 0,
+        ..Default::default()
+    };
+    // SAFETY: 所有字符串均以 NUL 结尾。创建成功后两个返回句柄各移交一次。
+    unsafe {
+        check(CreateProcessW(
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+            block.as_ptr().cast(),
+            null(),
+            &info,
+            &mut pi,
+        ))?;
+        drop(OwnedHandle::from_raw_handle(pi.hThread));
+        Ok(OwnedHandle::from_raw_handle(pi.hProcess))
+    }
 }
 
 fn pipe() -> io::Result<(File, File)> {
@@ -151,7 +213,7 @@ pub fn spawn(
     let mut line = program.command_line(args)?;
     let exe = wide(program.exe.as_os_str())?;
     let dir = wide(cwd.as_os_str())?;
-    let env = environment();
+    let env = environment(None);
     let job = new_job()?;
     let (reader, input) = pipe()?;
     let (mut out, writer) = pipe()?;

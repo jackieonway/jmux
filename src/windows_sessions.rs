@@ -16,12 +16,15 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
+pub mod agent;
+
 const REPLAY: usize = 224 * 1024;
 type Key = (i64, Uuid);
 type Entries = Mutex<HashMap<Key, Option<Arc<Terminal>>>>;
 #[derive(Default, Clone)]
 pub struct Sessions(Arc<Entries>, Arc<AtomicBool>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Launch {
     pub user: i64,
     pub name: String,
@@ -200,6 +203,10 @@ impl Sessions {
     }
 
     fn reserve(&self, user: i64) -> Result<Reservation, AppError> {
+        self.reserve_id(user, Uuid::new_v4())
+    }
+
+    fn reserve_id(&self, user: i64, id: Uuid) -> Result<Reservation, AppError> {
         let mut entries = self.0.lock().unwrap();
         if self.1.load(Ordering::Acquire) {
             return Err(AppError::new(
@@ -214,7 +221,10 @@ impl Sessions {
                 .with_extra("active", json!(active))
                 .with_extra("limit", json!(TERMINAL_LIMIT)));
         }
-        let key = (user, Uuid::new_v4());
+        let key = (user, id);
+        if entries.contains_key(&key) {
+            return Err(failed());
+        }
         entries.insert(key, None);
         Ok(Reservation(Arc::downgrade(&self.0), key))
     }
@@ -260,7 +270,10 @@ impl Sessions {
     }
 
     pub fn launch(&self, spec: Launch) -> Result<Value, AppError> {
-        let slot = self.reserve(spec.user)?;
+        self.launch_reserved(self.reserve(spec.user)?, spec)
+    }
+
+    fn launch_reserved(&self, slot: Reservation, spec: Launch) -> Result<Value, AppError> {
         let cli = &spec.cli;
         let program = provider_cli::resolve(cli)
             .ok_or_else(|| AppError::new(503, "CLI_NOT_FOUND", "未找到所选 CLI"))?;

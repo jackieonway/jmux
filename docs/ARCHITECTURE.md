@@ -24,6 +24,8 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 服务进程持有每个会话的 ConPTY 和独立 Job。创建进程时即纳入 Job，关闭最后一个 Job 句柄会回收整棵进程树。会话表按用户与 UUID 隔离，创建中和活跃终端合计每账号最多 16 个。每次连接独占一个会话，断开只释放连接。后台持续排空输出，保留最近 224 KiB 字节，重连从同一缓冲区继续读取。Windows 不在 SQLite 重建活跃终端，服务退出后无法恢复原进程。Linux 仍由原有 PTY 代理管理。
 
+同一 Windows 程序保留内部 `--pty-agent` 入口。代理使用独立控制台、当前用户专属的本地命名管道和双向握手，每个代理独占一棵进程树。未完成登记、接回与退出确认之前，HTTP 默认仍采用上述进程内策略，`terminalRecovery` 保持关闭。实现边界与测试命令见[独立终端宿主验证](validation/windows-host.md)。
+
 ### Windows 本地目录契约
 
 `GET /api/providers/fs/dir-suggestions` 的 Windows 实现只使用明确设置的 `JMUX_WORKSPACE_HOME`，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。

@@ -67,6 +67,13 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    if args.first().is_some_and(|s| s == "--pty-agent") {
+        if args.len() != 1 || windows_sessions::agent::run().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     run(args);
 }
 

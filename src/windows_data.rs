@@ -72,11 +72,8 @@ impl User {
         // SAFETY: current 已获得有效 TOKEN_USER，SID 指向同一存储。
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
-    fn create(&self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().ok_or_else(denied)?;
-        fs::create_dir_all(parent)?;
-        let name = wide(path)?;
-        // SAFETY: SID 和两个系统返回的缓冲区在 CreateDirectoryW 完成前均有效。
+    fn sid_text(&self) -> io::Result<String> {
+        // SAFETY: SID 取自当前令牌，系统分配的文本在复制完成后释放。
         unsafe {
             let mut text = null_mut();
             check(ConvertSidToStringSidW(self.sid(), &mut text))?;
@@ -87,6 +84,16 @@ impl User {
             }
             let sid =
                 String::from_utf16(std::slice::from_raw_parts(text, n)).map_err(|_| denied())?;
+            Ok(sid)
+        }
+    }
+    fn create(&self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or_else(denied)?;
+        fs::create_dir_all(parent)?;
+        let name = wide(path)?;
+        // SAFETY: SID 和两个系统返回的缓冲区在 CreateDirectoryW 完成前均有效。
+        unsafe {
+            let sid = self.sid_text()?;
             let sddl: Vec<_> = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})")
                 .encode_utf16()
                 .chain([0])
@@ -161,6 +168,36 @@ impl User {
             }
         }
         Ok(())
+    }
+}
+
+/// 代理 IPC 只给当前用户访问，不继承管理员组或其他本机用户的权限。
+pub fn private_pipe(name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let sid = User::current()?.sid_text()?;
+    let sddl: Vec<_> = format!("D:P(A;;GA;;;{sid})")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut sd = null_mut();
+    // SAFETY: 自相对描述符在创建管道后才释放，句柄本身不可继承。
+    unsafe {
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ))?;
+        let _sd = Local(sd);
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(name, (&raw mut attrs).cast())
     }
 }
 

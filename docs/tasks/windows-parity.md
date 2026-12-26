@@ -77,15 +77,15 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P05 | 接通 Codex 新建与轮次写入 | NOT_STARTED | P04 | - | 新建与轮次控制链路、协议及浏览器测试 |
 | P06 | 对齐 Codex 审批、提问和目标 | NOT_STARTED | P05 | - | 交互卡片、命令适配与竞争测试 |
 | P07 | 绑定 Codex 会话终端与归档操作 | NOT_STARTED | P05 | - | 线程归属校验、终端选择与归档回归 |
-| P08 | 绑定 Claude 转录与历史归档 | NOT_STARTED | P02 | - | 转录定位、历史接口、归档列表及隔离夹具 |
+| P08 | 绑定 Claude 转录与历史归档 | IN_PROGRESS | P02 | - | 转录定位、历史接口、归档列表及隔离夹具 |
 | P09 | 接通 Claude 对话与交互工具 | NOT_STARTED | P08 | - | 聊天入口、控制接口、转录回执及交互夹具 |
 | P10 | 对齐工作区引用与文件预览 | NOT_STARTED | P05、P09 | - | Windows 文件读取接口、引用与预览用例 |
 | P11 | 对齐上传和附件派发 | NOT_STARTED | P10 | - | 两条附件链路与限额、清理测试 |
 | P12 | 对齐下载与手机保存 | NOT_STARTED | P10 | - | Windows 下载流、票据和移动端保存回归 |
-| P13 | 统一资源、连接与容量展示 | COMPLETED | P01 | - | 统一状态响应、展示与采样测试 |
+| P13 | 统一资源、连接与容量展示 | COMPLETED | P01 | 63aa531 | 统一状态响应、展示与采样测试 |
 | P14 | 接入服务配额与采集设置 | NOT_STARTED | P03、P13 | - | 配额采样、设置页及配置恢复测试 |
 | P15 | 恢复通知偏好和完成推送 | NOT_STARTED | P05、P08 | - | 完成监听、偏好接口与推送生命周期测试 |
-| P16 | 隔离 Windows 终端宿主 | IN_PROGRESS | P01 | - | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
+| P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | - | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
 | P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
 | P18 | 明确接入只读镜像 | NOT_STARTED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
 | P19 | 统一独立 Codex 卡片自动连接 | IN_PROGRESS | P01 | - | 统一入口与三端浏览器回归 |
@@ -355,7 +355,7 @@ P05。
 ### P08 · 绑定 Claude 转录与历史归档
 
 #### 状态
-NOT_STARTED
+IN_PROGRESS
 
 #### 目标
 在正确的 Claude 会话读取历史并管理归档。
@@ -645,7 +645,7 @@ P05、P08。
 ### P16 · 隔离 Windows 终端宿主
 
 #### 状态
-IN_PROGRESS
+COMPLETED
 
 #### 目标
 让专用 CLI 生命周期能独立于 HTTP 服务。
@@ -666,8 +666,8 @@ IN_PROGRESS
 同一 exe 内部代理入口、IPC 适配及原生进程树测试。
 
 #### 验收标准
-- [ ] 两个独立树均可中文输入、调整尺寸和高输出回放，关闭 A 不影响 B。仅停止测试 HTTP 宿主后原 CLI PID 存活。
-- [ ] 跨用户、跨实例、伪造或失效标识均拒绝。代理异常退出、CLI 退出或明确关闭时对应进程树回收，失败启动释放名额。
+- [x] 两个独立树均可中文输入、调整尺寸和高输出回放，关闭 A 不影响 B。仅停止测试 HTTP 宿主后原 CLI PID 存活。
+- [x] 跨用户、跨实例、伪造或失效标识均拒绝。代理异常退出、CLI 退出或明确关闭时对应进程树回收，失败启动释放名额。
 
 #### 风险
 Job 继承或控制台退出可能连带结束代理。
@@ -677,6 +677,8 @@ P01。
 
 #### 备注
 P17 完成接回前保留首版默认策略。
+
+2026-12-26 · 见[宿主验证](../validation/windows-host.md)。Windows 11 26300 普通账号，cargo test --offline --locked --bin jmux windows_sessions::agent 及 JM​​UX_TEST_AGENT_BINARY 指向非测试 debug exe 均 4/4，含独立 HTTP 进程退出、双树回放、缩放、中文及异常回收。跨用户防护使用受限 Guests SID 令牌与不同 JMux 账号，未使用第二个 Windows 交互登录。
 
 ### P17 · 服务重启接回与安装回退
 
@@ -899,7 +901,8 @@ W 首版缺口按原契约单列，P 的重启预期按新契约验证。
 | --- | --- | --- | --- | --- |
 | `/tmp/jmux-parity-01a2b136`、Windows `%LOCALAPPDATA%\Temp\jmux-parity-01a2b136` | P01 | 台账辅助脚本、日志、原生构建与隔离测试 | 结束进程后移除两个新建目录 | ACTIVE |
 | 临时目录 jmux-p02-01a2b136、jmux-parity-p13-01a2b136（/tmp 与 Windows %LOCALAPPDATA%\Temp 下） | P02、P13 | 并行测试 | 各自清除后复核 | CLEANED |
-| Windows %LOCALAPPDATA%\Temp\jmux-p16-01a2b136 | P16 | 并行验证 | 删除副本 | ACTIVE |
+| Windows %LOCALAPPDATA%\Temp\jmux-p16-01a2b136 | P16 | 并行验证 | 无存活进程，已删除副本 | CLEANED |
+| /tmp 与 Windows %LOCALAPPDATA%\Temp 下的 jmux-p08-01a2b136、/tmp/jmux-parity-p19-01a2b136 | P08、P19 | 并行隔离测试 | 复核清理 | ACTIVE |
 
 仅用 `ACTIVE`、`CLEANED`。登记一次性脚本、测试账号目录、数据库、临时代理、IPC、证书、浏览器资料、截图和安装副本。写明归属、清理方法及复查结果，禁止记录凭据。长期单测、可复用合成夹具、脱敏报告随对应单元交付。首版产物仍由 W 台账管理，不删除既有用户材料。
 
@@ -952,6 +955,8 @@ PENDING
 
 - P13 · 增加 Windows 网络、Linux 容量与 CLI 检测，未知及过期按字段展示。无新增配置与迁移。
 
+- P16 · 新增同一 exe 内部代理及私有管道。P17 前保留进程内默认策略，无配置或数据迁移。
+
 ### 发布后检查与回退计划
 
 - [ ] 获准上线后核对健康响应、版本、配对、旧连接失效、控制通道、任务归属、下载、配额、推送与原进程接回。发现越权、错误目标、重复写入或孤儿进程时立即停用相关能力并记录影响范围。
@@ -966,3 +971,4 @@ PENDING
 | v0.3 | 2026-12-26 | P01 COMPLETED，新增能力版本及字段，保留旧版解析。无迁移，回退须匹配 Web。 |
 | v0.4 | 2026-12-26 | P02 COMPLETED，Q1 采用 JMUX_WORKSPACE_ROOTS JSON 数组与 --workspace-roots，移除或 [] 后重启回到单根。无迁移。 |
 | v0.5 | 2026-12-26 | P13 COMPLETED，增加 Windows 网络、Linux 容量与 CLI 检测，未知及过期按字段展示。无新增配置与迁移。 |
+| v0.6 | 2026-12-26 | P16 COMPLETED，新增同一 exe 内部代理及私有管道。P17 前保留进程内默认策略，无配置或数据迁移。 |
