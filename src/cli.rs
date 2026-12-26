@@ -20,6 +20,10 @@ pub struct ParsedArgs {
 }
 
 const VALUE_OPTIONS: &[&str] = &[
+    #[cfg(windows)]
+    "workspace",
+    #[cfg(windows)]
+    "terminal-write",
     "origin",
     "rp-id",
     "port",
@@ -33,6 +37,8 @@ const VALUE_OPTIONS: &[&str] = &[
     "to",
 ];
 const FLAG_OPTIONS: &[&str] = &[
+    #[cfg(windows)]
+    "check-proxy",
     "yes",
     "service",
     "no-service",
@@ -106,6 +112,8 @@ fn env_value(options: &HashMap<String, String>, key: &str) -> Option<String> {
 
 fn open_db() -> Result<Db, String> {
     config::load_env_file();
+    #[cfg(windows)]
+    crate::windows_data::prepare(false).map_err(|e| e.to_string())?;
     let path = config::database_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -122,6 +130,9 @@ fn show_help() {
     println!(
         "  start                      Start the JMux server (default when no command is given)"
     );
+    #[cfg(windows)]
+    println!("  setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录 [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
+    #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
     println!("  doctor                     Check the local installation");
     println!("  pair                       Create a Passkey pairing code");
@@ -173,6 +184,19 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
     if let Some(hops) = env_value(options, "proxy-hops") {
         updates.insert("TRUSTED_PROXY_HOPS".into(), Some(hops));
     }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env_value(options, "workspace") {
+            updates.insert("JMUX_WORKSPACE_HOME".into(), Some(dir));
+        }
+        if let Some(flag) = env_value(options, "terminal-write") {
+            if !matches!(flag.as_str(), "0" | "1") {
+                eprintln!("--terminal-write 仅接受 0 或 1");
+                return 1;
+            }
+            updates.insert("JMUX_TERMINAL_WRITE".into(), Some(flag));
+        }
+    }
     let mut candidate = config::env_map();
     for (key, value) in &updates {
         if let Some(v) = value {
@@ -183,6 +207,19 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
     if !validation.errors.is_empty() {
         config::print_config_problems(&validation.errors);
         return 1;
+    }
+    #[cfg(windows)]
+    {
+        if !crate::workspace::windows::valid_root(
+            candidate.get("JMUX_WORKSPACE_HOME").map(String::as_str),
+        ) {
+            eprintln!("请用 --workspace 指定可访问的本地固定磁盘目录。");
+            return 1;
+        }
+        if let Err(e) = crate::windows_data::prepare(true) {
+            eprintln!("无法初始化私有数据目录，{e}");
+            return 1;
+        }
     }
     if let Err(error) = std::fs::create_dir_all(config::data_dir()) {
         eprintln!("Cannot create data directory: {error}");
@@ -206,10 +243,19 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
             ..Default::default()
         });
     }
+    #[cfg(windows)]
+    println!(
+        "请运行 jmux start，再在另一窗口执行 jmux doctor --check-proxy，确认后执行 jmux pair。"
+    );
     0
 }
 
-fn run_doctor() -> i32 {
+async fn run_doctor(_options: &HashMap<String, String>) -> i32 {
+    #[cfg(windows)]
+    if let Err(e) = crate::windows_data::prepare(false) {
+        eprintln!("数据目录或 ACL 检查失败，{e}。首次使用请运行 jmux setup --no-service。");
+        return 1;
+    }
     let mut problems = 0;
     let data = config::data_dir();
     if data.is_dir() {
@@ -241,6 +287,7 @@ fn run_doctor() -> i32 {
         println!("error database: missing, incompatible or unreadable");
         problems += 1;
     }
+    #[cfg(not(windows))]
     for item in [
         "service manager",
         "public HTTPS",
@@ -250,17 +297,60 @@ fn run_doctor() -> i32 {
     ] {
         println!("skip  {item}: not probed");
     }
-    let tmux_available = std::process::Command::new("tmux")
-        .arg("-V")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false);
-    if tmux_available {
-        println!("ok    tmux: available");
-    } else {
-        println!("warn  tmux: not found (session discovery disabled)");
+    #[cfg(target_os = "linux")]
+    {
+        let tmux_available = std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if tmux_available {
+            println!("ok    tmux: available");
+        } else {
+            println!("warn  tmux: not found (session discovery disabled)");
+        }
+    }
+    #[cfg(windows)]
+    for cli in ["codex", "claude"] {
+        match crate::provider_cli::version(cli).await {
+            Some((source, version)) => println!("ok    {cli} ({source}) {version}"),
+            None => {
+                println!("warn  {cli} 未找到或版本探测失败");
+                problems += 1;
+            }
+        }
     }
     let config_result = config::read_deployment_config_env();
+    #[cfg(windows)]
+    {
+        let cfg = &config_result.config;
+        if crate::workspace::windows::valid_root(
+            std::env::var("JMUX_WORKSPACE_HOME").ok().as_deref(),
+        ) {
+            println!("ok    工作区与数据目录权限");
+        } else {
+            eprintln!("error 工作区不可访问或未设置");
+            problems += 1
+        }
+        println!(
+            "终端写入开关 {}",
+            crate::capabilities::Capability::Terminal.enabled()
+        );
+        if _options.contains_key("check-proxy") && config_result.errors.is_empty() {
+            if !crate::windows_data::check_proxy(cfg).await {
+                problems += 1
+            }
+        } else {
+            println!("skip  HTTPS、WebSocket 与设备配对未探测");
+            match std::net::TcpListener::bind((cfg.bind_host.as_str(), cfg.port)) {
+                Ok(_) => println!("ok    本地端口可绑定"),
+                Err(_) => {
+                    eprintln!("warn  本地端口已占用或不能绑定，若已启动请使用 --check-proxy");
+                    problems += 1
+                }
+            }
+        }
+    }
     if config_result.errors.is_empty() {
         println!("ok    local deployment configuration");
     }
@@ -275,7 +365,7 @@ fn run_doctor() -> i32 {
     }
 }
 
-fn run_pair() -> i32 {
+async fn run_pair() -> i32 {
     let config = match config::require_production_config() {
         Ok(config) => config,
         Err(errors) => {
@@ -283,6 +373,10 @@ fn run_pair() -> i32 {
             return 1;
         }
     };
+    #[cfg(windows)]
+    if !crate::windows_data::check_proxy(&config).await {
+        return 1;
+    }
     let Some(origin) = config.public_origin else {
         return 1;
     };
@@ -508,11 +602,14 @@ fn run_status() -> i32 {
         Ok(db) => println!("devices:      {}", db.list_credentials().len()),
         Err(error) => println!("database:     unavailable ({error})"),
     }
-    let unit = config::service_unit_path();
-    if unit.exists() {
-        println!("service:      installed ({})", unit.display());
-    } else {
-        println!("service:      not installed");
+    #[cfg(target_os = "linux")]
+    {
+        let unit = config::service_unit_path();
+        if unit.exists() {
+            println!("service:      installed ({})", unit.display());
+        } else {
+            println!("service:      not installed");
+        }
     }
     0
 }
@@ -599,8 +696,15 @@ fn run_update(options: &HashMap<String, String>) -> i32 {
 }
 
 /// Dispatches a CLI command. Returns the process exit code.
-pub fn run(args: &[String]) -> i32 {
+pub async fn run(args: &[String]) -> i32 {
     let parsed = parse_args(args);
+    if !cfg!(target_os = "linux")
+        && (matches!(parsed.command.as_str(), "service" | "uninstall")
+            || (parsed.command == "setup" && parsed.options.contains_key("service")))
+    {
+        eprintln!("当前平台不支持 systemd，请使用 setup --no-service。");
+        return 1;
+    }
     match parsed.command.as_str() {
         "help" | "" => {
             show_help();
@@ -611,8 +715,8 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "setup" => run_setup(&parsed.options),
-        "doctor" => run_doctor(),
-        "pair" => run_pair(),
+        "doctor" => run_doctor(&parsed.options).await,
+        "pair" => run_pair().await,
         "diagnostics" => match diagnostics(&parsed) {
             Ok(()) => 0,
             Err(e) => {

@@ -72,10 +72,13 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     };
     #[cfg(target_os = "linux")]
     let mut sessions = crate::dedicated::list(&state, session.user.id);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let sessions = state.terminals.list(session.user.id);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let mut sessions = Vec::<serde_json::Value>::new();
 
     let active = sessions.len();
+    #[cfg(not(windows))]
     if let Err(e) = super::phone::mark_archived(&state, session.user.id, "dedicated", &mut sessions)
     {
         return e.into_response();
@@ -353,6 +356,48 @@ pub async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
 }
 
+fn wants_task(
+    kind: Option<&serde_json::Value>,
+    cli: &str,
+    prompt: bool,
+    linux: bool,
+) -> Result<bool, AppError> {
+    match kind {
+        None => Ok(linux && cli == "codex" && prompt),
+        Some(v) if v == "terminal" => Ok(false),
+        Some(v) if v == "codex" && linux && cli == "codex" => Ok(true),
+        _ => Err(AppError::new(
+            400,
+            "INVALID_KIND",
+            "当前平台或 CLI 不支持此类型。",
+        )),
+    }
+}
+
+#[test]
+fn dispatch_matrix() {
+    let terminal = json!("terminal");
+    let task = json!("codex");
+    for linux in [false, true] {
+        for cli in ["codex", "claude"] {
+            for prompt in [false, true] {
+                assert!(!wants_task(Some(&terminal), cli, prompt, linux).unwrap());
+                assert_eq!(
+                    wants_task(None, cli, prompt, linux).unwrap(),
+                    linux && cli == "codex" && prompt
+                );
+                assert_eq!(
+                    wants_task(Some(&task), cli, prompt, linux).ok(),
+                    (linux && cli == "codex").then_some(true)
+                );
+                for invalid in [json!("unknown"), json!(null), json!(false)] {
+                    assert!(wants_task(Some(&invalid), cli, prompt, linux).is_err());
+                }
+            }
+        }
+    }
+}
+
 pub async fn spawn_external(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -498,14 +543,34 @@ pub async fn spawn_external(
             }
         }
     }
-    if cli == "codex" && prompt.as_deref() == Some("/goal") {
+    let task = match wants_task(
+        parsed.get("kind"),
+        &cli,
+        prompt.is_some(),
+        cfg!(target_os = "linux"),
+    ) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    if task && !crate::capabilities::Capability::Task.enabled() {
+        return AppError::new(403, "CONTROL_DISABLED", "未启用任务写入。").into_response();
+    }
+    if task && prompt.as_deref() == Some("/goal") {
         return AppError::bare(400, "Goal requires an objective").into_response();
     }
     let cwd_input = body_obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
     if cwd_input.trim().is_empty() {
         return AppError::new(400, "EMPTY_CWD", "cwd is required.").into_response();
     }
+    #[cfg(windows)]
+    let Some(home) = crate::workspace::windows::configured() else {
+        return AppError::new(403, "WORKSPACE_REQUIRED", "请配置本地工作区").into_response();
+    };
+    #[cfg(windows)]
+    let cwd = cwd_input.to_owned();
+    #[cfg(not(windows))]
     let home = crate::config::workspace_home();
+    #[cfg(not(windows))]
     let Some(cwd) = validate_cwd(cwd_input, &home) else {
         return AppError::new(
             400,
@@ -522,7 +587,7 @@ pub async fn spawn_external(
             {
                 return Err(AppError::bare(403, "Disabled"));
             }
-            if cli == "codex" && (prompt.is_some() || parsed["kind"] == "codex") {
+            if task {
                 let skill_ids = parsed
                     .get("skillIds")
                     .and_then(|s| s.as_array())
@@ -560,12 +625,43 @@ pub async fn spawn_external(
                 None,
             )
             .await;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
+            {
+                let spec = crate::windows_sessions::Launch {
+                    user: session.user.id,
+                    name: name.clone(),
+                    cli: cli.clone(),
+                    root: home,
+                    cwd,
+                    directory_id: parsed["directoryId"].as_str().unwrap_or_default().into(),
+                    prompt: prompt.unwrap_or_default(),
+                    permission: permission.into(),
+                    model: model.into(),
+                    effort: effort.into(),
+                };
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    if require_auth(&state, &headers).is_err()
+                        || !crate::capabilities::Capability::Terminal.enabled()
+                    {
+                        return Err(AppError::bare(403, "Disabled"));
+                    }
+                    state.terminals.launch(spec)
+                })
+                .await
+                .map_err(|_| AppError::bare(503, "终端创建失败"))?
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             Err(AppError::bare(503, "Unsupported platform"))
         })
         .await;
     match result {
-        Ok(data) => json_response(StatusCode::CREATED, &json!({"data":data})),
+        Ok(mut data) => {
+            if !task {
+                data["kind"] = json!("terminal");
+            }
+            json_response(StatusCode::CREATED, &json!({"data":data}))
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -639,6 +735,16 @@ pub async fn dir_suggestions(
         return AppError::bare(403, "Disabled").into_response();
     }
     let params = query_params(&uri);
+    #[cfg(windows)]
+    let Some(home) = crate::workspace::windows::configured() else {
+        return AppError::new(
+            403,
+            "WORKSPACE_REQUIRED",
+            "请设置本地工作区 JMUX_WORKSPACE_HOME",
+        )
+        .into_response();
+    };
+    #[cfg(not(windows))]
     let home = if params.get("scope").is_some_and(|v| v == "account") {
         crate::config::account_home()
     } else {
@@ -668,6 +774,10 @@ fn directory_page(
     directory_page_matching(home, input, page, hidden, "")
 }
 
+#[cfg(windows)]
+use crate::workspace::windows::page as directory_page_matching;
+
+#[cfg(not(windows))]
 fn directory_page_matching(
     home: &Path,
     input: &str,

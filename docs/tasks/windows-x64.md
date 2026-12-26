@@ -1,5 +1,7 @@
 # JMux 第一阶段任务台账 · Windows x64 单实例
 
+> 后续任务见 [Windows x64 功能与界面对齐台账](windows-parity.md)。本台账继续记录首版单实例的范围、验收和阻塞。P01–P21 独立跟踪后续扩展，首版的排除项及进程退出预期仅适用于首版。
+
 ## 1. 项目概览
 
 ### 项目名称
@@ -57,17 +59,17 @@ Rust、Tokio、Axum、rusqlite 内嵌 SQLite，单套 React / TypeScript / Vite 
 
 | 编号 | 名称 | 状态 | 依赖 | 提交 | 预期交付 |
 | --- | --- | --- | --- | --- | --- |
-| W01 | Windows 原生构建与资源嵌入 | NOT_STARTED | - | - | 双系统独立二进制基线 |
-| W02 | 统一 CLI 解析与启动参数 | NOT_STARTED | W01 | - | 两种 CLI 的解析器和参数测试 |
-| W03 | 验证 ConPTY 与进程树回收 | NOT_STARTED | W02 | - | 可复用的 Windows 终端驱动及选型记录 |
-| W04 | 限制 Windows 本地工作区 | NOT_STARTED | W01 | - | 原生目录校验与目录响应契约 |
-| W05 | 实现进程内会话表与回放 | NOT_STARTED | W03、W04 | - | 会话注册、独占连接、回放及限额 |
-| W06 | 明确能力和新建请求分流 | NOT_STARTED | W02、W05 | - | 平台能力与终端 HTTP 接口 |
-| W07 | 接通受鉴权的终端 WebSocket | NOT_STARTED | W05、W06 | - | 共用终端协议及撤销测试 |
-| W08 | 适配手机新建、列表与终端界面 | NOT_STARTED | W04、W06、W07 | - | 按能力展示的单实例手机流程 |
-| W09 | 完成普通账号首次配置与诊断 | NOT_STARTED | W02、W04、W07 | - | 首次启动、诊断与配对流程 |
-| W10 | 制作当前用户安装包并验证升级 | NOT_STARTED | W08、W09 | - | Inno Setup 安装包与升级回退记录 |
-| W11 | 验收双系统真实手机流程与 Linux 回归 | NOT_STARTED | W10 | - | 可复核的候选版本验收报告 |
+| W01 | Windows 原生构建与资源嵌入 | BLOCKED | - | - | 双系统独立二进制基线 |
+| W02 | 统一 CLI 解析与启动参数 | BLOCKED | W01 | - | 两种 CLI 的解析器和参数测试 |
+| W03 | 验证 ConPTY 与进程树回收 | BLOCKED | W02 | - | 可复用的 Windows 终端驱动及选型记录 |
+| W04 | 限制 Windows 本地工作区 | BLOCKED | W01 | - | 原生目录校验与目录响应契约 |
+| W05 | 实现进程内会话表与回放 | BLOCKED | W03、W04 | - | 会话注册、独占连接、回放及限额 |
+| W06 | 明确能力和新建请求分流 | BLOCKED | W02、W05 | - | 平台能力与终端 HTTP 接口 |
+| W07 | 接通受鉴权的终端 WebSocket | BLOCKED | W05、W06 | - | 共用终端协议及撤销测试 |
+| W08 | 适配手机新建、列表与终端界面 | BLOCKED | W04、W06、W07 | - | 按能力展示的单实例手机流程 |
+| W09 | 完成普通账号首次配置与诊断 | BLOCKED | W02、W04、W07 | - | 首次启动、诊断与配对流程 |
+| W10 | 制作当前用户安装包并验证升级 | BLOCKED | W08、W09 | - | Inno Setup 安装包与升级回退记录 |
+| W11 | 验收双系统真实手机流程与 Linux 回归 | BLOCKED | W10 | - | 可复核的候选版本验收报告 |
 
 阶段状态仅用 `NOT_STARTED`、`IN_PROGRESS`、`BLOCKED`、`COMPLETED`。汇总与详情同步更新，完成后填入实际提交或报告引用及输出摘要。
 
@@ -76,7 +78,7 @@ Rust、Tokio、Axum、rusqlite 内嵌 SQLite，单套 React / TypeScript / Vite 
 ### W01 · Windows 原生构建与资源嵌入
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 在双系统构建单个 `jmux.exe`，以只读配置启动并提供嵌入的手机页面。
@@ -109,12 +111,23 @@ NOT_STARTED
 #### 备注
 记录两套系统完整版本、工具版本和编译命令。
 
+2026-12-26，执行基线 f1897fb 加 W01 工作区。Windows 10 22H2 x64 缺少可用宿主或镜像，全部未验证。Windows 11 家庭版 26H2 x64 26300.10251，普通权限，Rust 1.97.0 MSVC 14.51.36231，SDK 10.0.26100.0，Python 3.14.2。WSL Node 24.22.1 执行 npm ci 与 npm run build，Web 修订 1382de2854ad489524cf92743d10945e4165a46730493487313e3bf6d813707f。复制同版 dist 和源码到本地隔离目录后运行 cargo build --release --locked（离线缓存）。独立候选 `target/windows-x64/w01/jmux.exe` SHA-256 为 `5c5cb3f2c0394d796b5ca1ff995bfbb44d36c710b47493838eb45a2eb2b740e8`。
+
+| 验收 | 结果 | 证据与恢复 |
+| --- | --- | --- |
+| 双系统原生构建、独立 HTTP | PARTIAL | Windows 11 按开发文档运行 binary.py，systemd 拒绝通过，exe 已监听 127.0.0.1，但 /health TCP 超时。随机端口和 18472 同样失败，独立 Rust TCP 探针也超时，Python 对照 200，原因未定。原生 cargo test 首轮 30/36，修正数据库句柄清理后 33/36，剩余 repeated_socket_release、device_revocation_cancels_both_sockets、websocket_upgrades_fail_closed 连接超时。新增 embedded_asset_contract 和已有健康测试进程内通过，不能替代独立 HTTP。需在回环可用的两系统重新执行。 |
+| Linux 构建与平台隔离 | PARTIAL | WSL cargo fmt --check、clippy --locked --all-targets -- -D warnings、test --locked --bin jmux 56 项及新增资源单测、build --release --locked、binary.py 19 项及负例通过。Windows 额度模块已排除，需完成双系统配置不变校验。 |
+
+未提交路径为 src/{cli,main,push,state,tmux,workspace}.rs、src/routes/mod.rs、web/tests/binary.py、docs/{ARCHITECTURE,DEVELOPMENT,DEPLOYMENT}.md 和本台账。
+
+**Win11 复验**　最终 B 52/52、独立 HTTP 及 19 项资源通过，需回环授权。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W02 · 统一 CLI 解析与启动参数
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 确保诊断、版本探测、可用模型探测和真正启动使用同一程序及用户配置。
@@ -148,12 +161,16 @@ W01。双系统可用的原生和 npm 安装样本。
 #### 备注
 仅记录程序版本和脱敏的解析来源。
 
+2026-12-26，Windows 11 同 W01，f1897fb 加 W01–W02 工作区。隔离 setup --no-service 后 doctor 实测原生 Codex 0.130.0-alpha.5 和 npm Claude 2.1.76。cargo test --locked --bin jmux provider_cli 3/3，含 Node 模拟双方包入口、缺失与冲突、中文路径、长提示词、特殊字符、假密钥过滤、三种权限和超长拒绝。Linux fmt、clippy、59 项单测及 JMUX_TEST_BIN=target/debug/jmux node web/tests/gate.cjs --pty 通过。真实另一种安装方式、日常账号登录配置对照、Windows 10 及实际 ConPTY 参数仍待验收。未提交 src/{provider_cli,main,cli,tmux,dedicated}.rs、开发和部署文档及本台账。
+
+**Win11 复验**　原生 Codex 与 npm Claude 交互通过，另一安装组合及日常账号未验。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W03 · 验证 ConPTY 与进程树回收
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 以真实 CLI 确认终端库或直接系统调用能满足交互和进程管理要求。
@@ -187,12 +204,16 @@ W02。双系统和已配置的真实 CLI。
 #### 备注
 此单元只通过隔离的原生测试入口操作终端。
 
+2026-12-26，f1897fb 加 W01–W03 工作区。Windows 11 同 W01。原生控制台（Start-Process，未重定向）运行 cargo test --locked --bin jmux --no-run 生成的测试 exe。conpty::tests::{trees,host_exit,invalid_exe_releases_output} 分别退出 0。Node 夹具确认双树、中文、Tab、Ctrl+C、尺寸、主动关闭、根进程退出、宿主跳过析构退出和创建失败。WSL 重定向标准流曾使子进程失去 TTY，现拒绝该情形。未验证双系统真实登录 CLI 全屏重绘和 Windows 10 进程回收。未提交 Cargo.toml、Cargo.lock、src/{main,conpty}.rs、文档及本台账。
+
+**Win11 复验**　真实 CLI 中文与重连、两树回收通过，Claude Tab 独立反馈待补。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W04 · 限制 Windows 本地工作区
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 让浏览、搜索、返回上一级和创建进程都受同一根目录约束。
@@ -225,12 +246,16 @@ W01。Windows 测试卷与可创建目录联接的隔离目录。
 #### 备注
 目录 API 字段与样例供 W08 直接使用。
 
+2026-12-26，Windows 11 同 W01，f1897fb 加 W01–W04 工作区。cargo test --locked --bin jmux workspace::windows 2/2。首次仅请求属性时未阻止改名，增加 FILE_LIST_DIRECTORY 后复测通过。覆盖本地盘、中文空格、手动输入、分页、父路径、联接、删除替换、持有期间改名、设备及越界路径。Linux fmt、clippy 与 59 项测试通过。Windows 10 缺系统，鉴权 HTTP 下 scope 及缺配置测试待 W07；Windows 写入仍关闭。未提交 src/workspace/windows.rs、src/workspace.rs、src/routes/providers.rs、Cargo.toml、架构与部署文档和本台账。
+
+**Win11 复验**　原生边界、联接、替换与真实 HTTPS 越界拒绝通过。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W05 · 实现进程内会话表与回放
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 将已验证的 Windows 驱动封装为可按账号管理的专用终端。
@@ -264,12 +289,16 @@ W03、W04。原生驱动和受控目录接口。
 #### 备注
 Windows 活跃表为准，禁止用历史 SQLite 记录重建进程。
 
+2026-12-26，Windows 11 同 W01，f1897fb 加 W01–W05 工作区。原生控制台测试 exe 过滤 windows_sessions，3 项通过，独立复跑退出 0。40 个并发预留恰好 16 个成功；16 个真实 ConPTY 运行 Node 夹具，拒绝第 17 个，验证跨账号不可连接、独占与改名、同 PID 重连、中文高输出后再输入、结束单个会话保留其余、最终名额释放。回放上限 224 KiB。缺 Windows 10 全部证据、真实全屏重绘及进程重启演练。未提交 src/{windows_sessions,main,state}.rs、架构文档与台账。
+
+**Win11 复验**　16 个并发终端、高输出回放、原 PID 重连与崩溃回收通过。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W06 · 明确能力和新建请求分流
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 使请求意图、可用 CLI、权限与实际执行路径一致。
@@ -303,12 +332,16 @@ W02、W05。W05 的可注入会话后端和 W02 的探测结果。
 #### 备注
 `terminalRecovery` 代表服务重启后可接回进程，Windows 为 false。
 
+2026-12-26，f1897fb 加 W01–W06 工作区。Windows 11 同 W01。cargo test --locked --bin jmux windows_contract 进程内验证能力、空列表与 7 种禁用路径，dispatch_matrix 覆盖类型与提示词组合。Linux clippy 和 61 项单测通过，含 operations 去重。W05 验证独立后端容量。Windows 写入本步未开放，双系统实际创建、重试和 409 仍待补。未提交 src/{capabilities,main,ws}.rs、src/routes/providers.rs、架构文档和本台账。
+
+**Win11 复验**　HTTPS 分流、去重及第 17 个 409 和 16/16 通过。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W07 · 接通受鉴权的终端 WebSocket
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 让 Windows 会话安全接入现有 `/shell`，与 Linux 共用准入和消息处理。
@@ -342,12 +375,16 @@ W05、W06。隔离 HTTPS/WSS、虚拟 Passkey、双连接测试夹具。
 #### 备注
 断开仅解除连接。显式结束须匹配当前会话 ID。
 
+2026-12-26，f1897fb 加 W01–W07 工作区。Windows 11 同 W01，控制台测试 exe 过滤 windows_ 退出 0。通过 Axum Listener 和 tokio duplex 走真实路由与 WebSocket Upgrade，验证 scope=account 仍限根、模拟 Codex 创建去重、错误 Origin、旧协议及版本、越界输入和尺寸、会话 ID、竞争、心跳、改名、撤销后第二设备接入、显式结束。另测工作线程暂停后解绑，旧排队输入废弃。WSL clippy、调试构建与 gate.cjs --pty、--pty-restart、--pty-restart --systemd 通过，普通重启首轮配对截图不稳定，复跑通过。Windows TCP、真实 HTTPS/WSS、Windows 10 和手机仍未通过。未提交 src/{ws,capabilities,main,windows_sessions,windows_shell_test}.rs 与台账。
+
+**Win11 复验**　52 项全过，手机和桌面竞争、撤销与 WSS 接管通过。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W08 · 适配手机新建、列表与终端界面
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 用户可选择可用 CLI 和本地目录，确认权限后直接进入原始终端。
@@ -381,12 +418,16 @@ W04、W06、W07。可控的能力与目录响应、隔离服务、Playwright。
 #### 备注
 模拟页面验收与 W11 真实手机验收分开记录。
 
+2026-12-26，f1897fb 加 W01–W08 工作区。npm ci --no-audit --no-fund、npm run build、node web/tests/windows-terminal.mjs 和 launch-projects.mjs 通过。Playwright 模拟双入口、缺单个 CLI、中文路径与 directoryId、权限确认、双击、504 未知、刷新旋转、重连、撤销，无调用未支持接口。Windows 11 测试二进制 embedded_asset_contract 通过，Web 7bfab00cc6bb8807c0317485edfa023eca357fdbb304158fd4c35abfbdc06def。真实 HTTPS/WSS 验收待补。未提交 web/src/{app/shell.tsx,transport/read.ts,screens/{DedicatedSession,New,Settings,Terminals}.tsx}、web/tests/windows-terminal.mjs 和台账。
+
+**Win11 复验**　小米实机四菜单、两种 CLI 与资源状态已核验。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W09 · 完成普通账号首次配置与诊断
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 在没有现成 JMux 配置的 Windows 用户环境中完成配置、启动和配对。
@@ -420,12 +461,16 @@ W02、W04、W07。普通账号、临时私有目录、隔离代理和配对设�
 #### 备注
 首次配置的交互形式按 Q1 处理。
 
+2026-12-26，Windows 11 同 W01，f1897fb 加 W01–W09 工作区。普通权限隔离目录运行 python -X utf8 tests/windows_setup.py target/debug/jmux.exe 通过，覆盖默认与指定数据目录、ACL 拒绝、配置保留、只读、无 CLI、端口、错误域名、代理失败与配对阻断。实测 doctor 两种主机 CLI 版本成功，未探测项明确跳过。独立 exe TCP 仍超时，未通过 HTTPS、真实配对及重启保留，缺 Windows 10。未提交 src/{windows_data,main,cli,config}.rs、src/workspace/windows.rs、Cargo.toml、tests/windows_setup.py、开发与部署文档和台账。
+
+**Win11 复验**　隔离目录、ACL、扫码配对及重启保留通过，未新建系统账号。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W10 · 制作当前用户安装包并验证升级
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 使普通账号可完成安装、启动、受控退出、覆盖升级和卸载。
@@ -459,12 +504,16 @@ W08、W09。双系统普通测试账号、Inno Setup、两个可区分的隔离�
 #### 备注
 归档版本与摘要，不将二进制提交入库。
 
+2026-12-26，Windows 11 同 W01，f1897fb 加 W01–W10 工作区。原生控制台过滤 windows_、conpty::tests、workspace::windows、provider_cli、embedded_asset_contract 分别退出 0。16 会话下测试取消退出保活、确认退出回收、暂停新建。已写当前用户安装及打包脚本。Python 独立 exe 回环校验未通过，且未发现 ISCC.exe，按本单元前置条件不编包。Windows 10 未验证。需要在两系统通过独立 exe 校验后编译 A/B，实测快捷方式、升级取消、保留数据、卸载、重装与退回。未提交 windows/{jmux.iss,package.ps1}、src/{main,windows_data,windows_sessions}.rs、开发与部署文档和台账。
+
+**Win11 复验**　普通用户安装、快捷方式、升级、卸载、重装及回退分轮通过。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ---
 
 ### W11 · 验收双系统真实手机流程与 Linux 回归
 
 #### 状态
-NOT_STARTED
+BLOCKED
 
 #### 目标
 用同一候选版本证明两套 Windows 系统均能独立完成真实手机操作，Linux 既有能力保持。
@@ -498,14 +547,18 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 #### 备注
 报告记录候选版本和证据位置，不包含终端私密内容。
 
+2026-12-26，双系统手机、代理和安装候选证据不齐，详见[单实例验收记录](../validation/windows-x64.md)。Windows 10 无测试主机，Windows 11 首轮 49/52 项通过，真实 TCP 三项失败。缺安装包、双设备配对、真实 CLI 操作和升级回退，保留 PENDING。Linux 最终候选回归通过。未提交 docs/validation/windows-x64.md 及本台账，上游改动仍在各单元列出的工作区文件。
+
+**Win11 复验**　真实手机及桌面凭据通过主流程，Windows 注销、主机休眠及最终版全量重放待补。各轮版本与实际操作见[复验记录](../validation/windows-x64.md)。
+
 ## 5. 当前执行指针
 
-- 当前单元 `W01`，状态 `NOT_STARTED`。
-- 当前目标为核对执行基线和双系统工具链，构建 Web 资源，解决 Windows 条件编译与启动依赖，验证独立 exe。
+- 当前单元 `W01`，状态 `BLOCKED`。W01–W11 已逐项执行可用部分，均有待补条件。
+- 本轮按用户要求先验证 Win11，W01 独立运行及 52 项原生测试已通过。Win11 尚需补齐另一 CLI 安装组合、日常登录态、Windows 注销和主机休眠等证据。双系统指针保留 W01，等待 Windows 10 22H2 x64。
 - 仅执行第一阶段单实例，按依赖顺序继续可执行的实现和验证，缺失验收时保留阻塞。
 - 执行分支 `feature/windows-x64`，已 fetch 并确认 dev 与 origin/dev 均为 ee19475。
 - 执行前受保护的基线文件为未跟踪的 `android/` 和 `docs/CROSS_PLATFORM.md`。
-- 最近验证与阻塞记录见各单元备注。
+- 最近验证与阻塞记录见各单元备注和[最终候选验收记录](../validation/windows-x64.md)。本地仅提交台账基线 `f1897fb`。按执行技能第 7 步，受阻项保留未提交，未暂存受保护路径。
 
 ## 6. 决策日志
 
@@ -518,6 +571,9 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 | 2026-12-26 | 暂按现有命令行引导、当前用户私有目录与隔离候选 A/B 演练 | 建账默认假设，见 Q1–Q3 | 实施单元可按默认值推进，采纳或变更时记入本表 |
 | 2026-12-26 | 用户授权连续执行 W01–W11，逐单元验收并在通过后独立本地提交，允许验证和清理 | 当前请求 | 遇阻继续可执行项，禁止发布、部署和扩大范围 |
 | 2026-12-26 | 采用 Q1–Q3 推荐默认值，保留用户调整入口 | 无阻塞决策 | CLI 引导、当前用户私有目录、候选 A/B |
+| 2026-12-26 | 暂用 windows-sys 直接调用 ConPTY，PROC_THREAD_ATTRIBUTE_JOB_LIST 创建时入 Job，关闭 Job 回收整树 | Windows 11 三项夹具通过，仍需双系统真实 CLI | 原生控制台验证，写权限仍关闭 |
+| 2026-12-26 | 用户要求优先验 Win11，使用小米手机和电脑 Chrome 独立凭据，经 my- 临时 FRP 验证 | 真实扫码、键盘、断线由用户协同 | 验收结束已清理临时安装、回环授权及隧道 |
+| 2026-12-26 | 恢复 Codex、状态菜单 | 手机反馈 | Codex 限本机终端，状态用 Windows API 采集，不扩展多实例和结构化任务 |
 
 ## 7. 待决问题
 
@@ -533,9 +589,20 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 
 | 路径或资源 | 创建单元 | 用途 | 清理动作 | 状态 |
 | --- | --- | --- | --- | --- |
-| - | - | 暂无登记 | - | - |
+| `%TEMP%\jmux-w01-01a2b060` | W01 | Windows 本地编译、原生夹具、临时账号目录、诊断日志 | 已核验候选摘要，删除整个隔离副本并确认路径不存在 | CLEANED |
+| `D:\jmux-qa-01a2b060-win11` | W11 | Win11 单独复验、临时源码、构建及测试资源 | 已移除隔离目录、证书、测试数据及日志 | CLEANED |
+| `my-jmux-w11-01a2b060` 及 `/run/user/1000/jmux-w11-01a2b060.toml` | W11 | 用户指定 my- 前缀的临时 FRP | 已停止测试客户端并删除模板，域名 404 | CLEANED |
+| 当前用户 `JMux.Windows.x64_is1` 安装及 JMux 快捷方式 | W10 | 隔离路径安装、升级和回退 | 已卸载，注册项和快捷方式均无残留 | CLEANED |
+| `JMux-Loopback-QA-01a2b060-0..3` | W11 | 用户授权的 4 条 Win11 JMux 验证进程 127.0.0.1 至 127.0.0.1 TCP 入站规则 | 首次自动清理未生效，授权范围内逐条删除，复核 0 条 | CLEANED |
+| ADB reverse tcp:18764 和 forward tcp:53926、tcp:57647 | W11 | 小米 USB 测试页和限定目标检查 | 已逐项撤销 | CLEANED |
+| `%LOCALAPPDATA%\jmux-qa-01a2b060` | W01 | 在普通用户目录验证 exe 及回环连接 | 已移除空目录 | CLEANED |
+| `/tmp/jmux-vendor-01a2b060` | W01 | Windows 构建依赖备用缓存 | 空目录已删除，改用锁定的本地包缓存 | CLEANED |
+| `web/tests/.windows-gate-probe.cjs` | W08 | 只统计配对页像素差异位置，不保存图片 | 探针已删除，未存图 | CLEANED |
+| `/tmp/jmux-gate-4wauAw`、`/tmp/jmux-gate-62IrQ8` | W07 | Linux Claude 夹具退出后重建的临时配置 | 已删除并确认目录为空 | CLEANED |
 
 执行时逐项登记一次性脚本、临时账号或目录、数据库副本、代理、测试证书、调试进程、临时安装、私有原始日志。状态仅用 `ACTIVE` 或 `CLEANED`，清理后记录结果。不得删除用户原有资源。永久回归用例、脱敏报告与交付包由对应单元和第 9 节追踪。
+
+本次已清理所有登记项目。长期测试、脱敏记录和 target 下候选文件保留。
 
 ## 9. 交接与发布检查清单
 
@@ -551,6 +618,8 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 - [ ] 先验证 Web 和独立 exe，再验证 Inno Setup 安装包、快捷方式、首次配置、扫码、升级和卸载。交接安装与运维文档、已知限制和双系统验收报告。
 - [ ] 核对 Linux 原有四架构发布流程未改变。按仓库规则准备合入 `dev`。后续合并、创建发布标签、外部分发和部署分别按授权处理。
 
+本轮候选仅供本地验收，独立 exe、Inno Setup A/B 安装包、Web 修订和摘要见[报告](../validation/windows-x64.md)。最终版已在 Win11 安装并核验四个菜单。Linux 发布工作流没有变化。未发布、未部署。
+
 ### 配置与环境变化
 
 - [ ] 记录双系统版本、Windows SDK、MSVC、Inno Setup、两种 CLI 的版本及解析方式。确认普通账号继承 CLI 登录状态，JMux 自有目录权限正确。
@@ -558,9 +627,11 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 - [ ] 默认 `HOST=127.0.0.1`、`SERVER_PORT=3001`，按部署配置 `PUBLIC_ORIGIN`、`RP_ID`、可信代理及 WebSocket Upgrade。仅按需开启 `JMUX_TERMINAL_WRITE=1`，验证 `JMUX_READ_ONLY=1` 优先，未实现功能无法通过环境变量强开。
 - [ ] 确认 HTTPS 证书和代理由部署环境提供，不开放公网端口、不自动改写 Claude 设置、不要求 WSL。
 
+本轮新增 Windows 的可选 JMUX_PROXY_CA_FILE（本次 FRP 使用公开信任链，未安装手机 CA）、setup --workspace、--terminal-write、doctor --check-proxy 及控制台退出确认。采用 Q1–Q3 默认值，运行配置优先级及私有目录说明见[部署文档](../DEPLOYMENT.md#windows-单实例验证步骤)。W07 已接入写开关，须显式允许，JMUX_READ_ONLY 优先。
+
 ### 数据库与数据迁移
 
-- [ ] 沿用 SQLite。计划不新增迁移或回填，不导入其他实例数据，不持久化 Windows 活跃终端。若实现需要变更表结构，先记录兼容性、备份、迁移和回退方法。
+- [x] 沿用 SQLite。没有新增迁移、表结构或回填，Windows 活跃终端仅保存在进程内。
 - [ ] 升级前备份私有配置和一致性数据库副本。核对升级、卸载保留、重装和回退后的设备配对与配置，验证数据目录与安装目录分离。
 
 ### 验证与清理汇总
@@ -569,20 +640,20 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 
 | 验收项 | Windows 10 22H2 x64 | Windows 11 x64 |
 | --- | --- | --- |
-| W01 独立运行、资源与平台隔离 | 未验证 | 未验证 |
-| W02 原生与 npm 解析、凭据隔离、参数 | 未验证 | 未验证 |
-| W03 两个真实 CLI、缩放、进程树回收 | 未验证 | 未验证 |
-| W04 路径、根目录、联接与替换 | 未验证 | 未验证 |
-| W05 并发限额、保活、回放、异常释放 | 未验证 | 未验证 |
-| W06 能力、新建分流、权限和去重 | 未验证 | 未验证 |
-| W07 独占、协议、旧连接及撤销 | 未验证 | 未验证 |
-| W08 目录选择、自动连接、降级 | 未验证 | 未验证 |
-| W09 首次配置、ACL、HTTPS/WSS、配对 | 未验证 | 未验证 |
-| W10 安装、升级取消与确认、重装、回退 | 未验证 | 未验证 |
-| W11 手机双设备、断网、睡眠、崩溃与注销 | 未验证 | 未验证 |
+| W01 独立运行、资源与平台隔离 | 未验证，缺系统 | 最终 B 52/52、独立 HTTP 及 19 项资源通过，需回环授权 |
+| W02 原生与 npm 解析、凭据隔离、参数 | 缺系统，未验证 | 原生 Codex 与 npm Claude 交互通过，另一安装组合及日常账号未验 |
+| W03 两个真实 CLI、缩放、进程树回收 | 缺系统，未验证 | 真实 CLI 中文与重连、两树回收通过，Claude Tab 独立反馈待补 |
+| W04 路径、根目录、联接与替换 | 缺系统，未验证 | 原生边界、联接、替换与真实 HTTPS 越界拒绝通过 |
+| W05 并发限额、保活、回放、异常释放 | 缺系统，未验证 | 16 个并发终端、高输出回放、原 PID 重连与崩溃回收通过 |
+| W06 能力、新建分流、权限和去重 | 缺系统，未验证 | HTTPS 分流、去重及第 17 个 409 和 16/16 通过 |
+| W07 独占、协议、旧连接及撤销 | 缺系统，未验证 | 52 项全过，手机和桌面竞争、撤销与 WSS 接管通过 |
+| W08 目录选择、自动连接、降级 | 缺系统，未验证 | 小米实机四菜单、两种 CLI 与资源状态已核验 |
+| W09 首次配置、ACL、HTTPS/WSS、配对 | 缺系统，未验证 | 隔离目录、ACL、扫码配对及重启保留通过，未新建系统账号 |
+| W10 安装、升级取消与确认、重装、回退 | 缺系统，未验证 | 普通用户安装、快捷方式、升级、卸载、重装及回退分轮通过 |
+| W11 手机双设备、断网、睡眠、崩溃与注销 | 缺系统，未验证 | 真实手机及桌面凭据通过主流程，Windows 注销、主机休眠及最终版全量重放待补 |
 
-- [ ] Linux / WSL 回归未验证。核对第 2 节构建与 Rust 测试，执行 `python3 web/tests/binary.py target/release/jmux candidate`。按开发文档准备测试二进制，使用 `JMUX_TEST_BIN` 显式指定 gate 测试的候选文件，记录对应提交。
-- [ ] 执行 `node web/tests/gate.cjs --pty`、`node web/tests/gate.cjs --pty-restart`、`node web/tests/gate.cjs --pty-restart --systemd`，核对 PTY、普通及 systemd 重启恢复。另跑 `node web/tests/gate.cjs --shared`、`node web/tests/gate.cjs --claude-chat`、`node web/tests/launch-projects.mjs` 和 `python3 tests/terminal_admission.py`，覆盖旧流程。
+- [x] Linux / WSL 回归通过。基线 f1897fb 加工作区实现，最终 Release 摘要、命令、隔离环境和测试波动见[验收记录](../validation/windows-x64.md)。fmt、clippy、61 项单测及 19 项资源与负例通过。
+- [x] 以 JMUX_TEST_BIN 指定最终 target/release/jmux，执行 `node web/tests/gate.cjs --pty`、`node web/tests/gate.cjs --pty-restart`、`node web/tests/gate.cjs --pty-restart --systemd`，核对 PTY、普通及 systemd 重启恢复。另跑 `node web/tests/gate.cjs --shared`、`node web/tests/gate.cjs --claude-chat`、`node web/tests/launch-projects.mjs` 和 `python3 tests/terminal_admission.py`，覆盖旧流程。
 - [ ] 汇总自动化、原生、真实手机及隔离部署证据。清理第 8 节临时项，复核工作区与受保护路径，确认仓库不含私有材料和构建产物。
 
 ### 发布后检查与回退计划
@@ -595,3 +666,16 @@ W10。两套 Windows、已登录的两个 CLI、真实手机与第二台已配�
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v0.1 | 2026-12-26 | 创建第一阶段 Windows 单实例任务台账，拆分 W01–W11，按用户确认列入双系统完整验收。 |
+| v0.2 | 2026-12-26 | W01 缺 Windows 10 环境及 Windows 11 独立 HTTP 证据，未提交。按授权继续可独立验证的 W02。 |
+| v0.3 | 2026-12-26 | W02 部分验收，保持阻塞。真实版本两种入口及参数夹具通过，待补安装组合、账号对照。 |
+| v0.4 | 2026-12-26 | W03 部分验收，保持阻塞。原生控制台 3 项夹具通过，缺真实 CLI 交互。 |
+| v0.5 | 2026-12-26 | W04 部分验收，保持阻塞。目录单测 2 项通过，HTTP 待测。 |
+| v0.6 | 2026-12-26 | W05 部分验收，保持阻塞。进程内 3 项通过，待补真实重绘和重启。 |
+| v0.7 | 2026-12-26 | W06 部分验收，保持阻塞。能力与分流合同通过，缺实际 HTTP 创建证据。 |
+| v0.8 | 2026-12-26 | W07 部分验收，保持阻塞。进程内双设备撤销通过，系统网络未通过。 |
+| v0.9 | 2026-12-26 | W08 部分验收，保持阻塞。浏览器模拟与测试二进制嵌入通过，独立网络未通过。 |
+| v0.10 | 2026-12-26 | W09 部分验收，保持阻塞。本地配置、ACL 与失败退出码通过，缺 HTTPS 和配对。 |
+| v0.11 | 2026-12-26 | W10 部分验收，保持阻塞。退出夹具通过，安装与回退受阻。 |
+| v0.12 | 2026-12-26 | W11 添加脱敏报告。最终 Linux 回归通过，Windows 11 系统网络及 Windows 10 环境阻塞，指针返回 W01，交接 PENDING。 |
+| v0.13 | 2026-12-26 | Win11 原生 52 项、手机真实扫码双端、安装和回退复验，补齐 Codex 与状态两个菜单，更新矩阵并清理资源。跨版本及系统未验项保留 BLOCKED。 |
+| v0.14 | 2026-12-26 | 增加[功能与界面对齐台账](windows-parity.md)入口，修正状态枚举中的重复项。W01–W11 状态、执行指针及实测记录不变。 |

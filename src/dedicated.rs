@@ -12,7 +12,7 @@ use std::{
         process::CommandExt,
     },
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 use uuid::Uuid;
@@ -204,7 +204,7 @@ pub async fn launch(
         }
     }
     check_capacity(sessions.len())?;
-    if cli == "codex" && cli_program(cli).is_none() {
+    if cli == "codex" && crate::provider_cli::resolve(cli).is_none() {
         return Err(AppError::new(
             503,
             "CODEX_CLI_NOT_FOUND",
@@ -674,28 +674,6 @@ fn accept_input(master: &mut fs::File, lease: &mut SizeLease, line: &[u8]) -> io
 }
 // The App Server socket can work even when systemd has no user bin directory
 // on PATH. Resolve only the requested CLI and never search the project cwd.
-fn cli_program(cli: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let program = std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(cli))
-        .find(|file| config::executable(file));
-    if program.is_some() || cli != "codex" {
-        return program;
-    }
-    let home = config::home_dir();
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    [
-        home.join(".local/bin/codex"),
-        codex_home.join("packages/standalone/current/bin/codex"),
-    ]
-    .into_iter()
-    .find(|p| p.is_absolute() && config::executable(p))
-}
-
 pub fn broker(args: &[String]) -> io::Result<()> {
     let [_, id, cli, permission, model, effort, resume @ ..] = args else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -709,22 +687,16 @@ pub fn broker(args: &[String]) -> io::Result<()> {
     }
     let mut prompt = String::new();
     io::stdin().take(65536).read_to_string(&mut prompt)?;
-    let program = cli_program(cli).ok_or(io::ErrorKind::NotFound)?;
+    let program = crate::provider_cli::resolve(cli).ok_or(io::ErrorKind::NotFound)?;
     let (mut master, slave) = pair()?;
     // A stopped foreground program must not block the broker or buffer a stale command indefinitely.
     // SAFETY: `master` owns a live fd and F_SETFL takes an integer bitmask.
     if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut command = Command::new(program);
+    let mut command = program.command();
     command
         .env("TERM", "xterm-256color")
-        // Inherit the same HOME as model discovery; cwd is set by launch.
-        .env_remove("JMUX_DATA_DIR")
-        .env_remove("DATABASE_PATH")
-        .env_remove("TOKIO_WORKER_THREADS")
-        .env_remove("JWT_SECRET")
-        .env_remove("JMUX_ENV_FILE")
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
@@ -739,38 +711,9 @@ pub fn broker(args: &[String]) -> io::Result<()> {
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     }
-    if cli == "claude" {
-        command.args(["--session-id", &id.to_string()]);
-    }
-    if permission == "restricted" {
-        if cli == "codex" {
-            command.args(["--sandbox", "read-only"]);
-        } else {
-            command.args(["--permission-mode", "plan"]);
-        }
-    }
-    if permission == "full" {
-        command.arg(if cli == "codex" {
-            "--dangerously-bypass-approvals-and-sandbox"
-        } else {
-            "--dangerously-skip-permissions"
-        });
-    }
-    if !model.is_empty() {
-        command.arg("--model").arg(model);
-    }
-    if !effort.is_empty() {
-        if cli == "codex" {
-            command
-                .arg("--config")
-                .arg(format!("model_reasoning_effort=\"{effort}\""));
-        } else {
-            command.arg("--effort").arg(effort);
-        }
-    }
-    if !prompt.is_empty() {
-        command.arg("--").arg(prompt);
-    }
+    command.args(crate::provider_cli::arguments(
+        cli, id, permission, model, effort, &prompt,
+    )?);
     // SAFETY: after stdio mapping fd 0 is the slave; no allocation on the successful child path.
     unsafe {
         command.pre_exec(|| {
@@ -909,7 +852,7 @@ fn dedicated_transcript_is_bound_to_owner_and_session() {
     if std::env::var_os("JMUX_DEDICATED_TEST_CHILD").is_none() {
         let home = std::env::temp_dir().join(format!("jmux-history-{}", Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "dedicated::dedicated_transcript_is_bound_to_owner_and_session",

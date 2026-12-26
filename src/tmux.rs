@@ -70,6 +70,9 @@ pub struct TmuxRunResult {
 }
 
 pub async fn run_tmux(args: &[String], stdin: Option<&str>) -> Result<TmuxRunResult, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("当前平台不支持 tmux".into());
+    }
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let _slot = LIMIT.try_acquire().map_err(|_| "tmux busy".to_string())?;
     let mut command = tokio::process::Command::new("tmux");
@@ -287,6 +290,9 @@ struct ProcInfo {
 }
 
 fn boot_time_secs() -> u64 {
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
     if let Ok(text) = fs::read_to_string("/proc/stat") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("btime ") {
@@ -321,6 +327,9 @@ fn proc_start_ms(info: &ProcInfo, boot: u64) -> i64 {
 }
 
 fn read_proc(pid: i64) -> Option<ProcInfo> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -353,6 +362,9 @@ fn read_proc(pid: i64) -> Option<ProcInfo> {
 }
 
 fn all_procs() -> HashMap<i64, ProcInfo> {
+    if !cfg!(target_os = "linux") {
+        return HashMap::new();
+    }
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return map;
@@ -475,6 +487,9 @@ fn find_transcript_by_cwd(cwd: &str, session_id: &str) -> Option<String> {
 }
 
 fn open_jsonl_fd(pid: i64) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let dir = format!("/proc/{pid}/fd");
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -1410,6 +1425,9 @@ fn signal_process_group(pgid: i64, signal: i32) {
 fn signal_process_group(_pgid: i64, _signal: i32) {}
 
 pub fn process_group_id(pid: i64) -> Option<i64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     // Derive the process group from /proc, which works on every Linux host and
     // avoids a libc call that is unavailable on non-unix build targets.
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -2320,15 +2338,16 @@ pub async fn probe_claude_models() -> Option<Value> {
         "--settings",
         "{\"disableAllHooks\":true}",
     ];
-    let mut child = tokio::process::Command::new("claude")
-        .args(args)
-        .kill_on_drop(true)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child =
+        tokio::process::Command::from(crate::provider_cli::resolve("claude")?.command())
+            .args(args)
+            .kill_on_drop(true)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let request = json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "initialize" } });

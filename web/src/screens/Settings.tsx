@@ -68,12 +68,13 @@ export function Settings({
         identify(u.credentialId);
       })
       .catch(unavailable);
+    if (server.platform === "windows") return () => c.abort();
     void read<Preference>(prefs, s).then(setPrefs).catch(unavailable);
     void read<Capture>(quota, s)
       .then((r) => setCapture(r.claude.capture))
       .catch(unavailable);
     return () => c.abort();
-  }, [active, rev]);
+  }, [active, rev,server.platform]);
   const row = list?.find((d) => d.id === target.current?.id);
   const label = (d: Device) =>
     `${d.id === self ? t("本设备", "This device") : t("其他设备", "Other device")} · ${d.deviceName || "Passkey"} · ${new Date(d.lastUsedAt).toLocaleString(document.documentElement.lang)}`;
@@ -135,6 +136,7 @@ export function Settings({
         <h2>{t("外观与语言", "Appearance and language")}</h2>
         {children}
       </section>
+      {server.platform !== "windows" && <>
       <section className="card">
         <h2>{t("通知", "Notifications")}</h2>
         <label className="settings-toggle"><span>{t("会话完成通知", "Completion preference")}</span>
@@ -162,6 +164,7 @@ export function Settings({
           {enabled ? t("停用采集", "Disable capture") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
         </button>}
       </section>
+      </>}
       <h2 className="settings-section-title">{t("安全与支持", "Security and support")}</h2>
       <button type="button" className="card settings-device-entry" onClick={() => menu.open("devices")}>
         <span><strong>{t("设备管理", "Devices")}</strong><small>{list ? t(`${list.length} 台已绑定设备`, `${list.length} devices paired`) : t("查看已绑定设备", "View paired devices")}</small></span><Icon name="next" size={16}/>

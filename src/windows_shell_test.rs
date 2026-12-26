@@ -1,0 +1,217 @@
+// 使用 Axum 自定义 Listener 验证完整 Upgrade 与帧处理，不依赖系统端口。
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::io::DuplexStream;
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{client::IntoClientRequest, Message},
+    WebSocketStream,
+};
+
+struct Local(tokio::sync::mpsc::Receiver<DuplexStream>);
+impl axum::serve::Listener for Local {
+    type Io = DuplexStream;
+    type Addr = ();
+    async fn accept(&mut self) -> (DuplexStream, ()) {
+        match self.0.recv().await {
+            Some(s) => (s, ()),
+            None => std::future::pending().await,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+type Socket = WebSocketStream<DuplexStream>;
+async fn attach(
+    tx: &tokio::sync::mpsc::Sender<DuplexStream>,
+    token: &str,
+    origin: &str,
+    init: &Value,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let (server, client) = tokio::io::duplex(65536);
+    tx.send(server).await.unwrap();
+    let mut req = "ws://127.0.0.1/shell".into_client_request().unwrap();
+    req.headers_mut().insert("origin", origin.parse().unwrap());
+    req.headers_mut()
+        .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
+    let (mut ws, _) = client_async(req, client).await?;
+    ws.send(Message::Text(init.to_string().into())).await?;
+    Ok(ws)
+}
+async fn send(ws: &mut Socket, v: Value) {
+    ws.send(Message::Text(v.to_string().into())).await.unwrap()
+}
+async fn wait_for(ws: &mut Socket, s: &str) {
+    let mut seen = String::new();
+    while let Some(Ok(m)) = ws.next().await {
+        seen.push_str(&String::from_utf8_lossy(&m.into_data()));
+        if seen.contains(s) {
+            return;
+        }
+    }
+    panic!("未收到夹具响应 {s}")
+}
+
+#[tokio::test]
+async fn shell_contract() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    if std::env::var_os("JMUX_TEST_SHELL_CHILD").is_none() {
+        let pkg = root.join("node_modules/@openai/codex");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@openai/codex","bin":{"codex":"bin/codex.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("bin/codex.js"),r#"process.stdin.setRawMode(true);process.stdin.on('data',b=>process.stdout.write('ECHO='+b+';'));process.stdout.write('TTY-READY')"#).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::windows_shell_test::shell_contract"])
+            .env("JMUX_CLI_PATH", &root)
+            .env("JMUX_WORKSPACE_HOME", &root)
+            .env("JMUX_TEST_SHELL_CHILD", "1")
+            .env("JMUX_READ_ONLY", "0")
+            .env("JMUX_TERMINAL_WRITE", "1")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.success());
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(30), exercise())
+        .await
+        .unwrap()
+}
+
+async fn exercise() {
+    let (state, dir) = test_state();
+    let user = state.db.ensure_owner_user();
+    let issue = |id: &str| {
+        let (code, _, _) = state.db.create_pairing_token(60000);
+        state
+            .db
+            .consume_pairing_token_and_create_credential(&code, id, b"fixture", 0, id, &[])
+            .unwrap();
+        auth::generate_token(&state, &user, Some(id.into()))
+    };
+    let a = issue("device-one");
+    let b = issue("device-two");
+    let router = build_router(state.clone());
+    let origin = "http://127.0.0.1";
+    let signed = |method: &str, path: &str, token: &str| {
+        let mut req = request(method, path);
+        for (k, v) in [
+            ("origin", origin),
+            ("x-jmux-boot", state.boot_id.as_str()),
+            ("x-jmux-assets", asset_revision()),
+            ("x-jmux-protocol", "2"),
+        ] {
+            req.headers_mut().insert(k, v.parse().unwrap());
+        }
+        req.headers_mut()
+            .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
+        req
+    };
+    let (status, body) = call(
+        &router,
+        signed(
+            "GET",
+            "/api/providers/fs/dir-suggestions?scope=account&prefix=~",
+            &a,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let page = serde_json::from_str::<Value>(&body).unwrap()["data"].clone();
+    assert_eq!(
+        page["current"],
+        std::env::var("JMUX_WORKSPACE_HOME").unwrap()
+    );
+    let payload = json!({"kind":"terminal","cli":"codex","name":"fixture","operationId":uuid::Uuid::new_v4().to_string(),"cwd":page["current"],"directoryId":page["directoryId"],"prompt":"中 & text"});
+    let mut id = String::new();
+    for _ in 0..2 {
+        let mut req = signed("POST", "/api/providers/dedicated", &a);
+        *req.body_mut() = Body::from(payload.to_string());
+        let (status, body) = call(&router, req).await;
+        assert_eq!(status, 201, "{body}");
+        let v = serde_json::from_str::<Value>(&body).unwrap();
+        assert_eq!(v["data"]["kind"], "terminal");
+        let got = v["data"]["id"].as_str().unwrap();
+        assert!(id.is_empty() || id == got);
+        id = got.into();
+    }
+    assert_eq!(state.terminals.list(user.id).len(), 1);
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let app = router
+        .clone()
+        .layer(Extension(ConnectInfo(SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        )))));
+    let server = tokio::spawn(async move {
+        axum::serve(Local(rx), app.into_make_service())
+            .await
+            .unwrap()
+    });
+    let init = json!({"type":"init","mode":"dedicated","shellProtocolVersion":2,"sessionId":id,"assetRevision":asset_revision(),"bootId":state.boot_id});
+    assert!(
+        matches!(attach(&tx,&a,"https://bad.invalid",&init).await,Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==403)
+    );
+    for k in ["bootId", "assetRevision", "shellProtocolVersion"] {
+        let mut stale = init.clone();
+        stale[k] = json!("old");
+        let mut ws = attach(&tx, &a, origin, &stale).await.unwrap();
+        assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    }
+    for bad in [
+        json!({"type":"resize","cols":1,"rows":10}),
+        json!({"type":"input","data":"x".repeat(16385)}),
+        json!({"type":"close","sessionId":"wrong"}),
+    ] {
+        let mut ws = attach(&tx, &a, origin, &init).await.unwrap();
+        wait_for(&mut ws, "TTY-READY").await;
+        send(&mut ws, bad).await;
+        while let Some(Ok(m)) = ws.next().await {
+            assert!(!m.is_text() && !m.is_binary())
+        }
+    }
+    let mut first = attach(&tx, &a, origin, &init).await.unwrap();
+    wait_for(&mut first, "TTY-READY").await;
+    let mut busy = attach(&tx, &b, origin, &init).await.unwrap();
+    wait_for(&mut busy, "SESSION_BUSY_OR_GONE").await;
+    send(&mut first, json!({"type":"probe"})).await;
+    wait_for(&mut first, "alive").await;
+    send(
+        &mut first,
+        json!({"type":"rename","sessionId":id,"title":"新名字"}),
+    )
+    .await;
+    wait_for(&mut first, "\"ok\":true").await;
+    assert_eq!(
+        call(
+            &router,
+            signed("DELETE", "/api/auth/devices/device-one", &b)
+        )
+        .await
+        .0,
+        200
+    );
+    while let Some(Ok(m)) = first.next().await {
+        assert!(!m.is_text() && !m.is_binary())
+    }
+    let mut second = attach(&tx, &b, origin, &init).await.unwrap();
+    wait_for(&mut second, "TTY-READY").await;
+    send(&mut second, json!({"type":"input","data":"q"})).await;
+    wait_for(&mut second, "ECHO=q;").await;
+    send(&mut second, json!({"type":"close","sessionId":id})).await;
+    while !state.terminals.list(user.id).is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await
+    }
+    drop((first, second, busy));
+    server.abort();
+    let _ = server.await;
+    drop((router, state));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}

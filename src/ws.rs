@@ -255,7 +255,7 @@ async fn event_socket_loop(state: Arc<AppState>, socket: WebSocket, token: Strin
                         let value = serde_json::from_str::<Value>(raw.as_ref()).ok();
                         let Some(value) = value else { continue };
                         let Some(kind) = value.get("type").and_then(|v| v.as_str()) else { continue };
-                        if kind.starts_with("chat.") {
+                        if cfg!(windows) || kind.starts_with("chat.") {
                             let error = json!({
                                 "type": "error",
                                 "code": "PROTOCOL_UNSUPPORTED",
@@ -352,9 +352,12 @@ async fn shell_socket_loop(state: Arc<AppState>, socket: WebSocket, token: Strin
     }
     let init = init.unwrap_or(Value::Null);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     if init["mode"] == "dedicated" {
         dedicated_loop(&mut sender, &mut receiver, &init).await;
+        return;
+    }
+    if cfg!(windows) {
         return;
     }
     let tmux_value = init.get("tmux").or_else(|| init.get("tmuxIdentity"));
@@ -432,13 +435,14 @@ async fn shell_socket_loop(state: Arc<AppState>, socket: WebSocket, token: Strin
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 async fn dedicated_loop(
     sender: &mut Sender,
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
     init: &Value,
 ) {
     use crate::capabilities::Capability;
+    #[cfg(target_os = "linux")]
     use tokio::io::AsyncReadExt;
     let state = sender.state.clone();
     let token = sender.token.clone();
@@ -455,7 +459,11 @@ async fn dedicated_loop(
     let Some(id) = init["sessionId"].as_str() else {
         return;
     };
-    let Some(mut pipe) = crate::dedicated::connect(&state, session.user.id, id).await else {
+    #[cfg(target_os = "linux")]
+    let connection = crate::dedicated::connect(&state, session.user.id, id).await;
+    #[cfg(windows)]
+    let connection = state.terminals.connect(session.user.id, id);
+    let Some(mut pipe) = connection else {
         let _ = sender
             .send(text_frame(
                 &json!({"type":"error","code":"SESSION_BUSY_OR_GONE"}),
@@ -470,6 +478,20 @@ async fn dedicated_loop(
     {
         return;
     }
+    #[cfg(windows)]
+    let permitted = {
+        let weak = Arc::downgrade(&state);
+        let token = token.clone();
+        Arc::new(move || {
+            let Some(state) = weak.upgrade() else {
+                return false;
+            };
+            let _guard = state.connections.admission.read().unwrap();
+            Capability::Terminal.enabled()
+                && auth::get_authenticated_session(&state, &token).is_some()
+        })
+    };
+    #[cfg(target_os = "linux")]
     let mut buf = [0u8; 16384];
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -483,9 +505,17 @@ async fn dedicated_loop(
                 if last_seen.elapsed() >= Duration::from_secs(2 * PING_SECS)
                     || sender.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
-            data=pipe.read(&mut buf)=>{
-                let Ok(n)=data else{break};if n==0{break;}
-                if sender.send(Message::Binary(buf[..n].to_vec().into())).await.is_err(){break;}
+            data=async{
+                #[cfg(target_os="linux")]
+                {
+                    let n=pipe.read(&mut buf).await.ok()?;
+                    (n>0).then(||buf[..n].to_vec())
+                }
+                #[cfg(windows)]
+                {pipe.read().await}
+            }=>{
+                let Some(bytes)=data else{break};
+                if sender.send(Message::Binary(bytes.into())).await.is_err(){break;}
             }
             frame=receiver.next()=>{
                 last_seen = tokio::time::Instant::now();
@@ -501,16 +531,32 @@ async fn dedicated_loop(
                     Some("resize") if value["cols"].as_u64().is_some_and(|n|(10..=500).contains(&n)) && value["rows"].as_u64().is_some_and(|n|(3..=200).contains(&n))=>{},
                     _=>break,
                 }
-                let line=format!("{value}\n");
+                #[cfg(target_os="linux")]
                 if pipe.writable().await.is_err(){break;}
-                let _guard=state.connections.admission.read().unwrap();
-                if !Capability::Terminal.enabled()||auth::get_authenticated_session(&state,&sender.token).is_none(){break;}
-                if value["type"]=="rename" {
-                    let ok={let _guard=_guard;crate::dedicated::rename(&state,session.user.id,id,value["title"].as_str().unwrap_or_default())};
+                let rename={
+                    let _guard=state.connections.admission.read().unwrap();
+                    if !Capability::Terminal.enabled()||auth::get_authenticated_session(&state,&sender.token).is_none(){break;}
+                    if value["type"]=="rename" {
+                        let title=value["title"].as_str().unwrap_or_default();
+                        #[cfg(target_os="linux")]
+                        let ok=crate::dedicated::rename(&state,session.user.id,id,title);
+                        #[cfg(windows)]
+                        let ok=pipe.rename(title);
+                        Some(ok)
+                    }else{
+                        #[cfg(target_os="linux")]
+                        {
+                            let line=format!("{value}\n");
+                            if pipe.try_write(line.as_bytes()).ok()!=Some(line.len()){break;}
+                        }
+                        #[cfg(windows)]
+                        if !pipe.send(value,permitted.clone()){break;}
+                        None
+                    }
+                };
+                if let Some(ok)=rename {
                     if sender.send(text_frame(&json!({"type":"rename","ok":ok}))).await.is_err(){break;}
-                    continue;
                 }
-                if pipe.try_write(line.as_bytes()).ok()!=Some(line.len()){break;}
             }
         }
     }

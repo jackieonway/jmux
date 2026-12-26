@@ -1,9 +1,14 @@
 export type Server = {
+  platform?: string;
+  providers?: Record<string, {available:boolean; kinds:string[]}>;
   bootId: string;
   serverVersion?: string;
   protocolVersion: number;
   assetRevision: string;
   capabilities: {
+    tmuxDiscovery?: boolean;
+    terminalRecovery?: boolean;
+    claudeChat?: boolean;
     terminalWrite?: boolean;
     preferences?: boolean;
     taskWrite?: boolean;

@@ -11,9 +11,12 @@ use crate::codex::CodexTasks;
 use crate::config::DeploymentConfig;
 use crate::db::Db;
 use crate::security::{is_forwarded_https, ProxyTrust};
+#[cfg(target_os = "linux")]
 use crate::status::StatusSampler;
 
 pub struct AppState {
+    #[cfg(windows)]
+    pub terminals: crate::windows_sessions::Sessions,
     pub downloads: crate::workspace::Downloads,
     pub approvals: crate::tmux::approval::Approvals,
     pub launches: crate::operations::Operations,
@@ -24,6 +27,7 @@ pub struct AppState {
     pub boot_id: String,
     pub auth_limiter: crate::security::PublicIpRateLimiter,
     pub events: broadcast::Sender<String>,
+    #[cfg(target_os = "linux")]
     pub metrics: StatusSampler,
     pub claude_refresh: tokio::sync::Mutex<()>,
     pub claude_models: Mutex<crate::tmux::ClaudeModelCache>,
@@ -38,6 +42,8 @@ impl AppState {
         let jwt_secret = db.ensure_jwt_secret();
         let (events, _) = broadcast::channel::<String>(64);
         Self {
+            #[cfg(windows)]
+            terminals: Default::default(),
             downloads: Default::default(),
             approvals: Default::default(),
             launches: Default::default(),
@@ -48,6 +54,7 @@ impl AppState {
             boot_id: uuid::Uuid::new_v4().to_string(),
             auth_limiter: crate::security::PublicIpRateLimiter::auth_default(),
             events,
+            #[cfg(target_os = "linux")]
             metrics: StatusSampler::default(),
             claude_refresh: tokio::sync::Mutex::new(()),
             claude_models: Mutex::new(crate::tmux::ClaudeModelCache::default()),

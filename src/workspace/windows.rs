@@ -1,0 +1,257 @@
+//! 单工作区。逐级以不跟随重解析点的方式打开，浏览或创建进程期间一直持有所有祖先。
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::Storage::FileSystem::*;
+
+pub struct Directory {
+    pub path: PathBuf,
+    pub id: String,
+    _pins: Vec<File>,
+}
+
+fn valid(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    super::allowed(&name.to_ascii_lowercase())
+        && !name.contains([':', '/', '\\', '*', '?', '"', '<', '>', '|'])
+        && !name.ends_with(['.', ' '])
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+        })
+}
+
+fn local(input: &str) -> Option<PathBuf> {
+    let s = input.replace('/', "\\");
+    let b = s.as_bytes();
+    if b.len() < 3 || b.len() > 4096 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" {
+        return None;
+    }
+    let mut path = PathBuf::from(&s[..3]);
+    let tail = s[3..].strip_suffix('\\').unwrap_or(&s[3..]);
+    if !tail.is_empty() {
+        for name in tail.split('\\') {
+            if !valid(name) {
+                return None;
+            }
+            path.push(name);
+        }
+    }
+    Some(path)
+}
+
+fn pin(path: &Path, identity: &mut Sha256) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file 持有此次查询的目录句柄，输出缓冲区有效。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != FILE_ATTRIBUTE_DIRECTORY
+    {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: 容量单位为 UTF-16 码元，返回值超界时拒绝使用结果。
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            0,
+        )
+    } as usize;
+    if n == 0 || n >= buffer.len() {
+        return None;
+    }
+    let final_name = String::from_utf16(&buffer[..n]).ok()?;
+    if !final_name
+        .strip_prefix(r"\\?\")?
+        .eq_ignore_ascii_case(path.to_str()?)
+    {
+        return None;
+    }
+    for v in [
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime,
+    ] {
+        identity.update(v.to_le_bytes());
+    }
+    Some(file)
+}
+
+fn open(root: &Path, input: &str) -> Option<Directory> {
+    let path = match input {
+        "" | "~" => root.to_owned(),
+        _ => local(input)?,
+    };
+    if !path.starts_with(root) {
+        return None;
+    }
+    let mut pins = vec![];
+    let mut id = Sha256::new();
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if pins.is_empty() {
+            let drive: Vec<_> = part.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: 已验证的盘符根，以 NUL 结束。仅接受本地固定磁盘。
+            if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
+                return None;
+            }
+        }
+        pins.push(pin(part, &mut id)?);
+    }
+    Some(Directory {
+        path,
+        id: format!("{:x}", id.finalize()),
+        _pins: pins,
+    })
+}
+
+pub fn valid_root(input: Option<&str>) -> bool {
+    input.and_then(local).and_then(|p| open(&p, "")).is_some()
+}
+
+pub fn configured() -> Option<PathBuf> {
+    local(&std::env::var("JMUX_WORKSPACE_HOME").ok()?)
+}
+
+pub fn recheck(root: &Path, input: &str, expected: &str) -> Option<Directory> {
+    let dir = open(root, input)?;
+    (dir.id == expected).then_some(dir)
+}
+
+pub fn page(root: &Path, input: &str, page: usize, hidden: bool, query: &str) -> Option<Value> {
+    let dir = open(root, input)?;
+    let parent = if dir.path == root {
+        None
+    } else {
+        dir.path.parent()
+    };
+    let needle = query.trim().to_lowercase();
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir.path).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid(&name)
+            || (!hidden && name.starts_with('.'))
+            || !name.to_lowercase().contains(&needle)
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let path = dir.path.join(&name);
+        if pin(&path, &mut Sha256::new()).is_some() {
+            entries.push((name, path))
+        }
+    }
+    entries.sort();
+    let start = page.saturating_mul(50);
+    let end = start.saturating_add(50);
+    let children = &entries[start.min(entries.len())..end.min(entries.len())];
+    Some(json!({
+        "home":root,"current":dir.path,"parent":parent,"directoryId":dir.id,"exact":true,
+        "entries":children.iter().map(|(name,path)|json!({"name":name,"path":path})).collect::<Vec<_>>(),
+        "suggestions":children.iter().map(|(_,path)|path).collect::<Vec<_>>(),
+        "hasMore":entries.len()>end,"fullAccessEnabled":true
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_paths() {
+        for s in [
+            "",
+            "..",
+            r"C:relative",
+            r"C:\work\..\other",
+            r"\\server\share",
+            r"\\?\C:\dir",
+            r"\\.\C:\",
+            r"C:\con.txt",
+            r"C:\work. ",
+            r"C:\work:stream",
+            r"C:\.SSH",
+        ] {
+            assert!(local(s).is_none(), "{s}");
+        }
+        assert!(open(Path::new(r"C:\work"), r"D:\work").is_none());
+        assert!(open(Path::new(r"C:\work"), r"C:\work2").is_none());
+    }
+    #[test]
+    fn workspace_identity() {
+        let root = std::env::temp_dir().join(format!("工作 空间-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let project = root.join("项目 甲");
+        fs::create_dir(&project).unwrap();
+        for i in 0..52 {
+            fs::create_dir(root.join(format!("p{i:02}"))).unwrap()
+        }
+        let top = page(&root, "~", 0, false, "").unwrap();
+        assert!(top["parent"].is_null());
+        assert_eq!(top["entries"].as_array().unwrap().len(), 50);
+        assert_eq!(top["hasMore"], true);
+        assert_eq!(
+            page(&root, "", 1, false, "").unwrap()["suggestions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            page(&root, "", 0, false, "甲").unwrap()["entries"][0]["path"],
+            json!(project)
+        );
+        let path = project.to_str().unwrap();
+        let selected = page(&root, path, 0, false, "").unwrap();
+        assert_eq!(selected["parent"], json!(root));
+        let id = selected["directoryId"].as_str().unwrap();
+        let held = recheck(&root, path, id).unwrap();
+        assert!(fs::rename(&project, root.join("old")).is_err());
+        drop(held);
+        fs::rename(&project, root.join("old")).unwrap();
+        assert!(recheck(&root, path, id).is_none());
+        fs::create_dir(&project).unwrap();
+        assert!(recheck(&root, path, id).is_none());
+        fs::remove_dir(&project).unwrap();
+        // 命令与参数均为固定夹具，不接收用户输入。
+        let status = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/J", "junction", ".."])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        fs::rename(root.join("junction"), &project).unwrap();
+        assert!(recheck(&root, path, id).is_none());
+        assert!(page(&root, path, 0, false, "").is_none());
+        assert!(page(&root, "", 0, false, "甲").unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        fs::remove_dir(&project).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}

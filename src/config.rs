@@ -107,7 +107,16 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("JMUX_DATA_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute() && dir.parent().is_some())
-        .unwrap_or_else(|| home_dir().join(DATA_ROOT_NAME))
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            if let Some(base) = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                return base.join("JMux").join("data");
+            }
+            home_dir().join(DATA_ROOT_NAME)
+        })
 }
 
 pub fn env_file_path() -> PathBuf {
@@ -252,7 +261,11 @@ pub fn write_env_file(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
     }
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
     let next = apply_env_updates(&existing, updates)?;
     let temp_path = directory.join(format!(
         ".{}.{}.tmp",
@@ -319,6 +332,13 @@ pub fn load_env_file() {
         return;
     };
     for (key, value) in pairs {
+        #[cfg(windows)]
+        if matches!(
+            key.to_ascii_uppercase().as_str(),
+            "JMUX_ENV_FILE" | "JMUX_DATA_DIR" | "LOCALAPPDATA" | "USERPROFILE" | "HOME"
+        ) {
+            continue;
+        }
         if std::env::var(&key).is_err() {
             std::env::set_var(key, value);
         }
@@ -445,9 +465,7 @@ fn parse_public_origin(raw: Option<&String>, errors: &mut Vec<String>) -> Option
         return None;
     };
     if rest.contains('@') {
-        errors.push(format!(
-            "PUBLIC_ORIGIN must be an origin only (scheme + host[:port]) without path, query, or credentials (got \"{value}\")."
-        ));
+        errors.push("PUBLIC_ORIGIN must only contain an HTTPS host and optional port.".into());
         return None;
     }
     let (host_port, has_suffix) = match rest.find(['/', '?', '#']) {
@@ -457,9 +475,7 @@ fn parse_public_origin(raw: Option<&String>, errors: &mut Vec<String>) -> Option
     if has_suffix {
         let suffix = &rest[host_port.len()..];
         if suffix != "/" {
-            errors.push(format!(
-                "PUBLIC_ORIGIN must be an origin only (scheme + host[:port]) without path, query, or credentials (got \"{value}\")."
-            ));
+            errors.push("PUBLIC_ORIGIN must only contain an HTTPS host and optional port.".into());
             return None;
         }
     }

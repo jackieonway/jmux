@@ -12,24 +12,32 @@ mod cli;
 mod codex;
 mod config;
 mod connections;
+#[cfg(windows)]
+mod conpty;
 mod db;
 #[cfg(target_os = "linux")]
 mod dedicated;
 mod errors;
 mod jwt;
 mod operations;
+mod provider_cli;
 mod push;
 mod realtime;
 mod routes;
 mod screen;
 mod security;
 mod state;
+#[cfg(target_os = "linux")]
 mod status;
 mod tmux;
 mod transcript;
 mod uploads;
 mod util;
 mod webauthn;
+#[cfg(windows)]
+mod windows_data;
+#[cfg(windows)]
+mod windows_sessions;
 mod workspace;
 mod ws;
 
@@ -71,19 +79,29 @@ async fn run(args: Vec<String>) {
             std::env::set_var(key, value);
         }
     }
+    #[cfg(windows)]
+    if let Err(e) = windows_data::verify_env() {
+        eprintln!("JMux 配置文件权限校验失败，{e}");
+        std::process::exit(1);
+    }
     config::load_env_file();
+    config::configure_cli_path();
 
     if cli::is_cli_command(&args) {
-        let code = cli::run(&args);
+        let code = cli::run(&args).await;
         if code != 0 {
             std::process::exit(code);
         }
         return;
     }
 
-    config::configure_cli_path();
     if let Err(problems) = config::require_production_config() {
         config::print_config_problems(&problems);
+        #[cfg(windows)]
+        if args.iter().any(|a| a == "--interactive") {
+            eprintln!("首次使用请打开 PowerShell，运行 jmux.exe setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录。按回车关闭。");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
         std::process::exit(1);
     }
     let boot_config = match config::read_deployment_config_env() {
@@ -94,6 +112,11 @@ async fn run(args: Vec<String>) {
         }
     };
 
+    #[cfg(windows)]
+    if let Err(e) = windows_data::prepare(true) {
+        eprintln!("JMux 数据目录校验失败，{e}");
+        std::process::exit(1);
+    }
     let db_path = config::database_path();
     if let Some(parent) = db_path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
@@ -114,6 +137,7 @@ async fn run(args: Vec<String>) {
     // The Claude status-line scripts embed this process's runtime path; refresh
     // them at boot in case an upgrade relocated it. A failure only degrades
     // usage capture, never blocks startup (mirrors the original edge behaviour).
+    #[cfg(target_os = "linux")]
     status::repair_claude_quota();
 
     let app = build_router(state.clone());
@@ -133,14 +157,25 @@ async fn run(args: Vec<String>) {
         bind
     );
 
+    #[cfg(windows)]
+    let _running = crate::windows_data::running_marker().unwrap_or_else(|_| {
+        eprintln!("无法登记运行状态，启动已取消。");
+        std::process::exit(1)
+    });
+    #[cfg(windows)]
+    println!("按 Ctrl+C 查看受影响的终端并退出。关闭窗口会结束本机终端。");
     let background = tokio::spawn(background_tasks(state.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(push::watch_claude(state.clone()));
+    #[cfg(windows)]
+    let shutdown = windows_shutdown(state.terminals.clone());
+    #[cfg(not(windows))]
+    let shutdown = shutdown_signal();
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(shutdown);
     let result = server.await;
     background.abort();
     if let Err(error) = result {
@@ -149,6 +184,36 @@ async fn run(args: Vec<String>) {
     }
 }
 
+#[cfg(windows)]
+async fn windows_shutdown(terminals: windows_sessions::Sessions) {
+    loop {
+        if signal::ctrl_c().await.is_err() {
+            return;
+        }
+        let sessions = terminals.clone();
+        if tokio::task::spawn_blocking(move || {
+            sessions.confirm_exit(|list| {
+                eprintln!("退出会结束下列终端及子进程，重启后无法恢复。");
+                for title in list {
+                    eprintln!("  {title}");
+                }
+                eprintln!("输入 YES 确认退出，直接回车取消。");
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "YES"
+            })
+        })
+        .await
+        .unwrap_or(false)
+        {
+            break;
+        }
+        eprintln!("继续运行。");
+    }
+    while !terminals.empty() {
+        tokio::time::sleep(Duration::from_millis(25)).await
+    }
+}
+#[cfg(not(windows))]
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = signal::ctrl_c().await;
@@ -610,6 +675,7 @@ async fn background_tasks(state: Arc<AppState>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
+        #[cfg(target_os = "linux")]
         crate::uploads::cleanup();
         state.db.purge_expired(util::now_ms());
         state.db.prune_viewport_events(7 * 24 * 60 * 60 * 1000);
@@ -618,6 +684,10 @@ async fn background_tasks(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod windows_shell_test {
+        include!("windows_shell_test.rs");
+    }
     use super::*;
     use crate::config::{ClientIpHeader, DeploymentConfig};
     use axum::body::{to_bytes, Body};
@@ -701,6 +771,7 @@ mod tests {
                 assert!(code.is_success(), "{body}");
             }
         }
+        drop((app, state));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -732,6 +803,88 @@ mod tests {
             assert_eq!(status, 403, "{path} {body}");
             assert!(body.contains("CONTROL_DISABLED"), "{body}");
         }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_contract() {
+        let (state, dir) = test_state();
+        let token = auth::generate_token(&state, &state.db.ensure_owner_user(), None);
+        let app = build_router(state);
+        for (method, path, expected) in [
+            ("GET", "/api/jmux/capabilities", 200),
+            ("GET", "/api/jmux/status", 200),
+            ("GET", "/api/providers/dedicated", 200),
+            ("GET", "/api/jmux/codex-tasks", 403),
+            ("GET", "/api/jmux/sessions", 403),
+            ("GET", "/api/jmux/status/claude-quota", 403),
+            ("GET", "/api/providers/dedicated/test/history", 403),
+            ("POST", "/api/providers/dedicated/test/files", 403),
+            ("POST", "/api/providers/dedicated/test/goal", 403),
+            ("POST", "/api/providers/dedicated/test/attachments", 403),
+        ] {
+            let mut req = request(method, path);
+            req.headers_mut()
+                .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
+            req.headers_mut()
+                .insert("origin", "http://127.0.0.1".parse().unwrap());
+            let (status, body) = call(&app, req).await;
+            assert_eq!(status, expected, "{path} {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if path.ends_with("capabilities") {
+                assert_eq!(v["platform"], "windows");
+                for flag in [
+                    "tmuxDiscovery",
+                    "terminalRecovery",
+                    "claudeChat",
+                    "taskWrite",
+                    "approval",
+                    "upload",
+                ] {
+                    assert_eq!(v["capabilities"][flag], false);
+                }
+            } else if path == "/api/jmux/status" {
+                assert_eq!(v["system"]["environment"], "Windows x64");
+                assert!(v["system"]["memory"]["totalBytes"].as_u64().unwrap() > 0);
+                assert_eq!(v["terminals"]["limit"], 16);
+                assert!(v.get("quotas").is_none());
+            } else if expected == 403 {
+                assert_eq!(v["code"], "CONTROL_DISABLED")
+            } else {
+                assert_eq!(v["active"], 0)
+            }
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_asset_contract() {
+        let (state, dir) = test_state();
+        let app = build_router(state);
+        for &(path, mime, data) in FILES {
+            let mut req = request("GET", path);
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], mime, "{path}");
+            let body = to_bytes(resp.into_body(), data.len()).await.unwrap();
+            assert!(body.as_ref() == data, "{path}");
+        }
+        assert_eq!(
+            call(&app, request("GET", "/")).await,
+            call(&app, request("GET", "/index.html")).await
+        );
+        for path in ["/assets/missing", "/missing.js", "/input-check/missing"] {
+            assert_eq!(
+                call(&app, request("GET", path)).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -751,7 +904,8 @@ mod tests {
         assert_eq!(value["protocolVersion"], config::PROTOCOL_VERSION);
         assert!(value.get("timestamp").is_some());
         assert!(value.get("bootId").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -764,7 +918,8 @@ mod tests {
         assert_eq!(value["product"], config::PRODUCT_TOKEN);
         assert!(value.get("clientIp").is_some());
         assert!(value.get("clientIpSource").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -778,7 +933,8 @@ mod tests {
             "missing auth must be 401 (a 500 here means the middleware extension chain is broken): {body}"
         );
         assert!(body.contains("Authentication required"), "body: {body}");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -789,7 +945,8 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["error"]["code"], "NOT_FOUND");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -798,7 +955,8 @@ mod tests {
         let app = build_router(state);
         let (status, _) = call(&app, request("GET", "/api/system/anything")).await;
         assert_eq!(status, StatusCode::GONE);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -811,7 +969,8 @@ mod tests {
             body.contains("<html") || body.contains("<!DOCTYPE"),
             "body: {body}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -938,6 +1097,8 @@ mod tests {
             .unwrap();
         }
         server.abort();
+        let _ = server.await;
+        drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1003,6 +1164,7 @@ mod tests {
         assert!(auth::get_authenticated_session(&state, &b).is_some());
         server.abort();
         let _ = server.await;
+        drop((router, state));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

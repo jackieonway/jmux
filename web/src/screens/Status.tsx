@@ -17,6 +17,7 @@ type Quota = {
 };
 type Sample = {
   generatedAt?: number;
+  terminals?: {active:number;limit:number;codex:boolean;claude:boolean};
   quotas?: { codex?: Quota; claude?: Quota };
   system?: {
     cpu?: { usagePercent?: number };
@@ -247,6 +248,19 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
                 : unknown}
           </small>
           <div className="resources">{resources}</div>
+          {data.terminals ? (
+            <>
+              <h2>{t("专用终端","Dedicated terminals")}</h2>
+              {meter("capacity",t("终端容量","Capacity"), 100 * data.terminals.active / data.terminals.limit, old, false,
+                old ? "" : data.terminals.active + " / " + data.terminals.limit)}
+              <article className="card">
+                <h2>{t("命令行工具","Command line tools")}</h2>
+                {(["codex","claude"] as const).map(cli => <p key={cli}>
+                  {cli === "codex" ? "Codex" : "Claude"} · {old ? expired : data.terminals?.[cli] ? t("已检测到","Detected") : t("未找到","Not found")}
+                </p>)}
+              </article>
+            </>
+          ) : <>
           <article className="card">
             <h2>{t("网络", "Network")}</h2>
             {old ? (
@@ -260,6 +274,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
           </article>
           <h2>{t("配额窗口", "Quota windows")}</h2>
           {quota}
+          </>}
         </>
       )}
     </main>

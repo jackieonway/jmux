@@ -1,4 +1,6 @@
 //! Pin each component before traversing it. Never validate a path then reopen it by name.
+#[cfg(windows)]
+pub mod windows;
 use crate::errors::AppError;
 use std::{
     fs::File,
@@ -81,7 +83,23 @@ pub fn open_child(parent: &File, name: &str) -> Result<File, AppError> {
     // SAFETY: openat returned a unique, owned fd.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
+#[cfg(not(target_os = "linux"))]
+pub fn open_child(_: &File, _: &str) -> Result<File, AppError> {
+    Err(unavailable())
+}
+
 const PREVIEW_LIMIT: u64 = 5 * 1024 * 1024;
+
+#[cfg(unix)]
+fn read_chunk(file: &File, pos: u64, size: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0; size];
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, pos)?;
+    Ok(buf)
+}
+#[cfg(not(unix))]
+fn read_chunk(_: &File, _: u64, _: usize) -> io::Result<Vec<u8>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 fn regular_file(root: &str, relative: &str) -> Result<(File, u64), AppError> {
     let path = Path::new(relative);
@@ -546,11 +564,7 @@ impl Asset {
                     return Ok::<_, io::Error>(None);
                 }
                 tokio::task::spawn_blocking(move || {
-                    let mut buf = vec![0; (end - pos).min(256 * 1024) as usize];
-                    #[cfg(unix)]
-                    std::os::unix::fs::FileExt::read_exact_at(&*file, &mut buf, pos)?;
-                    #[cfg(not(unix))]
-                    return Err(io::Error::from(io::ErrorKind::Unsupported));
+                    let buf = read_chunk(&file, pos, (end - pos).min(256 * 1024) as usize)?;
                     let next = pos + buf.len() as u64;
                     Ok(Some((buf, (file, next))))
                 })

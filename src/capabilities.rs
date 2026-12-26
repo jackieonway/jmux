@@ -41,12 +41,16 @@ impl Capability {
         self.allowed(global.as_deref(), setting.as_deref())
     }
     fn allowed(self, global: Option<&std::ffi::OsStr>, setting: Option<&std::ffi::OsStr>) -> bool {
-        if global.is_some_and(|v| v != "0") {
+        if global.is_some_and(|v| v != "0")
+            || (cfg!(windows) && !matches!(self, Terminal | Preferences))
+        {
             return false;
         }
         // An operator flag must not activate an unfinished dispatch path.
         match self {
-            Terminal => cfg!(target_os = "linux") && setting.is_some_and(|v| v == "1"),
+            Terminal => {
+                cfg!(any(windows, target_os = "linux")) && setting.is_some_and(|v| v == "1")
+            }
             Task | Approval | Upload => setting.is_some_and(|v| v == "1"),
             Preferences => setting.is_none_or(|v| v == "1"),
             _ => false,
@@ -54,12 +58,26 @@ impl Capability {
     }
 }
 
+fn provider(cli: &str, available: bool, linux: bool) -> serde_json::Value {
+    let mut kinds = vec![];
+    if available {
+        kinds.push("terminal");
+    }
+    if linux && cli == "codex" {
+        kinds.push("codex");
+    }
+    json!({"available":available,"kinds":kinds})
+}
+
 pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(r) = auth::require_auth(&state, &headers) {
         return r;
     }
-    Json(json!({"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
+    let linux = cfg!(target_os = "linux");
+    let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), linux);
+    Json(json!({"platform":std::env::consts::OS,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
+        "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux,
         "taskWrite":Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled(),"preferences":Preferences.enabled()
     }})).into_response()
@@ -118,6 +136,32 @@ fn required(path: &str) -> Option<Capability> {
 }
 
 pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if cfg!(windows) {
+        if let Some(route) = req.extensions().get::<MatchedPath>() {
+            let path = route.as_str();
+            if (path.starts_with("/api/jmux/")
+                || path.starts_with("/api/providers/")
+                || path.starts_with("/api/settings/"))
+                && !matches!(
+                    path,
+                    "/api/jmux/capabilities"
+                        | "/api/jmux/status"
+                        | "/api/jmux/diagnostics"
+                        | "/api/jmux/claude/models"
+                        | "/api/providers/fs/dir-suggestions"
+                        | "/api/providers/dedicated"
+                        | "/api/settings/locale"
+                        | "/api/settings/access"
+                )
+            {
+                if let Err(r) = auth::require_auth(&state, req.headers()) {
+                    return r;
+                }
+                return AppError::new(403, "CONTROL_DISABLED", "当前平台不支持此功能。")
+                    .into_response();
+            }
+        }
+    }
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         if let Some(route) = req.extensions().get::<MatchedPath>() {
             let path = route.as_str();
@@ -164,6 +208,16 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_matrix() {
+        assert_eq!(provider("codex", true, false)["kinds"], json!(["terminal"]));
+        assert_eq!(provider("claude", false, false)["kinds"], json!([]));
+        assert_eq!(provider("claude", true, true)["kinds"], json!(["terminal"]));
+        assert_eq!(
+            provider("codex", true, true)["kinds"],
+            json!(["terminal", "codex"])
+        );
+    }
     #[test]
     fn shared_is_always_read_only() {
         for suffix in [

@@ -14,13 +14,17 @@ export function Terminals({
   owned,
   server,
   active,
+  codexOnly = false,
 }: {
   t: Translate;
   go: (path: string) => void;
   server: Server;
   owned: boolean;
   active: boolean;
+  codexOnly?: boolean;
 }) {
+  const mirrors = server.capabilities.tmuxDiscovery !== false && server.platform !== "windows";
+  const chat = server.capabilities.claudeChat !== false && server.platform !== "windows";
   const [shared, save] = useState<TerminalRow[]>([]),
     [dedicated, keep] = useState<TerminalRow[]>([]),
     [error, fail] = useState(false),
@@ -46,7 +50,7 @@ export function Terminals({
       running = true;
       loading(true);
       const [a, b] = await Promise.allSettled([
-        terminalSource(false, signal),
+        mirrors ? terminalSource(false, signal) : Promise.resolve({sessions:[], unavailable:false}),
         owned
           ? terminalSource(true, signal)
           : Promise.resolve({ sessions: [], capacity: undefined }),
@@ -70,16 +74,16 @@ export function Terminals({
       c.abort();
       clearInterval(timer);
     };
-  }, [refresh, active, owned]);
+  }, [refresh, active, owned,mirrors]);
   const [archiveMode, setArchiveMode] = useState(false);
   const [saving, setSaving] = useState(false);
   const [archiveError, setArchiveError] = useState(false);
-  const all = [...shared,...dedicated];
+  const all = codexOnly ? dedicated.filter(row => row.provider === "codex") : [...shared,...dedicated];
   const [provider, chooseProvider] = useState("all");
   const [kind, chooseKind] = useState("all");
   const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (provider === "all" || row.provider === provider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
   const selected = visible.find(row => rowKey(row) === open);
-  const canArchive = (row: TerminalRow) => row.provider === "claude" && !!server.capabilities.preferences;
+  const canArchive = (row: TerminalRow) => chat && row.provider === "claude" && !!server.capabilities.preferences;
   async function archive(row:TerminalRow, deleting = false) {
     if (saving || !canArchive(row)) return;
     expand(""); setSaving(true); setArchiveError(false);
@@ -100,10 +104,10 @@ export function Terminals({
     <>
       <header className="top">
         <span className="logo">
-          <Icon name="terminal" />
+          <Icon name={codexOnly ? "code" : "terminal"} />
         </span>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate">{t("终端", "Terminals")}</h1>
+          <h1 className="truncate">{codexOnly ? "Codex" : t("终端", "Terminals")}</h1>
           <div className="scope-label">
             ●{" "}
             {error
@@ -113,7 +117,7 @@ export function Terminals({
                 : t("已连接", "Connected")}
           </div>
         </div>
-        <button className="primary" onClick={() => go("new")}>
+        <button className="primary" disabled={(!owned && !mirrors) || (codexOnly && !server.providers?.codex?.available)} onClick={() => go(codexOnly ? "new/codex-terminal" : "new")}>
           <Icon name="plus" size={16} />
           {t("新建", "New")}
         </button>
@@ -166,17 +170,21 @@ export function Terminals({
         {unavailable && (
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
-        <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />
+        {chat && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
         {controls}
-        <div className="provider-filters" role="group" aria-label={t("提供方", "Provider")}>
+        {codexOnly ? (
+          <p className="sub px-5">{server.providers?.codex?.available
+            ? t("仅显示本机 Codex 专用终端","Local Codex terminals")
+            : t("主机未找到 Codex CLI，请检查安装目录。","Codex CLI not found on this host.")}</p>
+        ) : <div className="provider-filters" role="group" aria-label={t("提供方", "Provider")}>
           {[["all",t("所有提供方", "All providers")],["claude","Claude"],["codex","Codex"]].map(([id, name]) =>
             <button type="button" key={id} aria-pressed={provider === id} onClick={() => chooseProvider(id)}>{name}</button>)}
-          <select aria-label={t("终端类型", "Terminal type")} value={kind} onChange={event => chooseKind(event.target.value)}>
+          {mirrors && <select aria-label={t("终端类型", "Terminal type")} value={kind} onChange={event => chooseKind(event.target.value)}>
             <option value="all">{t("所有类型", "All types")}</option>
             <option value="dedicated">{t("专用终端", "Dedicated")}</option>
             <option value="session">{t("只读镜像", "Read-only mirror")}</option>
-          </select>
-        </div>
+          </select>}
+        </div>}
         {saving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
         {archiveError && <p role="alert">{t("归档状态更新失败，请刷新重试。", "Archive failed. Refresh and retry.")}</p>}
         <div className="scope terminal-scope">
@@ -204,7 +212,7 @@ export function Terminals({
           return (
             <article className={`terminal-session ${archiveMode ? "swipe-compact" : ""}`} key={key} data-key={key}>
               <div className="card" data-tone={state}>
-                <button className="enter" onClick={() => archiveMode ? expand(key) : go(terminalPath(row))}>
+                <button className="enter" onClick={() => archiveMode ? expand(key) : go(terminalPath(row, !chat))}>
                   <span className="row-title">
                     <span className="logo" data-provider={row.provider}>
                       <Icon

@@ -12,6 +12,28 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
+Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页只列出和新建本机 Codex 专用终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 不读取 Linux 资源、任务或 CLI 额度，也不启动 tmux、systemd 或 Linux PTY 代理。
+
+### 平台能力与新建意图
+
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，禁用结构化任务、转录、上传和共享发现。Linux 上 Codex App Server 与本地可执行程序分别判断。
+
+`POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 仅适用于 Linux 的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
+
+### Windows 专用终端
+
+服务进程持有每个会话的 ConPTY 和独立 Job。创建进程时即纳入 Job，关闭最后一个 Job 句柄会回收整棵进程树。会话表按用户与 UUID 隔离，创建中和活跃终端合计每账号最多 16 个。每次连接独占一个会话，断开只释放连接。后台持续排空输出，保留最近 224 KiB 字节，重连从同一缓冲区继续读取。Windows 不在 SQLite 重建活跃终端，服务退出后无法恢复原进程。Linux 仍由原有 PTY 代理管理。
+
+### Windows 本地目录契约
+
+`GET /api/providers/fs/dir-suggestions` 的 Windows 实现只使用明确设置的 `JMUX_WORKSPACE_HOME`，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
+
+```json
+{"home":"C:\\work","current":"C:\\work","parent":null,"entries":[{"name":"项目","path":"C:\\work\\项目"}],"suggestions":["C:\\work\\项目"],"directoryId":"示例身份摘要","exact":true,"hasMore":false,"fullAccessEnabled":true}
+```
+
+创建前以当前目录返回的 directoryId 重新核验卷、各级文件编号与创建时间。浏览和启动时持有禁止删除和写共享的目录句柄，拒绝重解析点、网络盘、设备路径和越界。CLI 启动后的文件权限仍由系统及 CLI 权限模式决定。
+
 ## 2. 仓库结构
 
 ```text

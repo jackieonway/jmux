@@ -45,6 +45,11 @@ export function Shell({ server }: { server: Server }) {
     dedicated: t("专用终端", "Dedicated"),
     "codex-task": "Codex",
   };
+  const windows = server.platform === "windows";
+  const supported = (tab: string) => !windows || ["list","codex","status","settings","new","dedicated"].includes(tab);
+  useEffect(() => {
+    if (!supported(route.name)) go("list",true);
+  }, [windows,route.name]);
   const primary = isTab(route.name);
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -53,11 +58,12 @@ export function Shell({ server }: { server: Server }) {
   const [theme, setTheme] = useState(
     document.documentElement.dataset.theme || "system",
   );
+  if (!supported(route.name)) return null;
   return (
     <div className="frame" data-route={route.name} data-target={route.id}>
       {tabs.map(
         (tab) =>
-          (visited.has(tab) || route.name === tab) && (
+          supported(tab) && (visited.has(tab) || route.name === tab) && (
             <section
               key={tab}
               className={"screen " + tab}
@@ -70,7 +76,7 @@ export function Shell({ server }: { server: Server }) {
                   </span>
                   <div className="min-w-0 flex-1">
                     <h1 className="truncate">{labels[tab]}</h1>
-                    <div className="scope-label">{tab === "status" ? t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
+                    <div className="scope-label">{tab === "status" ? windows ? t("主机资源与终端容量","Host and terminal capacity") : t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
                   </div>
                 </header>
               )}
@@ -103,8 +109,9 @@ export function Shell({ server }: { server: Server }) {
                 </Settings>
               ) : tab === "status" ? (
                 <Status t={t} active={route.name === tab} />
-              ) : tab === "list" ? (
+              ) : tab === "list" || (windows && tab === "codex") ? (
                 <Terminals
+                  codexOnly={tab === "codex"}
                   server={server}
                   active={route.name === tab}
                   owned={!!server.capabilities.terminalWrite}
@@ -126,7 +133,7 @@ export function Shell({ server }: { server: Server }) {
       )}
       {primary ? (
         <nav>
-          {tabs.map((tab, i) => (
+          {tabs.map((tab, i) => supported(tab) && (
             <button
               key={tab}
               aria-current={route.name === tab ? "page" : undefined}
@@ -172,7 +179,7 @@ export function Shell({ server }: { server: Server }) {
           </header>}
           {route.name === "dedicated" ? (
             <DedicatedSession
-              terminal={route.terminal}
+              terminal={windows || route.terminal}
               back={back}
               drafts={claudeDrafts}
               menu={{ open: panel, back, panel: route.panel }}
@@ -193,7 +200,7 @@ export function Shell({ server }: { server: Server }) {
           )}
         </section>
       )}
-      {route.name === "codex" && route.panel === "terminal-choice" && (
+      {!windows && route.name === "codex" && route.panel === "terminal-choice" && (
         <TerminalChoices owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
       )}
       {route.panel === "info" && (

@@ -2,6 +2,38 @@
 
 本文只覆盖安装、配置、网络接入、配对、验证、备份与故障排查。开发、构建、测试和发布流程见 [DEVELOPMENT.md](DEVELOPMENT.md)；系统结构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+下文的安装脚本和 systemd 操作适用于 Linux / WSL。Windows x64 仍在[原生验收](DEVELOPMENT.md#windows-x64-原生构建验证)阶段，使用普通用户和隔离数据目录，跳过服务安装。不要在 Windows 上启用 Linux 的 Claude 额度采集脚本。
+
+Windows 验证版在 `doctor` 和启动时先查 `JMUX_CLI_PATH`（分号分隔的可信绝对目录），再查 PATH 和已知目录，含 `%LOCALAPPDATA%\OpenAI\Codex\bin`、`%APPDATA%\npm` 与用户的 `.local\bin`。同组优先 exe。npm 仅识别官方包名及已知的 JS 入口，直接用 Node 运行，忽略 cmd 和 ps1 脚本。版本检查不验证登录。保持 CLI 的用户配置目录，子进程不继承 JMux 私有变量。
+
+Windows 验证版需明确设置一个本地固定磁盘上的工作区，例如 `JMUX_WORKSPACE_HOME=C:\work`。未设置时拒绝浏览和启动。工作区本身及各级目录都不能为联接或符号链接。
+
+### Windows 单实例验证步骤
+
+从原生控制台运行，保留标准输入、输出与错误流。勿将配置、二维码或配对码放入日志。先使用普通账号、空数据目录、非敏感项目和隔离代理。下例域名需替换为已配置 HTTPS 的实际测试域名。
+
+```powershell
+.\jmux.exe setup --no-service --workspace "C:\work" --origin https://jmux.test --rp-id jmux.test --terminal-write 1
+.\jmux.exe doctor
+.\jmux.exe start
+```
+
+在另一窗口执行 `jmux.exe doctor --check-proxy`。程序会比对本机和 HTTPS 地址的 /health 启动标识，检查 /ws 与 /shell 的未登录 Upgrade 请求均收到 401。通过后运行 `jmux.exe pair` 再次检查并显示二维码。实际登录连接、配对与撤销需用手机核验。常规 doctor 只检查本地，服务已启动时请使用带探测的命令。CLI 版本探测失败、配置错误或端口占用时会返回非零退出码。
+
+- Windows 默认将 jmux.env、jmux.db 放在 `%LOCALAPPDATA%\JMux\data`，进程的 JMUX_DATA_DIR 可指定绝对路径。JMUX_ENV_FILE 与 DATABASE_PATH 可分别指定私有文件位置。进程环境优先于配置文件，数据目录和配置文件位置由启动环境确定。快捷方式与控制台应使用同一配置。
+- 新建目录仅授权当前账号、管理员和系统账号。已有权限过宽时拒绝使用，保留原文件及权限。先检查目录、配置和数据库 ACL，完成一致性备份再处理。重复执行 setup 不清除数据库。
+- 保持回环监听和可信代理边界。未启用写入时不允许操作终端。`JMUX_READ_ONLY=1` 优先于写入设置。服务退出、升级、崩溃或注销会终止专用进程，手机网络断开只释放连接。
+
+若 Windows Filtering Platform 记录 Query User 在接收入站连接时丢包，应由管理员仅为实际程序路径和必要的本机地址配置回环访问。安装器不会自动更改防火墙。测试时允许的临时程序路径不能覆盖后续安装路径。
+
+`doctor --check-proxy` 和 `pair` 默认校验公共 HTTPS 证书。使用私有证书的组织可在本机设置 `JMUX_PROXY_CA_FILE` 为 PEM 格式的 CA 公共证书绝对路径，仅影响这两个命令的代理探测。客户端仍需独立信任证书。不要填写私钥。公共域名无需此配置。
+
+### Windows 候选安装和退回演练
+
+在独立普通测试账号安装 A，确认程序目录为 `%LOCALAPPDATA%\Programs\JMux`，配置仍位于数据目录。快捷方式在缺配置时提示下一步。建立两个非敏感终端后启动 B 安装程序，运行标识应阻止文件替换。在 JMux 控制台按 Ctrl+C 查看受影响终端，回车取消并确认原连接、PID 和输入均可用。再次按 Ctrl+C 并输入 YES，待终端树回收且服务退出后继续。不要通过关闭窗口或强行终止进程执行正常升级。
+
+停服后备份私有数据目录及显式覆盖的配置和数据库，保留同一时刻的 SQLite 相关文件。升级 B 后检查配置、数据库、已配对与已撤销设备，旧终端不应复活。卸载时保留用户数据，重装验证仍可读。回退时先停 B、另存 B 的数据，再装 A。如有不兼容，恢复 A 对应的一致性备份并重新核对设备状态。任何一步失败时停止后续替换，保留证据和备份。
+
 ## 1. 部署前准备
 
 必需条件：

@@ -1,0 +1,524 @@
+//! 进程内的 Windows 专用终端。预留和运行中共用一个按用户隔离的表。
+use crate::{
+    conpty, errors::AppError, provider_cli, routes::providers::TERMINAL_LIMIT, workspace::windows,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, Weak,
+    },
+    thread,
+};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+const REPLAY: usize = 224 * 1024;
+type Key = (i64, Uuid);
+type Entries = Mutex<HashMap<Key, Option<Arc<Terminal>>>>;
+#[derive(Default, Clone)]
+pub struct Sessions(Arc<Entries>, Arc<AtomicBool>);
+
+pub struct Launch {
+    pub user: i64,
+    pub name: String,
+    pub cli: String,
+    pub root: PathBuf,
+    pub cwd: String,
+    pub directory_id: String,
+    pub prompt: String,
+    pub permission: String,
+    pub model: String,
+    pub effort: String,
+}
+
+struct Reservation(Weak<Entries>, Key);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(table) = self.0.upgrade() {
+            table.lock().unwrap().remove(&self.1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Replay {
+    data: VecDeque<u8>,
+    end: u64,
+}
+impl Replay {
+    fn append(&mut self, chunk: &[u8]) {
+        self.end += chunk.len() as u64;
+        let tail = &chunk[chunk.len().saturating_sub(REPLAY)..];
+        let drop = (self.data.len() + tail.len()).saturating_sub(REPLAY);
+        self.data.drain(..drop);
+        self.data.extend(tail);
+        if drop > 0 || chunk.len() > REPLAY {
+            while self.data.front().is_some_and(|c| c & 0xc0 == 0x80) {
+                self.data.pop_front();
+            }
+        }
+    }
+    fn read(&self, cursor: &mut u64) -> Option<Vec<u8>> {
+        if *cursor == self.end {
+            return None;
+        }
+        let base = self.end - self.data.len() as u64;
+        let start = (*cursor).saturating_sub(base) as usize;
+        let n = (self.data.len() - start).min(16384);
+        *cursor = base + (start + n) as u64;
+        Some(self.data.range(start..start + n).copied().collect())
+    }
+}
+
+struct Terminal {
+    info: Mutex<Value>,
+    replay: Arc<Mutex<Replay>>,
+    updated: watch::Sender<()>,
+    attached: AtomicBool,
+    closed: AtomicBool,
+    job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+    input: mpsc::SyncSender<Pending>,
+}
+impl Terminal {
+    fn stop(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.job.lock().unwrap().take();
+        self.updated.send_replace(());
+    }
+}
+
+type Permit = Arc<dyn Fn() -> bool + Send + Sync>;
+struct Pending {
+    active: Weak<()>,
+    permitted: Permit,
+    data: Value,
+}
+
+pub struct Connection {
+    terminal: Arc<Terminal>,
+    cursor: u64,
+    events: watch::Receiver<()>,
+    lease: Option<Arc<()>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.lease.take();
+        self.terminal.attached.store(false, Ordering::Release);
+    }
+}
+impl Connection {
+    pub async fn read(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if self.terminal.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(bytes) = self.terminal.replay.lock().unwrap().read(&mut self.cursor) {
+                return Some(bytes);
+            }
+            self.events.changed().await.ok()?;
+        }
+    }
+    pub fn send(&self, data: Value, permitted: Permit) -> bool {
+        if self.terminal.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if data["type"] == "close" {
+            self.terminal.stop();
+            return true;
+        }
+        self.terminal
+            .input
+            .try_send(Pending {
+                active: Arc::downgrade(self.lease.as_ref().unwrap()),
+                permitted,
+                data,
+            })
+            .is_ok()
+    }
+    pub fn rename(&self, title: &str) -> bool {
+        let title = title.trim();
+        if title.is_empty()
+            || title.chars().count() > 64
+            || title.chars().any(char::is_control)
+            || self.terminal.closed.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.terminal.info.lock().unwrap()["title"] = json!(title);
+        true
+    }
+}
+
+fn failed() -> AppError {
+    AppError::new(
+        503,
+        "PTY_START_FAILED",
+        "无法启动 Windows 终端，请检查控制台和 CLI。",
+    )
+}
+
+impl Sessions {
+    // 暂停新建，已有连接保持可用。创建中的进程须先完成或失败，再列出确认清单。
+    pub fn confirm_exit(&self, confirm: impl FnOnce(&[String]) -> bool) -> bool {
+        let list = {
+            let entries = self.0.lock().unwrap();
+            if entries.values().any(Option::is_none) {
+                eprintln!("有终端正在启动，请稍后再次按 Ctrl+C。");
+                return false;
+            }
+            self.1.store(true, Ordering::Release);
+            entries
+                .values()
+                .flatten()
+                .map(|term| {
+                    let meta = term.info.lock().unwrap();
+                    format!(
+                        "{} · {} · {}",
+                        meta["provider"].as_str().unwrap_or(""),
+                        meta["title"].as_str().unwrap_or(""),
+                        meta["id"].as_str().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if !list.is_empty() && !confirm(&list) {
+            self.1.store(false, Ordering::Release);
+            return false;
+        }
+        for term in self.0.lock().unwrap().values().flatten() {
+            term.stop();
+        }
+        true
+    }
+    pub fn empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    fn reserve(&self, user: i64) -> Result<Reservation, AppError> {
+        let mut entries = self.0.lock().unwrap();
+        if self.1.load(Ordering::Acquire) {
+            return Err(AppError::new(
+                409,
+                "SERVER_STOPPING",
+                "正在确认退出，暂时无法创建终端。",
+            ));
+        }
+        let active = entries.keys().filter(|(owner, _)| *owner == user).count();
+        if active >= TERMINAL_LIMIT {
+            return Err(AppError::new(409, "PTY_LIMIT_REACHED", "终端数量已达上限")
+                .with_extra("active", json!(active))
+                .with_extra("limit", json!(TERMINAL_LIMIT)));
+        }
+        let key = (user, Uuid::new_v4());
+        entries.insert(key, None);
+        Ok(Reservation(Arc::downgrade(&self.0), key))
+    }
+
+    pub fn list(&self, user: i64) -> Vec<Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((owner, _), _)| *owner == user)
+            .filter_map(|(_, entry)| entry.as_ref())
+            .filter(|term| !term.closed.load(Ordering::Acquire))
+            .map(|term| term.info.lock().unwrap().clone())
+            .collect()
+    }
+
+    pub fn connect(&self, user: i64, id: &str) -> Option<Connection> {
+        let term = self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(user, id.parse().ok()?))?
+            .clone()?;
+        if term.closed.load(Ordering::Acquire) || term.attached.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Connection {
+            events: term.updated.subscribe(),
+            cursor: 0,
+            terminal: term,
+            lease: Some(Arc::new(())),
+        })
+    }
+
+    pub fn launch(&self, spec: Launch) -> Result<Value, AppError> {
+        let slot = self.reserve(spec.user)?;
+        let cli = &spec.cli;
+        let program = provider_cli::resolve(cli)
+            .ok_or_else(|| AppError::new(503, "CLI_NOT_FOUND", "未找到所选 CLI"))?;
+        let resolved = (cli == "claude")
+            .then(|| crate::tmux::claude_gateway_model(&spec.model))
+            .flatten();
+        let model = resolved.as_ref().unwrap_or(&spec.model);
+        let args = provider_cli::arguments(
+            cli,
+            (slot.1).1,
+            &spec.permission,
+            model,
+            &spec.effort,
+            &spec.prompt,
+        )
+        .map_err(|_| AppError::bare(400, "启动参数无效"))?;
+        program.command_line(&args).map_err(|_| {
+            AppError::new(400, "INVALID_PROMPT", "Windows 命令行过长或含有无效字符")
+        })?;
+        self.start(slot, spec, program, args)
+    }
+
+    fn start(
+        &self,
+        slot: Reservation,
+        spec: Launch,
+        program: provider_cli::Program,
+        args: Vec<String>,
+    ) -> Result<Value, AppError> {
+        let key = slot.1;
+        let dir = windows::recheck(&spec.root, &spec.cwd, &spec.directory_id).ok_or_else(|| {
+            AppError::new(409, "WORKSPACE_CHANGED", "工作目录已改变，请重新选择。")
+        })?;
+        let replay = Arc::new(Mutex::new(Replay::default()));
+        let updated = watch::channel(()).0;
+        let ring = replay.clone();
+        let wake = updated.clone();
+        let child = conpty::spawn(&program, &args, &dir.path, move |b| {
+            ring.lock().unwrap().append(b);
+            wake.send_replace(());
+        })
+        .map_err(|_| failed())?;
+        drop(dir);
+        let info = json!({"id":key.1.to_string(),"provider":spec.cli,"owner":spec.user,"title":spec.name,
+            "dedicated":true,"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
+        let (tx, rx) = mpsc::sync_channel::<Pending>(32);
+        let term = Arc::new(Terminal {
+            info: Mutex::new(info.clone()),
+            replay,
+            updated,
+            attached: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            job: Mutex::new(Some(child.job)),
+            input: tx,
+        });
+        let mut input = child.input;
+        let console = child.console;
+        let writer = Arc::downgrade(&term);
+        thread::Builder::new()
+            .name(format!("conpty-in-{}", child.pid))
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if msg.active.strong_count() == 0
+                        || !(msg.permitted)()
+                        || msg.active.strong_count() == 0
+                    {
+                        continue;
+                    }
+                    let v = msg.data;
+                    let result = match v["type"].as_str() {
+                        Some("input") => {
+                            input.write_all(v["data"].as_str().unwrap_or_default().as_bytes())
+                        }
+                        Some("resize") => console.resize(
+                            v["cols"].as_i64().unwrap_or(0) as i16,
+                            v["rows"].as_i64().unwrap_or(0) as i16,
+                        ),
+                        _ => continue,
+                    };
+                    if result.is_err() {
+                        if let Some(t) = writer.upgrade() {
+                            t.stop();
+                        }
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| failed())?;
+        if conpty::exited(&child.process, 100).map_err(|_| failed())? {
+            return Err(failed());
+        }
+        self.0.lock().unwrap().insert(key, Some(term.clone()));
+        let weak = Arc::downgrade(&term);
+        thread::Builder::new()
+            .name(format!("conpty-wait-{}", child.pid))
+            .spawn(move || {
+                let _ = conpty::exited(&child.process, u32::MAX);
+                if let Some(t) = weak.upgrade() {
+                    t.stop();
+                }
+                drop(slot);
+            })
+            .map_err(|_| failed())?;
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capacity() {
+        let sessions = Sessions::default();
+        let threads: Vec<_> = (0..40)
+            .map(|_| {
+                let s = sessions.clone();
+                thread::spawn(move || s.reserve(7))
+            })
+            .collect();
+        let slots: Vec<_> = threads
+            .into_iter()
+            .filter_map(|j| j.join().unwrap().ok())
+            .collect();
+        assert_eq!(slots.len(), 16);
+        let e = sessions.reserve(7).err().unwrap();
+        assert_eq!(e.status, 409);
+        assert_eq!(e.extra["active"], 16);
+        assert!(sessions.reserve(8).is_ok());
+        drop(slots);
+        assert!(sessions.reserve(7).is_ok());
+    }
+    #[test]
+    fn bounded_replay() {
+        let mut ring = Replay::default();
+        for _ in 0..30000 {
+            ring.append("中\x1b[0m文\n".as_bytes())
+        }
+        let mut pos = 0;
+        let mut bytes = vec![];
+        while let Some(b) = ring.read(&mut pos) {
+            bytes.extend(b);
+        }
+        assert!((REPLAY - 3..=REPLAY).contains(&bytes.len()));
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .ends_with("中\x1b[0m文\n"));
+        ring.append(b"next");
+        assert_eq!(ring.read(&mut pos).unwrap(), b"next");
+    }
+
+    #[tokio::test]
+    async fn native_sessions() {
+        use std::{env, time::Duration};
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let dir = windows::page(&root, "", 0, false, "").unwrap();
+        let node = env::split_paths(&env::var_os("PATH").unwrap())
+            .map(|d| d.join("node.exe"))
+            .find(|p| p.is_absolute() && p.is_file())
+            .unwrap();
+        let sessions = Sessions::default();
+        let spawn = |exe: PathBuf, flood: bool| {
+            let spec = Launch {
+                user: 1,
+                name: "测试".into(),
+                cli: "codex".into(),
+                root: root.clone(),
+                cwd: root.to_str().unwrap().into(),
+                directory_id: dir["directoryId"].as_str().unwrap().into(),
+                prompt: String::new(),
+                permission: "default".into(),
+                model: String::new(),
+                effort: String::new(),
+            };
+            let program = provider_cli::Program { exe, script: None };
+            let js = r#"process.stdin.setRawMode(true);process.stdin.on('data',b=>process.stdout.write('ECHO-'+b+'-'+process.pid+';'));if(process.argv[1]==='true')process.stdout.write('中文\x1b[0m\r\n'.repeat(35000));process.stdout.write('PID-'+process.pid+';')"#;
+            sessions.start(
+                sessions.reserve(1)?,
+                spec,
+                program,
+                vec!["-e".into(), js.into(), flood.to_string()],
+            )
+        };
+        assert!(spawn(root.join("jmux-missing.exe"), false).is_err());
+        let ids: Vec<_> = (0..16)
+            .map(|i| {
+                spawn(node.clone(), i == 0).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(sessions.list(1).len(), 16);
+        assert!(sessions.list(2).is_empty());
+        assert!(sessions.connect(2, &ids[0]).is_none());
+        assert_eq!(spawn(node, false).unwrap_err().status, 409);
+        async fn until(c: &mut Connection, needle: &str) -> String {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let mut data = vec![];
+                loop {
+                    data.extend(c.read().await.unwrap());
+                    let text = String::from_utf8_lossy(&data);
+                    if text.contains(needle) {
+                        return text.into_owned();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+        assert!(!sessions.confirm_exit(|list| {
+            assert_eq!(list.len(), 16);
+            assert!(sessions.reserve(8).is_err());
+            false
+        }));
+        let mut first = sessions.connect(1, &ids[0]).unwrap();
+        assert!(sessions.connect(1, &ids[0]).is_none());
+        assert!(first.rename("甲"));
+        assert!(sessions.list(1).iter().any(|v| v["title"] == "甲"));
+        let output = until(&mut first, "PID-").await;
+        assert!(output.contains("中文"));
+        let pid = output
+            .split("PID-")
+            .last()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!pid.is_empty());
+        // 让工作线程恰好停在二次授权，解绑后已排队的按键不得落到新连接。
+        let (ready, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        assert!(first.send(
+            json!({"type":"input","data":"old"}),
+            Arc::new(move || {
+                ready.send(()).unwrap();
+                resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                true
+            })
+        ));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.send(json!({"type":"input","data":"pending"}), Arc::new(|| true)));
+        drop(first);
+        release.send(()).unwrap();
+        let mut next = sessions.connect(1, &ids[0]).unwrap();
+        until(&mut next, &format!("PID-{pid};")).await;
+        assert!(next.send(json!({"type":"input","data":"q"}), Arc::new(|| true)));
+        let echoed = until(&mut next, &format!("ECHO-q-{pid};")).await;
+        assert!(!echoed.contains("old") && !echoed.contains("pending"));
+        assert!(next.send(json!({"type":"close"}), Arc::new(|| true)));
+        assert_eq!(sessions.list(1).len(), 15);
+        assert!(Sessions::default().list(1).is_empty());
+        assert!(sessions.connect(1, &ids[1]).is_some());
+        assert!(sessions.confirm_exit(|list| list.len() >= 15));
+        assert!(sessions.reserve(1).is_err());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sessions.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}

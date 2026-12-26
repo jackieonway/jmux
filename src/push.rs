@@ -298,6 +298,7 @@ mod tests {
         assert!(request(&state, user, raw, &event).is_none());
         state.db.revoke_credential("device").unwrap();
         assert!(state.db.push_subscription_endpoints(user).is_empty());
+        drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(target_os = "linux")]

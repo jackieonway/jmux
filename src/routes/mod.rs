@@ -7,7 +7,30 @@ pub mod diagnostics;
 pub mod phone;
 pub mod providers;
 pub mod settings;
+#[cfg(target_os = "linux")]
 pub mod status;
+#[cfg(windows)]
+#[path = "windows_status.rs"]
+pub mod status;
+#[cfg(not(any(windows, target_os = "linux")))]
+pub mod status {
+    use crate::{auth, errors::AppError, state::AppState};
+    use axum::{extract::State, http::HeaderMap, response::Response};
+    use std::sync::Arc;
+    pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+        if let Err(resp) = auth::require_auth(&state, &headers) {
+            return resp;
+        }
+        AppError::new(
+            501,
+            "PLATFORM_UNSUPPORTED",
+            "当前平台不支持 Linux 状态采集或 Claude 额度配置。",
+        )
+        .into_response()
+    }
+    pub use server_status as claude_quota;
+    pub use server_status as update_claude_quota;
+}
 
 use std::collections::HashMap;
 

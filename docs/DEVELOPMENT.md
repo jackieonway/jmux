@@ -15,6 +15,36 @@
 
 前端是唯一的 React/TypeScript/Vite/Tailwind 实现。Rust 服务通过 `build.rs` 内嵌 `web/dist`，所以构建 Rust 二进制前必须先构建 Web。
 
+### Windows x64 原生构建验证
+
+在 Windows 10 22H2 和 Windows 11 上分别准备 MSVC x64 工具、Windows SDK、Rust 的 `x86_64-pc-windows-msvc` 工具链、Node 和 Python 3。普通账号从仓库根目录运行 PowerShell。若使用已构建的同版本 `web/dist`，可直接从 Cargo 命令开始。
+
+```powershell
+Push-Location web
+npm.cmd ci --no-audit --no-fund
+npm.cmd run build
+Pop-Location
+cargo build --release --locked
+python -X utf8 web/tests/binary.py target/release/jmux.exe candidate
+Get-FileHash target/release/jmux.exe -Algorithm SHA256
+```
+
+脚本把 exe 单独复制到临时目录，仅保留系统根目录，重设用户目录、PATH 和临时目录，使用随机回环端口和只读模式。它核对健康检查、清单中所有资源的 MIME 与摘要、重定向及 404，并检查 systemd 操作被拒绝和模拟 Claude 配置保持原样。双系统分别记录版本、工具、摘要和实际结果，详见[验收台账](tasks/windows-x64.md)。
+
+Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生此情形，可以设置 `$env:JMUX_TEST_EXE_DIR` 为尚不存在的绝对目录，让 binary.py 每次使用固定副本路径。该脚本拒绝已存在的目录，并在退出时清理本次创建的副本。原生单测可先通过 cargo test --locked --bin jmux --no-run 编译，再将生成的测试 exe 复制到固定的测试路径，从原生控制台运行。规则变更须另行授权，测试后检查实际撤销结果。
+
+用 `cargo test --locked --bin jmux provider_cli` 验证参数、查找顺序和缺失程序。Windows 另需 Node 在 PATH，测试会在临时目录生成 npm 入口，核对中文工作目录、完整参数及环境。可设置无敏感内容的 `JMUX_FAKE_SECRET`、`JWT_SECRET` 和 `DATABASE_PATH` 测试过滤。
+
+在原生 Windows 控制台使用 `cargo test --locked --bin jmux conpty::tests`，保持标准输入、输出和错误流连接控制台。夹具依赖 Node，包含持续输出、独立进程树、缩放与输入、宿主退出和失败清理。宿主重定向标准流时可能使 CLI 失去终端，驱动会拒绝启动。真实 CLI 的交互验收另行进行。
+
+运行 `python -X utf8 tests/windows_setup.py target/release/jmux.exe` 验证私有数据目录、重复配置和错误退出码。运行 `cargo test --locked --bin jmux windows_` 验证进程表、启动限额和双设备协议。后者使用进程内 Axum Listener 做 WebSocket 握手，不经过系统 TCP。另运行 `node web/tests/windows-terminal.mjs` 测试模拟平台和目录响应。
+
+### Windows 当前用户候选包
+
+仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。
+
+脚本使用当前用户权限，在用户程序目录写入一个 exe 和启动快捷方式。运行中的控制台持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。Windows 11 已执行隔离安装演练。Windows 10 仍待验，详见[候选报告](validation/windows-x64.md)。
+
 ## 2. 仓库结构
 
 ```text
