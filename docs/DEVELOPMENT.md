@@ -21,6 +21,7 @@
 .github/workflows/
   ci.yml              日常 CI：Web、fmt、clippy、test、release build、资源校验
   build-release.yml   tag/手动触发：Linux 多架构制品与 GitHub Release
+docs/                 系统架构、部署与开发文档
 scripts/install.sh    用户侧一键安装脚本
 src/                  Rust 服务与 CLI
 tests/                服务端/CLI/恢复/隔离测试
@@ -199,9 +200,11 @@ git push origin v1.0.0
 ```text
 jmux
 README.md
-DEPLOYMENT.md
-ARCHITECTURE.md
-DEVELOPMENT.md
+CHANGELOG.md
+docs/
+  ARCHITECTURE.md
+  DEPLOYMENT.md
+  DEVELOPMENT.md
 LICENSE
 VERSION
 install.sh

@@ -92,10 +92,11 @@ jobs:
           dir="dist/$name"
 
           test -x "$binary"
-          mkdir -p "$dir"
+          mkdir -p "$dir/docs"
           cp "$binary" "$dir/jmux"
           chmod 0755 "$dir/jmux"
-          cp README.md DEPLOYMENT.md ARCHITECTURE.md DEVELOPMENT.md LICENSE "$dir/"
+          cp README.md CHANGELOG.md LICENSE "$dir/"
+          cp docs/ARCHITECTURE.md docs/DEPLOYMENT.md docs/DEVELOPMENT.md "$dir/docs/"
           cp scripts/install.sh "$dir/install.sh"
           chmod 0755 "$dir/install.sh"
           printf '%s\n' "$version" > "$dir/VERSION"

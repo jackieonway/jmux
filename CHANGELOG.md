@@ -14,5 +14,5 @@ JMux 是自托管的移动端 PWA，让你通过手机查看和继续主机上�
 ### 安装和部署
 
 - 发布流水线面向 Linux/WSL2，构建 `x86_64`、`aarch64`、`armv7` 和 `riscv64` 四种架构的压缩包，并提供 `SHA256SUMS`。安装脚本自动识别架构并校验下载内容。
-- 首次部署请配置 HTTPS 域名和匹配的 WebAuthn RP ID，再运行 `jmux doctor` 检查配置、用 `jmux pair` 配对手机。详情见[部署文档](DEPLOYMENT.md)。
+- 首次部署请配置 HTTPS 域名和匹配的 WebAuthn RP ID，再运行 `jmux doctor` 检查配置、用 `jmux pair` 配对手机。详情见[部署文档](docs/DEPLOYMENT.md)。
 - Web Push 需在每台设备上单独授权。建议首次使用时在「设置 → 通知」发送测试通知，并在锁屏状态验证送达。

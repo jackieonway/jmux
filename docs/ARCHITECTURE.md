@@ -16,6 +16,7 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 
 ```text
 jmux/
+  docs/                 系统架构、部署与开发文档
   src/                  Rust 服务、CLI、认证、数据库、实时、Codex、tmux、PTY、状态采集
     routes/             HTTP 处理器，按 auth/jmux/settings/providers 等领域分组
     codex/              App Server RPC、历史、动作、事件、图片、选项与提示协议

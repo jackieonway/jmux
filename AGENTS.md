@@ -20,7 +20,7 @@
 - 保持 Rust 单二进制交付与唯一的 React/TypeScript/Vite/Tailwind 前端。Rust 构建依赖 `web/dist`，前端变动后先构建 Web，再构建二进制验证实际嵌入的资源。不提交 `target/`、`web/node_modules/` 或 `web/dist/`。
 - 既有共享 tmux 窗格只读，不注入按键、不改变尺寸、不代答审批。Codex 共享控制走 App Server，写操作绑定正确的线程、轮次和视图；交互式终端输入只发往 JMux 创建并独占的专用 PTY。
 - 改动 API、实时连接、审批或终端控制时，保留 Passkey 会话、Origin 检查、设备撤销、能力开关和版本检查等既有约束；服务端是写权限的最终判定方，不以界面显隐代替鉴权。
-- 行为、配置或运维步骤发生变化时，同步更新相应文档：[ARCHITECTURE.md](ARCHITECTURE.md)、[DEVELOPMENT.md](DEVELOPMENT.md) 或 [DEPLOYMENT.md](DEPLOYMENT.md)。不提交本地数据库、私有配置、密钥、证书、配对码或私有验证截图。
+- 行为、配置或运维步骤发生变化时，同步更新相应文档：[ARCHITECTURE.md](docs/ARCHITECTURE.md)、[DEVELOPMENT.md](docs/DEVELOPMENT.md) 或 [DEPLOYMENT.md](docs/DEPLOYMENT.md)。不提交本地数据库、私有配置、密钥、证书、配对码或私有验证截图。
 
 ## 构建与验证
 
@@ -31,6 +31,6 @@
 
 ## 发布与部署
 
-- 按 [开发文档的发布流程](DEVELOPMENT.md#6-发布流程)准备发布；核对版本与更新日志，在隔离部署中按 [部署验证清单](DEPLOYMENT.md#12-验证清单)检查受影响的链路。涉及升级、持久化或配置兼容性时，另验证备份与回退。
+- 按 [开发文档的发布流程](docs/DEVELOPMENT.md#6-发布流程)准备发布；核对版本与更新日志，在隔离部署中按 [部署验证清单](docs/DEPLOYMENT.md#12-验证清单)检查受影响的链路。涉及升级、持久化或配置兼容性时，另验证备份与回退。
 - 合入 `main` 不等于发布。只有明确获得发布授权后，才为已验证的 `main` 提交创建并推送 `v*` 标签，触发 [发布工作流](.github/workflows/build-release.yml)。发布后核对四个 Linux 架构包和 `SHA256SUMS`；手动触发工作流可用于仅验证制品。
 - 发布不等于部署。未经授权不改动线上实例；获准部署时按部署文档执行并报告实际验证结果。

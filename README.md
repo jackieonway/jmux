@@ -21,9 +21,9 @@ JMux 是自托管的移动端 PWA，用于安全查看和控制长时间运行�
 
 | 文档 | 内容 |
 | --- | --- |
-| [部署与运维](DEPLOYMENT.md) | 安装、反向代理、手机配对、权限、模型和故障排查 |
-| [开发与发布](DEVELOPMENT.md) | 构建、测试、CI 和发布流程 |
-| [系统架构](ARCHITECTURE.md) | 会话生命周期、协议、存储和安全边界 |
+| [部署与运维](docs/DEPLOYMENT.md) | 安装、反向代理、手机配对、权限、模型和故障排查 |
+| [开发与发布](docs/DEVELOPMENT.md) | 构建、测试、CI 和发布流程 |
+| [系统架构](docs/ARCHITECTURE.md) | 会话生命周期、协议、存储和安全边界 |
 | [发布日志](CHANGELOG.md) | 已发布版本的变更 |
 
 ## 一键安装
@@ -67,7 +67,7 @@ cargo build --release --locked
 ./target/release/jmux pair
 ```
 
-按屏幕提示在手机上完成配对。部署时必须让反向代理正确传递 `Host`、`X-Forwarded-Proto` 和客户端 IP；配置示例见[部署文档](DEPLOYMENT.md)。
+按屏幕提示在手机上完成配对。部署时必须让反向代理正确传递 `Host`、`X-Forwarded-Proto` 和客户端 IP；配置示例见[部署文档](docs/DEPLOYMENT.md)。
 
 ## 常用命令
 
@@ -102,7 +102,7 @@ jmux help | version
 |上传暂存|`~/.jmux/uploads`|
 |systemd 用户服务|`~/.config/systemd/user/jmux.service`|
 
-默认配置、数据库和上传暂存目录随实例数据目录一起移动。自定义路径见[部署文档](DEPLOYMENT.md#31-实例数据与-cli-配置)。
+默认配置、数据库和上传暂存目录随实例数据目录一起移动。自定义路径见[部署文档](docs/DEPLOYMENT.md#31-实例数据与-cli-配置)。
 
 ## 许可
 
