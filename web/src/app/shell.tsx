@@ -7,7 +7,7 @@ import { Conversation, type Draft } from "../screens/Conversation";
 import { Projects } from "../screens/Projects";
 import { Terminals } from "../screens/Terminals";
 import { TerminalChoices } from "../features/TerminalChoices";
-import type { Server } from "../transport/read";
+import { hasTerminal, type Server } from "../transport/read";
 import { useEffect, useState } from "react";
 import { Icon, Panel } from "../design/kit";
 import { appearance, type Theme } from "../design/theme";
@@ -206,7 +206,7 @@ export function Shell({ server }: { server: Server }) {
         </section>
       )}
       {taskRead && route.name === "codex" && route.panel === "terminal-choice" && (
-        <TerminalChoices mirrorRead={!!mirrorRead} owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
+        <TerminalChoices canCreate={hasTerminal(server,"codex")} mirrorRead={!!mirrorRead} owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
       )}
       {route.panel === "info" && (
         <Panel sheet label={labels[route.name]} close={back}>

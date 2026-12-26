@@ -9,6 +9,25 @@ fn scope(cursor: Option<&str>) -> Value {
     json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
 }
+#[cfg(windows)]
+fn authorized_rows(page: &Value, loaded: Option<&HashSet<&str>>) -> Result<Vec<Value>, AppError> {
+    let mut seen = HashSet::new();
+    Ok(page["data"]
+        .as_array()
+        .ok_or_else(stale)?
+        .iter()
+        .filter_map(|thread| {
+            let id = thread["id"].as_str()?;
+            validate_thread_id(id).ok()?;
+            if loaded.is_some_and(|ids| !ids.contains(id)) || !seen.insert(id) {
+                return None;
+            }
+            let _pin = crate::workspace::windows::open_thread(thread["cwd"].as_str()?)?;
+            Some(summary(thread))
+        })
+        .collect())
+}
+
 fn summary(thread: &Value) -> Value {
     json!({"id":thread["id"],"title":thread["name"].as_str().or(thread["preview"].as_str()),
         "cwd":thread["cwd"],"status":thread["status"]["type"].as_str().or(thread["status"].as_str()),"activeFlags":thread["status"]["activeFlags"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"parentThreadId":thread["parentThreadId"],"agentNickname":thread["agentNickname"],"agentRole":thread["agentRole"]})
@@ -130,6 +149,14 @@ impl Runtime {
         params["limit"] = json!(1);
         let catalog = self.call("thread/list", params).await?;
         let row = &catalog["data"][0];
+        // loaded/list 和 thread/read 无账号过滤参数。没有通过当前账号目录时不能回退到它们。
+        #[cfg(windows)]
+        let _pin = {
+            if row["id"] != self.thread {
+                return Err(AppError::new(404, "TASK_NOT_FOUND", "Unknown task."));
+            }
+            self.pin_workspace(row["cwd"].as_str().ok_or_else(stale)?)?
+        };
         if row["id"] == self.thread && row["status"]["type"] == "notLoaded" {
             return Ok(row.clone());
         }
@@ -147,6 +174,8 @@ impl Runtime {
                     .await?;
                 let thread = &result["thread"];
                 if thread["id"] == self.thread && thread["status"]["type"] != "notLoaded" {
+                    #[cfg(windows)]
+                    let _actual = self.pin_workspace(thread["cwd"].as_str().ok_or_else(stale)?)?;
                     return Ok(thread.clone());
                 }
                 break;
@@ -182,6 +211,35 @@ impl Runtime {
     }
 }
 impl CodexTasks {
+    #[cfg(windows)]
+    pub async fn list(&self, cursor: Option<&str>, limit: usize) -> Result<Value, AppError> {
+        let limit = limit.min(100);
+        let page = self
+            .rpc("thread/loaded/list", json!({"limit":limit,"cursor":cursor}))
+            .await?;
+        let ids: HashSet<_> = page["data"]
+            .as_array()
+            .ok_or_else(stale)?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| validate_thread_id(id).is_ok())
+            .take(limit)
+            .collect();
+        // 同一页只做一次带账号约束的批量元数据请求，不逐条回读未授权线程。
+        let tasks = if ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut params = scope(None);
+            params["limit"] = json!(limit);
+            params["includedThreadIds"] = json!(ids);
+            params["useStateDbOnly"] = json!(true);
+            let visible = self.rpc("thread/list", params).await?;
+            authorized_rows(&visible, Some(&ids))?
+        };
+        Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
+    }
+
+    #[cfg(not(windows))]
     pub async fn list(&self, cursor: Option<&str>, limit: usize) -> Result<Value, AppError> {
         let value = self
             .rpc("thread/loaded/list", json!({"limit":limit,"cursor":cursor}))
@@ -205,6 +263,9 @@ impl CodexTasks {
         let mut params = scope(cursor);
         params["archived"] = json!(archived);
         let page = self.rpc("thread/list", params).await?;
+        #[cfg(windows)]
+        let tasks = authorized_rows(&page, None)?;
+        #[cfg(not(windows))]
         let tasks: Vec<_> = page["data"]
             .as_array()
             .ok_or_else(stale)?
@@ -251,6 +312,8 @@ impl CodexTasks {
             None => self.registry.open(&self.socket_path, session, id).await?,
         };
         let mut thread = rt.current().await?;
+        #[cfg(windows)]
+        let _pin = rt.verify_workspace()?;
         if thread["status"]["type"] != "notLoaded" && rt.subscribed.get().is_none() {
             rt.subscribed
                 .get_or_try_init(|| async {
@@ -258,7 +321,11 @@ impl CodexTasks {
                         .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
                         .await
                     {
-                        Ok(res) if res["thread"]["id"] == id => Ok(()),
+                        Ok(res) if res["thread"]["id"] == id => {
+                            #[cfg(windows)]
+                            rt.pin_workspace(res["thread"]["cwd"].as_str().ok_or_else(stale)?)?;
+                            Ok(())
+                        }
                         Ok(_) => Err(stale()),
                         Err(e) if e.code.as_deref() == Some("UNMATERIALIZED") => Ok(()),
                         Err(e) => Err(e),
@@ -328,6 +395,8 @@ impl CodexTasks {
     ) -> Result<Value, AppError> {
         let rt = self.registry.bound(session, id, view)?;
         let thread = rt.current().await?;
+        #[cfg(windows)]
+        let _pin = rt.verify_workspace()?;
         let page = rt
             .page(thread["historyMode"] == "legacy", Some(cursor))
             .await?;
@@ -433,3 +502,7 @@ async fn saved_history_never_resumes() {
     std::fs::remove_file(socket_path).unwrap();
     assert_eq!(next.unwrap()["messages"][0]["id"], "item");
 }
+
+#[cfg(all(test, windows))]
+#[path = "windows_history.rs"]
+mod windows_history;

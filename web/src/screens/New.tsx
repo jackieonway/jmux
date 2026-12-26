@@ -30,7 +30,8 @@ export function NewSession({
   const taskMode = !terminalOnly && !!server.capabilities.taskWrite;
   const available = (cli:string) => cli === "codex" && taskMode
     ? canStartTask(server) : hasTerminal(server, cli);
-  const { claudeChat, taskRead, codexControl, fileRead } = server.capabilities;
+  const { claudeChat, taskRead, fileRead } = server.capabilities;
+  const codexControl = server.capabilities.codexControl && server.capabilities.taskModels;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
     if (!created || menu.panel) return;
@@ -264,7 +265,7 @@ export function NewSession({
               <Icon name="folder" size={18} /><span>{cwd || t("选择目录", "Choose a directory")}</span><Icon name="next" size={16} />
             </button>
           </div>
-          {(!terminalOnly || !taskRead) && <div className="initial-prompt">
+          {(!terminalOnly || !taskRead || !fileRead) && <div className="initial-prompt">
             <label>
               {t("初始提示", "Initial prompt")}
               <textarea

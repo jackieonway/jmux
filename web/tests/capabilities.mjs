@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { run } from "./server.mjs";
 
 const full = {contractVersion:1, terminalWrite:true, taskRead:true, taskWrite:true,
-  codexControl:true, claudeChat:true, fileRead:true, mirrorRead:true, notifications:true, quota:true, preferences:true};
+  taskModels:true,taskGoal:true,taskArchive:true,taskTerminal:true,codexControl:true, claudeChat:true, fileRead:true, mirrorRead:true, notifications:true, quota:true, preferences:true};
 const scenarios = [
   ["首版 Windows", "windows", {terminalWrite:true}, false, true],
   ["旧 Linux", "linux", {terminalWrite:true}, true, true],

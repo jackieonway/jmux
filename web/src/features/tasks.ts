@@ -48,7 +48,8 @@ export function useSource(path: string | null) {
       save(tasks);
     } catch {
       if (!controller.signal.aborted) {
-        if (tasks.length) save(tasks);
+        // 授权范围可能已缩小，首屏失败时不能继续展示上次的项目。
+        save(tasks);
         error(true);
       }
     } finally {
@@ -56,13 +57,19 @@ export function useSource(path: string | null) {
     }
   }
   useEffect(() => {
-    if (!path) save([]);
+    if (!path) { save([]); error(false); setBusy(false); }
     void load();
     return () => request.current?.abort();
   }, [path]);
   return { rows, failed, busy, load };
 }
 const priority = { wait: 0, run: 1, ready: 2, error: 3, unknown: 4 };
+function projectKey(path: string) {
+  // 只合并盘符和分隔符的等价写法，不折叠启用了大小写敏感的子目录。
+  return /^[a-z]:[\\/]/i.test(path)
+    ? path[0].toUpperCase() + path.slice(1).replaceAll("\\", "/").replace(/\/+$/, "")
+    : path;
+}
 export function mergeTasks(active: Task[], saved: Task[]) {
   const catalog = new Map(saved.map((row) => [row.id, row]));
   const live = new Map(active.map((row) => [row.id, row]));
@@ -71,7 +78,7 @@ export function mergeTasks(active: Task[], saved: Task[]) {
       const a = live.get(id),
         b = catalog.get(id),
         row = (a ?? b)!;
-      const projectId = a?.projectId || b?.projectId || a?.cwd || b?.cwd || "";
+      const projectId = projectKey(a?.projectId || b?.projectId || a?.cwd || b?.cwd || "");
       return {
         ...row,
         status: row.status === "active" && row.activeFlags?.length ? "waiting" : row.status,

@@ -39,6 +39,7 @@ export function Conversation({
   go: (path: string, replace?: boolean, terminalCwd?: string) => void;
   drafts: Map<string, Draft>;
 }) {
+  const { codexControl, taskModels, taskTerminal, taskGoal, taskWrite, fileRead, approval, notifications } = server.capabilities;
   const [view, show] = useState<View>(),
     [phase, set] = useState<Phase>("sync"),
     [draft, edit] = useState<Draft>(
@@ -48,27 +49,27 @@ export function Conversation({
   const [modelOptions, setModelOptions] = useState<ModelOptions>();
   const [modelNotice, setModelNotice] = useState("");
   useEffect(() => {
-    if (!view) return;
+    if (!view || !taskModels) { setModelOptions(undefined); return; }
     const c = new AbortController();
     setModelOptions(prev => ({...prev, models:prev?.models ?? [], loading:true}));
     resource("models", view, c.signal).then(result => {if(!c.signal.aborted) setModelOptions(result);}).catch(() => { if (!c.signal.aborted) setModelOptions(undefined); });
     return () => c.abort();
-  }, [view?.attachment, menu.panel === "model-picker"]);
+  }, [taskModels, view?.attachment, menu.panel === "model-picker"]);
   const [goal, setGoal] = useState<{objective:string; status:string; timeUsedSeconds:number} | null>(null);
   const [goalError, setGoalError] = useState("");
   const [goalBusy, setGoalBusy] = useState(false);
   const [cursor, setCursor] = useState(0);
   useEffect(() => {
-    if (!view || phase !== "live" || view.status === "notLoaded") return;
+    if (!view || !taskGoal || phase !== "live" || view.status === "notLoaded") return;
     const controller = new AbortController();
     const refresh = () => resource("goal", view, controller.signal).then(r => setGoal(r.goal ?? null)).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 5000);
     window.addEventListener("jmux:goal-changed", refresh);
     return () => { controller.abort(); clearInterval(timer); window.removeEventListener("jmux:goal-changed", refresh); };
-  }, [view?.attachment, view?.status, phase]);
+  }, [taskGoal, view?.attachment, view?.status, phase]);
   async function changeGoal(command:string, objective?:string) {
-    if (!view || goalBusy) return;
+    if (!taskGoal || !taskWrite || !view || goalBusy) return;
     setGoalBusy(true); setGoalError("");
     try {
       const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, objective, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
@@ -90,10 +91,15 @@ export function Conversation({
     flight = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    if (!codexControl) {
+      show(undefined);
+      set("changed");
+      return;
+    }
     const stop = follow(server, id, (next, v) => {
       lock.current = next !== "live";
       set(next);
-      if (v) show(v);
+      if (v !== undefined) show(v ?? undefined);
     });
     return () => {
       stop();
@@ -107,7 +113,7 @@ export function Conversation({
     if (previous && previous.attachment === view.attachment && !view.activeTurnId && view.lastStoredTurnId === previous.turn) {
       let enabled = false;
       try { enabled = localStorage.getItem("jmux.ui.local-notifications") === "1"; } catch {}
-      if (enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
+      if (notifications && enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
         void fetch("/api/settings/notification-preferences", {cache:"no-store"}).then(r => r.ok ? r.json() : null).then(async data => {
           if (data?.preferences?.events?.stop) await (await navigator.serviceWorker.ready).showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`});
         }).catch(() => {});
@@ -249,7 +255,7 @@ export function Conversation({
   const terminalRequest = useRef<AbortController | null>(null);
   useEffect(() => () => terminalRequest.current?.abort(), [id]);
   async function openTerminal() {
-    if (!view || terminalRequest.current) return;
+    if (!taskTerminal || !view || terminalRequest.current) return;
     if (!server.capabilities.terminalWrite) {
       setTerminalError(t("未启用终端控制", "Terminal control disabled")); return;
     }
@@ -285,7 +291,7 @@ export function Conversation({
           <Icon name="code" size={16} />
         </span>
         <h1 className="truncate flex-1">{view?.title || id}</h1>
-        <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>
+        {taskTerminal && <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>}
       </header>
       {opening && <small role="status">{t("正在连接当前会话的终端…", "Connecting to this thread…")}</small>}
       {terminalError && <small role="alert">{terminalError}</small>}
@@ -300,6 +306,7 @@ export function Conversation({
           attachment={view.attachment}
           id={id}
           cwd={view.cwd}
+          fileRead={!!fileRead}
           next={view.nextCursor}
           t={t}
         />
@@ -308,7 +315,7 @@ export function Conversation({
       )}
       <KeyboardAssist t={t} />
       <footer>
-        {view && (
+        {view && (approval || taskWrite) && (
           <Prompts
             t={t}
             view={view}
@@ -334,11 +341,11 @@ export function Conversation({
               {t("已核对，丢弃旧稿", "Checked · discard draft")}
             </button>
           </div>
-        ) : acked && acked === currentBinding ? (
+        ) : taskWrite && acked && acked === currentBinding ? (
           <div className="review" role="status">
             {t("已核对旧稿，可发送", "Draft reviewed. Ready to send.")}
           </div>
-        ) : stale && view ? (
+        ) : taskWrite && stale && view ? (
           <div className="review">
             {t("轮次或视图变化，请核对旧稿", "Context changed. Review draft.")}
             <button
@@ -371,15 +378,15 @@ export function Conversation({
           </small>
         )}
         {modelNotice && <p className="model-notice" role="status">{modelNotice}</p>}
-        {view && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} aria-expanded={menu.panel === "model-picker"} onClick={() => menu.panel === "model-picker" ? menu.back() : menu.open("model-picker")}>
+        {view && taskModels && <button className="model-summary" type="button" disabled={frozen || !live || !server.capabilities.taskWrite} aria-expanded={menu.panel === "model-picker"} onClick={() => menu.panel === "model-picker" ? menu.back() : menu.open("model-picker")}>
           <span>{t("模型", "Model")} · {shownModel || t("未知", "Unknown")}{!modelOptions?.currentModel && !draft.model && currentModel ? t("（默认）", " (default)") : ""}</span>
           <span>{t("思考强度", "Reasoning")} · {shownEffort || t("未知", "Unknown")}</span>
           {draft.model && <small>{running ? t("本轮不切换 · 下一轮生效", "Applies on the next turn") : t("发送后生效", "Applies on send")}</small>}
         </button>}
-        {view && goal && <GoalBar goal={goal} view={view} t={t} goalBusy={goalBusy} changeGoal={changeGoal}/>}
+        {view && taskGoal && goal && <GoalBar goal={goal} view={{...view, fileRead}} t={t} goalBusy={goalBusy || !taskWrite} changeGoal={changeGoal}/>}
         {goalError && <small role="alert">{goalError}</small>}
         <Selection t={t} extra={draft} change={change} disabled={frozen} />
-        {view && !frozen && <Suggestions view={view} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
+        {view && taskWrite && !frozen && <Suggestions view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
           if (item.command) { change({text:draft.text.slice(0,start) + draft.text.slice(end)}); menu.open("commands:" + item.command); return; }
           const skills = draft.skills ?? [];
           if (item.skill && !skills.some(s => s.id === item.skill!.id) && skills.length >= 8) { warn(true); return; }
@@ -395,7 +402,7 @@ export function Conversation({
           const pos = start + item.value.length; setCursor(pos); requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
         }} />}
         <div id="task-palette" />
-        {menu.panel === "model-picker" && !frozen && live && server.capabilities.taskWrite &&
+        {taskModels && menu.panel === "model-picker" && !frozen && live && server.capabilities.taskWrite &&
           <ModelPicker t={t} options={modelOptions} model={draft.model} effort={draft.effort} running={running}
             select={change} close={menu.back} />}
         <div className="composer">
@@ -405,7 +412,7 @@ export function Conversation({
             rows={1}
             maxLength={12000}
             inputMode="text"
-            placeholder={t("发消息给 Codex…", "Message Codex…")}
+            placeholder={taskWrite ? t("发消息给 Codex…", "Message Codex…") : t("只读 · 可在此起草", "Read only · Draft here")}
             value={draft.text}
             readOnly={result === "pending" || draft.unknown}
             onCompositionStart={() => (composing.current = true)}
@@ -436,7 +443,7 @@ export function Conversation({
                 <Tools
                   key={view.attachment}
                   t={t}
-                  view={view}
+                  view={{...view, fileRead}}
                   extra={draft}
                   menu={menu}
                   change={change}

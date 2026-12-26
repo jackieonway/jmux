@@ -53,6 +53,8 @@ struct Call {
 pub struct Runtime {
     // 账户归属与连接同时确定。无账号探针不能创建用户视图或接收完成通知。
     owner: Option<i64>,
+    #[cfg(windows)]
+    workspace: std::sync::OnceLock<(String, String)>,
     pub thread: String,
     pub events: tokio::sync::broadcast::Sender<Value>,
     pub subscribed: OnceCell<()>,
@@ -286,10 +288,40 @@ impl Runtime {
     pub fn live(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && !self.tx.is_closed()
     }
+    /// 仅首次核验可以建立线程目录身份。后续写入、翻页和订阅不能切换目标。
+    #[cfg(windows)]
+    pub fn pin_workspace(
+        &self,
+        cwd: &str,
+    ) -> Result<crate::workspace::windows::Directory, AppError> {
+        let dir = crate::workspace::windows::open_thread(cwd).ok_or_else(|| {
+            if self.workspace.get().is_some() {
+                stale()
+            } else {
+                AppError::new(404, "TASK_NOT_FOUND", "Unknown task.")
+            }
+        })?;
+        let (_, expected) = self
+            .workspace
+            .get_or_init(|| (cwd.to_owned(), dir.id.clone()));
+        if dir.id != *expected {
+            return Err(stale());
+        }
+        Ok(dir)
+    }
+
+    #[cfg(windows)]
+    pub fn verify_workspace(&self) -> Result<crate::workspace::windows::Directory, AppError> {
+        let (cwd, _) = self.workspace.get().ok_or_else(stale)?;
+        self.pin_workspace(cwd)
+    }
+
     pub fn bind(&self, session: &Session) -> Result<String, AppError> {
         if self.owner != Some(session.user.id) || !self.live() {
             return Err(stale());
         }
+        #[cfg(windows)]
+        let _pin = self.verify_workspace()?;
         let mut s = self.snapshot.lock().unwrap();
         s.views.retain(|_, (_, _, at)| at.elapsed() < TTL);
         if s.views.len() >= 128 {
@@ -310,6 +342,8 @@ impl Runtime {
         if self.owner != Some(session.user.id) || !self.live() {
             return Err(stale());
         }
+        #[cfg(windows)]
+        let _pin = self.verify_workspace()?;
         let mut s = self.snapshot.lock().unwrap();
         let (credential, version, at) = s.views.get_mut(view).ok_or_else(stale)?;
         if *credential != session.credential_id
@@ -435,6 +469,8 @@ impl Runtime {
         let (tx, rx) = mpsc::channel(32);
         let rt = Arc::new(Self {
             owner,
+            #[cfg(windows)]
+            workspace: Default::default(),
             thread: id.to_owned(),
             events: tokio::sync::broadcast::channel(64).0,
             tx,
@@ -708,6 +744,24 @@ mod isolation {
 
     #[tokio::test]
     async fn same_thread_distinct_accounts() {
+        #[cfg(windows)]
+        if std::env::var_os("JMUX_TEST_VIEW_CHILD").is_none() {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "codex::runtime::isolation::same_thread_distinct_accounts",
+                ])
+                .env("JMUX_TEST_VIEW_CHILD", "1")
+                .env("JMUX_WORKSPACE_HOME", &root)
+                .env_remove("JMUX_WORKSPACE_ROOTS")
+                .status()
+                .unwrap();
+            std::fs::remove_dir(root).unwrap();
+            assert!(result.success());
+            return;
+        }
         let (state, dir) = crate::tests::test_state();
         let a = Session {
             user: state.db.ensure_owner_user(),
@@ -733,6 +787,12 @@ mod isolation {
         assert!(first.snapshot.lock().unwrap().active_since.is_none());
         let registry = &state.codex.registry;
         for (session, rt) in [(&a, &first), (&b, &second)] {
+            #[cfg(windows)]
+            {
+                assert!(rt.bind(session).is_err());
+                rt.pin_workspace(crate::config::workspace_home().to_str().unwrap())
+                    .unwrap();
+            }
             registry.0.lock().unwrap().insert(
                 (session.user.id, id.clone()),
                 Arc::new(OnceCell::new_with(Some(rt.clone()))),

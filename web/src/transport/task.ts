@@ -84,7 +84,8 @@ export async function mutate(
 export function follow(
   server: Server,
   id: string,
-  publish: (phase: Phase, view?: View) => void,
+  // null 表示服务器已拒绝该目标，旧内容必须一并清空。
+  publish: (phase: Phase, view?: View | null) => void,
 ) {
   let disposed = false,
     attempt = 0,
@@ -138,7 +139,7 @@ export function follow(
         window.dispatchEvent(new Event("jmux:revoked"));
       if ([400, 403, 404].includes(res.status) && !signal.aborted) {
         close();
-        publish("changed");
+        publish("changed", null);
         throw Error();
       }
       if (!res.ok) throw Error();

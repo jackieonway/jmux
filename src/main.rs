@@ -850,9 +850,13 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
             if path.ends_with("capabilities") {
                 assert_eq!(v["platform"], "windows");
-                assert_eq!(v["codexTransport"], "offline");
+                assert_eq!(v["codexTransport"], "disabled");
                 for flag in [
                     "taskRead",
+                    "taskTerminal",
+                    "taskModels",
+                    "taskGoal",
+                    "taskArchive",
                     "mirrorRead",
                     "quota",
                     "notifications",

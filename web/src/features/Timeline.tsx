@@ -601,6 +601,7 @@ export function Timeline({
   );
 }
 export function TaskHistory({
+  fileRead,
   messages,
   attachment,
   id,
@@ -608,6 +609,7 @@ export function TaskHistory({
   t,
   cwd,
 }: {
+  fileRead: boolean;
   messages: Message[];
   attachment: string;
   id: string;
@@ -626,7 +628,9 @@ export function TaskHistory({
   const items = new Map(
     taskRows([...(older?.messages ?? []), ...messages], base).map((row) => [
       row.key,
-      row,
+      fileRead || !row.pictures?.length ? row : {
+        ...row, pictures: undefined, body: row.body || t("图片读取未启用", "Images unavailable"),
+      },
     ]),
   );
   return (
@@ -635,7 +639,7 @@ export function TaskHistory({
       provider="Codex"
       rows={[...items.values()]}
       attachment={attachment}
-      documentContext={cwd ? {id, attachment, cwd} : undefined}
+      documentContext={fileRead && cwd ? {id, attachment, cwd} : undefined}
       earlier={
         cursor
           ? async () => {
@@ -645,8 +649,9 @@ export function TaskHistory({
               }>(
                 base +
                   "/history?" +
-                  new URLSearchParams({ cursor, attachment }),
+                  new URLSearchParams({ cursor }),
                 c.signal,
+                {"X-JMux-View": attachment},
               );
               set({
                 messages: [...data.messages, ...(older?.messages ?? [])],

@@ -12,11 +12,11 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
-Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页只列出和新建本机 Codex 专用终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 不读取 Linux 资源、任务或 CLI 额度，也不启动 tmux、systemd 或 Linux PTY 代理。
+Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页按授权工作区展示本机 App Server 的项目、活动线程和历史记录，控制服务离线时仍能打开独立终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 只访问本机资源与 CLI，不启动 tmux、systemd 或 Linux PTY 代理。
 
 ### 平台能力与新建意图
 
-`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，禁用结构化任务、上传和自动共享发现。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
+`/api/jmux/capabilities` 保留原协议、资源和启动标识，另返回 platform、providers（各 CLI 的 available 与 kinds）和 capabilities 内的 tmuxDiscovery、terminalRecovery、claudeHistory、claudeChat。available 表示找到本地入口，登录和运行状态由实际 CLI 决定。Windows 只声明可用 CLI 的 terminal，可核验的专用 Claude 终端提供历史和对话，任务浏览仅向实例所有者的授权设备开放，上传和自动共享发现关闭。可用 `JMUX_MIRROR_READ=1` 开启[本机明确接入的只读镜像](validation/windows-mirrors.md)，用户在本机启动来源，服务端只有读取快照的句柄。Linux 上 Codex App Server 与本地可执行程序分别判断。
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 仅适用于 Linux 的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
@@ -31,6 +31,8 @@ Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程�
 ### Windows Codex 控制端点
 
 Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。JMux 不代启服务，不接管独立 Desktop 实例。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+
+任务浏览要求实例所有者和已配置的工作区。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。服务离线时保留终端入口，不自动启动替代服务。
 
 ### Windows 本地目录契约
 
@@ -128,7 +130,7 @@ jmux/
 |响应字段|Linux / WSL2|Windows 原生|
 |---|---|---|
 |providers.*.available / kinds|分别解析本机 CLI 和启动类型|已安装 CLI 可选 terminal|
-|taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|关闭，Codex 页保留独立终端|
+|taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|实例所有者及有效授权根 / 2 秒内 model/list 成功|
 |taskWrite / approval|按各自配置|关闭|
 |terminalWrite / preferences|按配置|按配置|
 |mirrorRead / tmuxDiscovery|提供只读镜像|显式授权后提供只读快照，tmuxDiscovery 保持关闭|

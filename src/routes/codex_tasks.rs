@@ -47,6 +47,13 @@ fn require_thread_id(id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn read_response(state: &AppState, headers: &HeaderMap, value: &Value) -> Response {
+    if let Err(resp) = require_auth(state, headers) {
+        return resp;
+    }
+    json_response(StatusCode::OK, value)
+}
+
 pub async fn list_tasks(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -60,7 +67,7 @@ pub async fn list_tasks(
         return bare_bad_request();
     };
     match state.codex.list(cursor.as_deref(), 50).await {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
 }
@@ -82,7 +89,7 @@ pub async fn catalog(State(state): State<Arc<AppState>>, headers: HeaderMap, uri
         )
         .await
     {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
 }
@@ -201,21 +208,26 @@ pub async fn task_detail(
         }
         None => state.codex.view(&session, &id).await,
     };
-    if let Ok(snapshot) = &result {
-        if let Some(view) = snapshot["attachment"].as_str() {
-            if let Ok(rt) = state.codex.registry.bound(&session, &id, view) {
-                rt.watch_completion(
-                    &state,
-                    session.user.id,
-                    snapshot["activeTurnId"].is_string(),
-                );
-            }
-        }
+    let snapshot = match result {
+        Ok(snapshot) => snapshot,
+        Err(err) => return err.into_response(),
+    };
+    let Some(view) = snapshot["attachment"].as_str() else {
+        return crate::codex::runtime::stale().into_response();
+    };
+    let rt = match state.codex.registry.bound(&session, &id, view) {
+        Ok(rt) => rt,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
     }
-    match result {
-        Ok(value) => json_response(StatusCode::OK, &value),
-        Err(err) => err.into_response(),
-    }
+    rt.watch_completion(
+        &state,
+        session.user.id,
+        snapshot["activeTurnId"].is_string(),
+    );
+    json_response(StatusCode::OK, &snapshot)
 }
 
 pub async fn task_history(
@@ -236,18 +248,20 @@ pub async fn task_history(
         Some(cursor) if !cursor.is_empty() && cursor.len() <= 4096 => cursor,
         _ => return bare_bad_request(),
     };
-    let attachment = query_string(&params, "attachment");
+    let query_view = query_string(&params, "attachment");
+    let attachment = match headers.get("x-jmux-view") {
+        Some(value) => match value.to_str() {
+            Ok(view) if query_view.as_deref().is_none_or(|v| v == view) => view,
+            _ => return bare_bad_request(),
+        },
+        None => query_view.as_deref().unwrap_or_default(),
+    };
     match state
         .codex
-        .history(
-            &session,
-            &id,
-            &cursor,
-            attachment.as_deref().unwrap_or_default(),
-        )
+        .history(&session, &id, &cursor, attachment)
         .await
     {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(value) => read_response(&state, &headers, &value),
         Err(err) => err.into_response(),
     }
 }

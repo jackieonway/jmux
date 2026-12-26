@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
-import { Icon, Badge } from "../design/kit";
+import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
 import type { Translate } from "../app/shell";
@@ -10,7 +10,7 @@ import type { Server } from "../transport/read";
 function projectLabels(paths:string[]) {
   const suffixes = paths.map(path=>{
     const parts=path.split(/[\\/]/).filter(Boolean);
-    return parts.map((_,i)=>parts.slice(-i-1).join("/"));
+    return parts.map((_,i)=>parts.slice(-i-1).join(path.includes("\\") ? "\\" : "/"));
   });
   const counts = new Map<string, number>();
   for (const row of suffixes) {
@@ -35,9 +35,11 @@ export function Projects({
   server: Server;
 }) {
   const [archiveMode, setArchiveMode] = useState(false);
-  const active = useSource("/api/jmux/codex-tasks"),
-    saved = useSource("/api/jmux/codex-tasks/catalog"),
-    library = useSource(archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
+  const online = !!server.capabilities.codexControl;
+  const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
+  const active = useSource(online ? "/api/jmux/codex-tasks" : null),
+    saved = useSource(online ? "/api/jmux/codex-tasks/catalog" : null),
+    library = useSource(online && archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [revealed, reveal] = useState("");
   const [archiving, setArchiving] = useState("");
@@ -46,7 +48,7 @@ export function Projects({
   const touch = useRef<{x:number; y:number; id:string} | null>(null);
   const suppressClick = useRef(false);
   async function archive(id: string) {
-    if (archiving || !server.capabilities.taskWrite) return;
+    if (archiving || !canArchive) return;
     reveal(""); setArchiving(id); setArchiveError("");
     let attachment = "";
     try {
@@ -64,7 +66,7 @@ export function Projects({
     finally { if (attachment) void fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/release`, {method:"POST",headers:headers(server),body:JSON.stringify({attachment})}).catch(() => {}); setArchiving(""); }
   }
   async function manage(id: string, action: "restore" | "delete") {
-    if (archiving || !server.capabilities.taskWrite) return;
+    if (archiving || !canArchive) return;
     reveal(""); setArchiving(id); setArchiveError("");
     try {
       const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(id)}/archived`, {
@@ -87,7 +89,8 @@ export function Projects({
     if (!isActive) { wasHidden.current = true; reveal(""); }
     else if (wasHidden.current) {
       wasHidden.current = false;
-      void active.load(); void saved.load();
+      if (archiveMode) void library.load();
+      else { void active.load(); void saved.load(); }
     }
   }, [isActive]);
   const selected = visible.find(row => row.id === revealed);
@@ -108,7 +111,8 @@ export function Projects({
     }
   }, [catalog, saved.rows, active.rows, archiveMode]);
   const busy = archiveMode ? library.busy : active.busy || saved.busy;
-  const failed = archiveMode ? library.failed : active.failed || saved.failed;
+  const failed = !online || (archiveMode ? library.failed : active.failed || saved.failed);
+  const unavailable = !online || (archiveMode ? library.failed : active.failed && saved.failed);
   return (
     <>
       <header className="top">
@@ -119,7 +123,7 @@ export function Projects({
           <h1>
             Codex{" "}
             <span className="badge">
-              {busy
+              {!online ? t("服务离线", "Offline") : busy
                 ? t("同步中", "Syncing")
                 : failed
                   ? t("部分不可用", "Partial")
@@ -134,6 +138,7 @@ export function Projects({
         </div>
         <button
           onClick={() => {
+            if (!online) { window.location.reload(); return; }
             if (archiveMode) void library.load();
             else { void active.load(); void saved.load(); }
           }}
@@ -142,7 +147,13 @@ export function Projects({
           <Icon name="refresh" />
         </button>
       </header>
-      <ArchiveScope t={t} archived={archiveMode} disabled={!!archiving}
+      {unavailable && <div className="notice" role="status">
+        <p>{t("Codex 控制服务不可用，恢复后请刷新。", "Codex control is unavailable. Refresh when the service is back.")}</p>
+        {server.capabilities.terminalWrite && <button type="button" onClick={openTerminals}>
+          {t("查看独立终端", "View standalone terminals")}
+        </button>}
+      </div>}
+      <ArchiveScope t={t} archived={archiveMode} disabled={!online || !!archiving}
         select={value => { setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
@@ -159,7 +170,7 @@ export function Projects({
           {!collapsed.has(key) && rows.map((row) => {
             const state = status(row.status);
             return (
-              <div className="task-swipe" key={row.id} onTouchStart={e => { const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (!start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
+              <div className="task-swipe" key={row.id} onTouchStart={e => { if (!canArchive) return; const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (!start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
               <button
                 className="task-card"
                 data-id={row.id}
@@ -191,7 +202,7 @@ export function Projects({
                   {!archiveMode && <Badge state={state}>{label(t)[state]}</Badge>}
                 </span>
               </button>
-              {(archiveMode || server.capabilities.taskWrite) && <button type="button" className="session-more"
+              {canArchive && <button type="button" className="session-more"
                 aria-label={t("更多操作", "Actions")} aria-haspopup="dialog" disabled={!!archiving}
                 onClick={() => reveal(row.id)}><Icon name="more" size={18} /></button>}
               </div>
@@ -199,9 +210,16 @@ export function Projects({
           })}
         </section>
       ))}
-      {isActive && selected && <SessionActions key={selected.id} t={t}
+      {isActive && selected && archiveMode && !canArchive && <Panel sheet label={t("归档详情","Archive details")} close={() => reveal("")}>
+        <h2>{selected.title || selected.id}</h2>
+        <p>{selected.projectPath}</p>
+        <code>{selected.id}</code>
+        <p>{t("已归档 · 只读", "Archived · Read only")}</p>
+        <button onClick={() => reveal("")}>{t("关闭","Close")}</button>
+      </Panel>}
+      {isActive && selected && canArchive && <SessionActions key={selected.id} t={t}
         title={selected.agentNickname || selected.title || selected.id} subtitle={selected.projectPath || "—"}
-        close={() => reveal("")} actions={!server.capabilities.taskWrite ? [] : archiveMode ? [
+        close={() => reveal("")} actions={archiveMode ? [
           { icon:"restore", label:t("恢复", "Restore"), run:() => void manage(selected.id, "restore") },
           { icon:"trash", label:t("删除", "Delete"), confirm:t("永久删除这条 Codex 会话？此操作无法撤销。", "Permanently delete this Codex session?"), run:() => void manage(selected.id, "delete") },
         ] : [{ icon:"archive", label:t("归档", "Archive"), run:() => void archive(selected.id) }]} />}

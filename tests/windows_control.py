@@ -42,23 +42,27 @@ class Responses(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f"event: {kind}\ndata: {data}\n\n".encode())
             self.wfile.flush()
 
-        rid = str(uuid.uuid4())
-        item = dict(type="message", id=rid, role="assistant",
-                    content=[dict(type="output_text", text="fixture")])
-        send("response.created", response=dict(id=rid, status="in_progress", output=[]))
-        send("response.output_item.added", output_index=0, item=dict(item, content=[]))
-        send("response.output_text.delta", output_index=0, content_index=0, item_id=rid, delta="fixture")
-        send("response.output_item.done", output_index=0, item=item)
-        send("response.completed", response=dict(id=rid, status="completed", output=[item]))
+        send("response.created", response=dict(id=str(uuid.uuid4()), status="in_progress", output=[]))
+        outputs = []
+        for index in range(getattr(self.server, "fixture_items", 1)):
+            rid = str(uuid.uuid4())
+            item = dict(type="message", id=rid, role="assistant",
+                        content=[dict(type="output_text", text="fixture")])
+            outputs.append(item)
+            send("response.output_item.added", output_index=index, item=dict(item, content=[]))
+            send("response.output_text.delta", output_index=index, content_index=0, item_id=rid, delta="fixture")
+            send("response.output_item.done", output_index=index, item=item)
+        send("response.completed", response=dict(id=rid, status="completed", output=outputs))
 
 
-def run(binary, cli, trusted):
+def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1):
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
     sock = home / "app-server-control" / "app-server-control.sock"
     server = terminal = None
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
+    model.fixture_items = items
     threading.Thread(target=model.serve_forever, daemon=True).start()
     port = model.server_port
     try:
@@ -91,14 +95,17 @@ stream_max_retries = 0
         env.update(CODEX_HOME=str(home), USERPROFILE=str(home), HOME=str(home),
                    OPENAI_BASE_URL=f"http://127.0.0.1:{port}/v1", NO_PROXY="127.0.0.1,localhost",
                    HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
-        server = subprocess.Popen([cli, "app-server", "--listen", "unix://"],
-                                  env=env, cwd=home, stdin=subprocess.PIPE,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            if sock.exists() or server.poll() is not None:
-                break
-            time.sleep(.1)
-        assert sock.exists() and server.poll() is None, "隔离控制端点启动失败"
+        def start():
+            nonlocal server
+            server = subprocess.Popen([cli, "app-server", "--listen", "unix://"],
+                                      env=env, cwd=home, stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(100):
+                if sock.exists() or server.poll() is not None:
+                    break
+                time.sleep(.1)
+            assert sock.exists() and server.poll() is None, "隔离控制端点启动失败"
+        start()
         env.update(JMUX_TEST_CODEX_SOCKET=str(sock), JMUX_CLI_PATH=str(cli.parent))
         if not trusted:
             # 新版启动时重设控制目录 ACL。在临时端点就绪后增加校验器未接受的
@@ -126,8 +133,20 @@ stream_max_retries = 0
             assert len(files) == 1, "没有可核对的外部线程"
             env["JMUX_TEST_CODEX_THREAD"] = str(uuid.UUID(files[0].stem[-36:]))
             print("外部 CLI 已创建线程", flush=True)
+            if restart:
+                terminal.terminate()
+                terminal.wait(timeout=10)
+                terminal = None
+                server.terminate()
+                server.wait(timeout=10)
+                server.stdin.close()
+                server = None
+                start()
+                env["JMUX_TEST_STORED"] = "1"
+        env["JMUX_WORKSPACE_HOME"] = str(home)
+        env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
-                        "codex::windows_control::isolated_control", "--nocapture"],
+                        case, "--nocapture"],
                        env=env, cwd=home, check=True, timeout=75)
     finally:
         if terminal is not None:

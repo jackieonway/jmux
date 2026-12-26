@@ -80,20 +80,54 @@ fn mirror_read() -> bool {
     }
 }
 
+fn can_read_tasks(state: &AppState, user: i64) -> bool {
+    #[cfg(windows)]
+    {
+        state
+            .db
+            .get_first_user()
+            .is_some_and(|owner| owner.id == user)
+            && crate::workspace::windows::workspaces().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, user);
+        cfg!(target_os = "linux")
+    }
+}
+
+fn task_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/jmux/codex-tasks"
+            | "/api/jmux/codex-tasks/catalog"
+            | "/api/jmux/codex-tasks/{id}"
+            | "/api/jmux/codex-tasks/{id}/history"
+            | "/api/jmux/codex-tasks/{id}/release"
+    )
+}
+
 pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(r) = auth::require_auth(&state, &headers) {
-        return r;
-    }
+    let session = match auth::require_auth(&state, &headers) {
+        Ok(session) => session,
+        Err(r) => return r,
+    };
     let linux = cfg!(target_os = "linux");
-    let transport = state.codex.control_status().await;
+    let read = can_read_tasks(&state, session.user.id);
+    let transport = if read {
+        state.codex.control_status().await
+    } else {
+        "disabled"
+    };
     if let Err(r) = auth::require_auth(&state, &headers) {
         return r;
     }
-    let control = linux && transport == "ready";
+    let control = read && transport == "ready";
     let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), linux);
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
-        "contractVersion":1,"taskRead":linux,"codexControl":control,
+        "contractVersion":1,"taskRead":read,"codexControl":control,
+        "taskTerminal":linux,"taskModels":linux,"taskGoal":linux,"taskArchive":linux,
         "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
@@ -158,9 +192,19 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
     if cfg!(windows) {
         if let Some(route) = req.extensions().get::<MatchedPath>() {
             let path = route.as_str();
-            if (path.starts_with("/api/jmux/")
-                || path.starts_with("/api/providers/")
-                || path.starts_with("/api/settings/"))
+            let task_allowed = if task_route(path) {
+                let session = match auth::require_auth(&state, req.headers()) {
+                    Ok(session) => session,
+                    Err(r) => return r,
+                };
+                can_read_tasks(&state, session.user.id)
+            } else {
+                false
+            };
+            if !task_allowed
+                && (path.starts_with("/api/jmux/")
+                    || path.starts_with("/api/providers/")
+                    || path.starts_with("/api/settings/"))
                 && !(mirror_read()
                     && matches!(
                         path,

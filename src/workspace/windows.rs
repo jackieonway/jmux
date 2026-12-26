@@ -157,6 +157,10 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
     if !path.starts_with(root) {
         return None;
     }
+    open_checked(root, path, None)
+}
+
+fn open_checked(root: &Path, path: PathBuf, expected_root: Option<&str>) -> Option<Directory> {
     let mut pins = vec![];
     let mut id = Sha256::new();
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -171,6 +175,11 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
         // 嵌套根指向同一目录时，选择凭据仍绑定当次授权的根。
         if part == root {
             id.update(b"\0JMux workspace root\0");
+            if expected_root
+                .is_some_and(|expected| format!("{:x}", id.clone().finalize()) != expected)
+            {
+                return None;
+            }
         }
     }
     Some(Directory {
@@ -251,6 +260,19 @@ pub fn workspaces() -> Option<&'static Roots> {
             )
         })
         .as_ref()
+}
+
+/// 外部 Codex 线程仅提供绝对 cwd；从已授权根中选择最具体的匹配。
+/// 持有根和项目祖先句柄，不能在校验与使用之间将其替换为联接。
+pub fn open_thread(cwd: &str) -> Option<Directory> {
+    let roots = workspaces()?;
+    let path = local(cwd)?;
+    let root = roots
+        .0
+        .iter()
+        .filter(|root| path.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count())?;
+    open_checked(&root.path, path, Some(&root.id))
 }
 
 pub fn configured() -> Option<PathBuf> {

@@ -97,8 +97,8 @@ await run(
     await page.waitForTimeout(180);
     assert(Math.abs(a - (await y("[data-entry=m10]"))) < 2);
     assert((await page.locator("details pre").innerText()).length <= 257);
-    const toggle = page.locator("header button").last();
-    await toggle.click();
+    const modes = page.getByRole("group", { name: "会话视图" });
+    await modes.getByRole("button", { name: "终端" }).click();
     await page.locator(".xterm").waitFor();
     await page.getByText("已连接", { exact: false }).first().waitFor();
     await page.locator(".xterm-helper-textarea").focus();
@@ -118,7 +118,7 @@ await run(
       ["init"],
     );
     assert.equal(frames[0].mode, "typed-attach");
-    await toggle.click();
+    await modes.getByRole("button", { name: "对话" }).click();
     await list.waitFor();
     assert(Math.abs(a - (await y("[data-entry=m10]"))) < 2);
     rows.push(text("new", "新消息"));

@@ -18,7 +18,8 @@ function useTerminals(dedicated: boolean, enabled: boolean) {
   return { result, retry: () => retry(n => n + 1) };
 }
 
-export function TerminalChoices({ mirrorRead, owned, t, go, close }: {
+export function TerminalChoices({ canCreate, mirrorRead, owned, t, go, close }: {
+  canCreate: boolean;
   mirrorRead: boolean;
   owned: boolean;
   t: Translate;
@@ -37,7 +38,7 @@ export function TerminalChoices({ mirrorRead, owned, t, go, close }: {
     <div className="terminal-choices">
       <h2>{title}</h2>
       <p className="sub">{t("专用终端可连接并输入，镜像仅供查看。", "Dedicated terminals allow input. Mirrors are read-only.")}</p>
-      {owned && <button className="primary" onClick={() => go("new/codex-terminal")}>
+      {owned && <button disabled={!canCreate} className="primary" onClick={() => go("new/codex-terminal")}>
         <Icon name="plus" size={16} />{t("新建独立 Codex 终端", "New standalone Codex terminal")}
       </button>}
       {mirrors.result === null && <button onClick={mirrors.retry}>{t("镜像加载失败 · 重试", "Mirror discovery failed · Retry")}</button>}

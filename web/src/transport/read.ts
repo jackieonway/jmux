@@ -8,6 +8,10 @@ export type Server = {
   capabilities: {
     contractVersion?: number;
     taskRead?: boolean;
+    taskTerminal?: boolean;
+    taskModels?: boolean;
+    taskGoal?: boolean;
+    taskArchive?: boolean;
     codexControl?: boolean;
     fileRead?: boolean;
     quota?: boolean;
@@ -32,6 +36,10 @@ export function normalizeServer(server: Server): Server {
   const enabled = (v?: boolean) => v === true || (v === undefined && legacy);
   return {...server, capabilities: {...c,
     taskRead: enabled(c.taskRead),
+    taskTerminal: enabled(c.taskTerminal),
+    taskModels: enabled(c.taskModels),
+    taskGoal: enabled(c.taskGoal),
+    taskArchive: enabled(c.taskArchive),
     taskWrite: enabled(c.taskRead) && c.taskWrite === true,
     codexControl: enabled(c.codexControl),
     fileRead: enabled(c.fileRead),
@@ -57,8 +65,9 @@ export function hasTerminal(server: Server, cli: string) {
   return provider.available === true && provider.kinds?.includes("terminal");
 }
 
-export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
+export async function read<T>(path: string, signal: AbortSignal, headers?: HeadersInit): Promise<T> {
   const response = await fetch(path, {
+    headers,
     cache: "no-store",
     signal,
     redirect: "error",

@@ -147,6 +147,7 @@ impl CodexTasks {
         }
     }
 
+    #[cfg(not(windows))]
     pub async fn detail(&self, id: &str) -> Result<Value, AppError> {
         validate_thread_id(id)?;
         let value = self
@@ -275,6 +276,9 @@ fn map_rpc_error(error: &Value) -> AppError {
         .and_then(|v| v.as_str())
         .unwrap_or("Codex request failed.");
     let lower = message.to_ascii_lowercase();
+    // Windows 控制端错误可能包含未授权路径。分类仍使用原始信息。
+    #[cfg(windows)]
+    let message = "Codex request failed.";
     if lower.contains("unmaterialized") || lower.contains("not materialized") {
         AppError::new(409, "UNMATERIALIZED", "No stored turns yet.")
     } else if lower.contains("unsupported") || code == -32601 {
