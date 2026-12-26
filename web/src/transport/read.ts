@@ -43,6 +43,14 @@ export function normalizeServer(server: Server): Server {
   }};
 }
 
+// CLI presence is required only for launching an independent terminal.
+// An existing control server may support tasks even without a CLI on PATH.
+export function canStartTask(server: Server) {
+  const c = server.capabilities;
+  return c.taskRead === true && c.taskWrite === true && c.codexControl === true
+    && (c.contractVersion === undefined || server.providers?.codex?.kinds?.includes("codex") === true);
+}
+
 export function hasTerminal(server: Server, cli: string) {
   const provider = server.providers?.[cli];
   if (!provider) return server.capabilities.contractVersion === undefined && server.platform !== "windows";

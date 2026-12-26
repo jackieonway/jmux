@@ -87,7 +87,7 @@ Windows x64 单实例与 Linux、WSL2 的功能及手机界面对齐。编号 P�
 | P15 | 恢复通知偏好和完成推送 | NOT_STARTED | P05、P08 | - | 完成监听、偏好接口与推送生命周期测试 |
 | P16 | 隔离 Windows 终端宿主 | COMPLETED | P01 | cbe1511 | 同一 exe 内部代理入口、IPC 适配及原生进程树测试 |
 | P17 | 服务重启接回与安装回退 | NOT_STARTED | P07、P09、P16 | - | 恢复流程、安装回退兼容测试及更新后的退出提示 |
-| P18 | 明确接入只读镜像 | COMPLETED | P08、P16 | - | Windows 明确接入路径、只读适配、列表与授权测试 |
+| P18 | 明确接入只读镜像 | COMPLETED | P08、P16 | 0509571 | Windows 明确接入路径、只读适配、列表与授权测试 |
 | P19 | 统一独立 Codex 卡片自动连接 | COMPLETED | P01 | 57c0e20 | 统一入口与三端浏览器回归 |
 | P20 | 建立逐页与逐操作对照回归 | NOT_STARTED | P06、P11、P12、P14、P15、P17、P18、P19 | - | 可重复运行的自动化矩阵、脱敏对照索引及差异清单 |
 | P21 | 验收同一候选四环境实机矩阵 | NOT_STARTED | P20 | - | 拟交付 `docs/validation/windows-parity.md`，含矩阵、失败复现及回退证据 |
@@ -133,6 +133,8 @@ COMPLETED
 从首版已验证部分起步，先核对实际源码和候选摘要。
 
 2026-12-26 · 首版重建 Web 修订为 6a3f1e56…，摘要一致。Node 24.22.1 下 npm ci、npm run build、node web/tests/{capabilities,windows-terminal,launch-projects}.mjs 分别通过（能力 6 组）。WSL2 Rust 1.99.1 fmt、严格 clippy、cargo test --locked --bin jmux 61/61。Win11 26300 普通用户 MSVC 1.97.0 从隔离副本运行 cargo test --offline --locked --bin jmux windows_contract，再原生控制台逐个运行 windows_contract、stale_build_cannot_save_preferences、windows_shell_test 退出均为 0，覆盖接口关闭、旧资源、旧启动、撤销和独占。原生 18 条既有编译告警，Vite 大块告警。
+
+P01 补充回归：WSL2 在没有可见 Codex CLI 但有同用户控制端点时，任务创建曾误用独立终端准入判断。改为校验提供方 codex 类型、读写和控制通道。7 组 capabilities.mjs 及隔离回环环境 JMUX_LAUNCH_TEST=1 node web/tests/gate.cjs --shared 通过，覆盖空任务、中文、技能、引用和目标。
 
 ### P02 · 支持显式多工作区
 
@@ -1001,3 +1003,4 @@ PENDING
 | v0.9 | 2026-12-26 | P08 COMPLETED，claudeHistory 需可靠绑定，归档复用 app_config 快照，不保存对话正文，无新配置与迁移。 |
 | v0.10 | 2026-12-26 | P09 COMPLETED，Claude 聊天需终端授权与有效转录，新增识别官方 npm 原生入口和 Windows 独立版路径。无数据迁移，目标标记不跨会话。 |
 | v0.11 | 2026-12-26 | P18 COMPLETED，Q5 本机 mirror start/list/remove，JMUX_MIRROR_READ=1 显式开启，默认关闭。app_config 仅登记元数据，无新增表。回退先撤销。 |
+| v0.11 | 2026-12-26 | 补测 P01 的仅控制服务场景，修复任务入口误禁用。 |

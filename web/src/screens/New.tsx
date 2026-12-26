@@ -1,4 +1,4 @@
-import { hasTerminal } from "../transport/read";
+import { canStartTask, hasTerminal } from "../transport/read";
 import { Suggestions } from "../features/Suggestions";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
@@ -27,7 +27,9 @@ export function NewSession({
 }) {
   const windows = server.platform === "windows";
   const terminalOnly = terminalCwd !== undefined;
-  const available = (cli:string) => hasTerminal(server, cli);
+  const taskMode = !terminalOnly && !!server.capabilities.taskWrite;
+  const available = (cli:string) => cli === "codex" && taskMode
+    ? canStartTask(server) : hasTerminal(server, cli);
   const { claudeChat, taskRead, codexControl, fileRead } = server.capabilities;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
@@ -47,7 +49,7 @@ export function NewSession({
     effort: "",
     prompt: "",
   });
-  const task = taskRead && form.cli === "codex" && !terminalOnly && !!server.capabilities.taskWrite;
+  const task = taskMode && form.cli === "codex";
   const [launchError,setLaunchError] = useState("");
   const [cursor,setCursor] = useState(0);
   const promptInput = useRef<HTMLTextAreaElement>(null);
@@ -241,7 +243,7 @@ export function NewSession({
                     <Icon name={cli === "claude" ? "terminal" : "code"} />
                   </span>
                   <strong>{cli === "claude" ? "Claude" : "Codex"}</strong>
-                  <small>{!available(cli) ? t("未安装","Unavailable") : cli === "claude" ? "Anthropic" : "OpenAI"}</small>
+                  <small>{!available(cli) ? t(cli === "codex" && taskMode ? "任务服务不可用" : "未安装","Unavailable") : cli === "claude" ? "Anthropic" : "OpenAI"}</small>
                 </button>
               ))}
             </div>
