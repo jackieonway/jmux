@@ -81,6 +81,8 @@ export function Settings({
     revoke = menu.panel === "revoke",
     logout = menu.panel === "logout";
   const enabled = capture === "on";
+  const moved = capture === "moved";
+  const windows = server.platform === "windows";
   async function write(path: string, method: string, patch: object = {}) {
     if (writing.current || (!can && method === "PUT")) return;
     writing.current = true;
@@ -96,6 +98,10 @@ export function Settings({
       });
       if (r.status === 401) {
         window.dispatchEvent(new Event("jmux:revoked"));
+        return;
+      }
+      if (path === quota && r.status === 409 && (await r.json()).code === "CLAUDE_STATUSLINE_CHANGED") {
+        setCapture("custom");
         return;
       }
       if (!r.ok) throw Error();
@@ -115,12 +121,12 @@ export function Settings({
     }
   }
   function confirm() {
-    if (busy) return;
+    if (busy || writing.current) return;
     menu.back();
     if (logout) void write("/api/auth/logout", "POST");
     else if (revoke && row)
       void write(devices + "/" + encodeURIComponent(row.id), "DELETE");
-    else if (consent && ["on", "off"].includes(capture || ""))
+    else if (consent && ["on", "off", "moved"].includes(capture || ""))
       void write(quota, "PUT", { enabled: !enabled });
   }
   return (
@@ -157,10 +163,13 @@ export function Settings({
       {server.capabilities.quota && <section className="card settings-capture">
         <div className="settings-capture-copy">
           <h2>Claude · {t("配额采集", "Quota capture")}</h2>
-          <small>{!can ? t("偏好只读", "Preferences read-only") : capture === "off" ? t("未启用 · 不采集配额", "Off · no quota capture") : enabled ? t("已启用 · 在状态页显示额度", "On · quotas shown in Status") : t("采集状态未知", "Capture status unknown")}</small>
+          <small>{!can ? t("偏好只读", "Preferences read-only")
+            : capture === "custom" ? t("已有自定义状态栏，已保留。请先手动确认 Claude 的 statusLine 设置后再刷新。", "Custom status line preserved. Review Claude statusLine manually before refreshing.")
+            : moved ? t("程序位置已变，需确认更新采集路径。","Program moved. Confirm the new capture path.")
+            : capture === "off" ? t("未启用 · 不采集配额", "Off · no quota capture") : enabled ? t("已启用 · 在状态页显示额度", "On · quotas shown in Status") : t("采集状态未知", "Capture status unknown")}</small>
         </div>
-        {(capture === "off" || enabled) && <button type="button" className="capture-compact" disabled={busy || !can} onClick={() => menu.open("capture")}>
-          {enabled ? t("停用采集", "Disable capture") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
+        {(capture === "off" || enabled || moved) && <button type="button" className="capture-compact" disabled={busy || !can} onClick={() => menu.open("capture")}>
+          {enabled ? t("停用采集", "Disable capture") : moved ? t("修复采集路径","Update path") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
         </button>}
       </section>}
       <h2 className="settings-section-title">{t("安全与支持", "Security and support")}</h2>
@@ -205,6 +214,7 @@ export function Settings({
                       "停止采集并尝试恢复先前的状态栏。",
                       "Stop capture and try restoring the prior status line.",
                     )
+                  : windows ? t("确认将本机 JMux 设为 Claude 状态栏命令，仅在本机保存配额和重置时间？已有自定义命令会保留。","Use local JMux to record only quota and reset times from Claude? Custom status lines are preserved.")
                   : t(
                       "将修改主机 Claude 状态栏配置，运行本地脚本保存用量和重置时间，替换现有状态栏。是否同意？",
                       "Replace the host Claude status line with a local script recording usage and reset times?",
@@ -232,7 +242,7 @@ export function Settings({
               disabled={
                 busy ||
                 (revoke && !row) ||
-                (consent && (!can || !["on", "off"].includes(capture || "")))
+                (consent && (!can || !["on", "off", "moved"].includes(capture || "")))
               }
               onClick={confirm}
             >

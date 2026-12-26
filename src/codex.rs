@@ -279,6 +279,23 @@ fn map_rpc_error(error: &Value) -> AppError {
     // Windows 控制端错误可能包含未授权路径。分类仍使用原始信息。
     #[cfg(windows)]
     let message = "Codex request failed.";
+    #[cfg(windows)]
+    if matches!(code, 401 | 403)
+        || [
+            "login",
+            "sign in",
+            "not authenticated",
+            "authentication required",
+            "unauthorized",
+            "forbidden",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        || lower.starts_with("401 ")
+        || lower.starts_with("403 ")
+    {
+        return AppError::new(502, "CODEX_UNAUTHORIZED", message);
+    }
     if lower.contains("unmaterialized") || lower.contains("not materialized") {
         AppError::new(409, "UNMATERIALIZED", "No stored turns yet.")
     } else if lower.contains("unsupported") || code == -32601 {
@@ -296,3 +313,11 @@ fn map_rpc_error(error: &Value) -> AppError {
 
 #[cfg(all(unix, test))]
 mod fixture;
+
+#[cfg(all(test, windows))]
+#[test]
+fn redacted_quota_error() {
+    let err = map_rpc_error(&json!({"message":"Authentication required: private"}));
+    assert_eq!(err.code.as_deref(), Some("CODEX_UNAUTHORIZED"));
+    assert!(!err.message.contains("private"));
+}

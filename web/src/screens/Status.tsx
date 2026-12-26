@@ -157,7 +157,10 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
     if (q?.state !== "ok" || !Array.isArray(q.windows) || !q.windows.length)
       return (
         <article key={key} className="card">
-          {name} · {q?.state === "disabled" ? t("未启用", "Disabled") : unknown}
+          {name} · {q?.state === "disabled" ? t("未启用", "Disabled")
+            : q?.state === "unauthorized" ? t("未获授权", "Not authorized")
+            : q?.state === "unsupported" ? t("未提供配额", "Quota unavailable")
+            : q?.state === "unreadable" ? t("来源异常", "Source error") : unknown}
         </article>
       );
     return (

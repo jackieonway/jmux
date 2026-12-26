@@ -19,6 +19,8 @@ Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex a
 
 Windows 只读镜像默认关闭。需要时在私有 `jmux.env` 设置 `JMUX_MIRROR_READ=1`，按原有终端退出规则重新启动服务，再通过本机 `jmux mirror start codex` 或 `jmux mirror start claude` 明确启动共享来源。用 `jmux mirror list` 查询标识，`jmux mirror remove <UUID>` 只撤销共享。详见[本地接入、权限和回退](validation/windows-mirrors.md)。
 
+Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态栏时保留原配置。更换配置目录、卸载或回退前，先在设置页停用采集，再检查状态栏。程序路径变化时需重新确认。详见[采集设置验证](validation/windows-quota.md)。
+
 ### Windows 单实例验证步骤
 
 从原生控制台运行，保留标准输入、输出与错误流。勿将配置、二维码或配对码放入日志。先使用普通账号、空数据目录、非敏感项目和隔离代理。下例域名需替换为已配置 HTTPS 的实际测试域名。

@@ -1,6 +1,6 @@
 //! 只读的 Windows 主机采样，不读取 CLI 历史、代理密钥或终端内容。
 use super::status_metrics::{terminals, Interfaces, NetworkSampler};
-use crate::{auth, errors::AppError, state::AppState};
+use crate::{auth, capabilities::quota_access, errors::AppError, state::AppState, windows_quota};
 use axum::{
     extract::State,
     http::HeaderMap,
@@ -120,28 +120,95 @@ pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMa
         Err(resp) => return resp,
     };
     let host = state.clone();
-    let Ok((system, capacity)) = tokio::task::spawn_blocking(move || {
+    let authorized = quota_access(&state, session.user.id);
+    let sampling = tokio::task::spawn_blocking(move || {
         (
             sample(&host.network),
             terminals(Some(host.terminals.occupied(session.user.id))),
+            authorized.then(windows_quota::claude),
         )
-    })
-    .await
-    else {
+    });
+    let (snapshot, codex) = tokio::join!(sampling, async {
+        if authorized {
+            Some(windows_quota::codex(&state.codex).await)
+        } else {
+            None
+        }
+    });
+    let Ok((system, capacity, claude)) = snapshot else {
         return AppError::new(503, "STATUS_UNAVAILABLE", "无法读取主机状态").into_response();
     };
     if auth::require_auth(&state, &headers).is_err() {
         return AppError::bare(401, "设备登录已失效").into_response();
     }
-    Json(json!({"system":system,"generatedAt":crate::util::now_ms(),
-        "terminals":capacity}))
-    .into_response()
+    let mut result =
+        json!({"system":system,"generatedAt":crate::util::now_ms(),"terminals":capacity});
+    if let (Some(claude), Some(codex)) = (claude, codex) {
+        result["quotas"] = json!({"claude":claude,"codex":codex});
+    }
+    Json(result).into_response()
 }
 
-pub async fn claude_quota() -> Response {
-    AppError::new(403, "CONTROL_DISABLED", "当前平台不支持额度采集").into_response()
+pub async fn claude_quota(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match auth::require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !quota_access(&state, session.user.id) {
+        return AppError::bare(403, "未获授权").into_response();
+    }
+    let Ok(quota) = tokio::task::spawn_blocking(windows_quota::claude).await else {
+        return AppError::bare(503, "采集状态未知").into_response();
+    };
+    if let Err(r) = auth::require_auth(&state, &headers) {
+        return r;
+    }
+    Json(json!({"claude":quota})).into_response()
 }
-pub use claude_quota as update_claude_quota;
+
+pub async fn update_claude_quota(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let session = match auth::require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !quota_access(&state, session.user.id) {
+        return AppError::bare(403, "未获授权").into_response();
+    }
+    let body = match super::parse_json_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
+    let Some(enable) = body["enabled"].as_bool() else {
+        return AppError::bare(400, "采集开关必须是布尔值").into_response();
+    };
+    let host = state.clone();
+    let result = state
+        .launches
+        .run(&session.user.id.to_string(), "quota", &body, async {
+            tokio::task::spawn_blocking(move || {
+                let _guard = host.connections.admission.read().unwrap();
+                if !crate::capabilities::Capability::Preferences.enabled()
+                    || auth::require_auth(&host, &headers).is_err()
+                    || !quota_access(&host, session.user.id)
+                {
+                    return Err(AppError::bare(403, "未获授权"));
+                }
+                windows_quota::change(enable)?;
+                Ok(json!({"claude":windows_quota::claude()}))
+            })
+            .await
+            .map_err(|_| AppError::bare(503, "采集状态未知"))?
+        })
+        .await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
 
 #[test]
 #[ignore = "需要工作中的 Windows 物理网卡"]

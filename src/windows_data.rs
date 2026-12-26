@@ -439,3 +439,12 @@ pub(crate) fn verify_private_control(file: &fs::File) -> io::Result<()> {
 pub(crate) fn test_current_sid() -> io::Result<String> {
     User::current()?.sid_text()
 }
+
+/// 仅用于配额采集的固定目录及已固定父目录的设置文件。
+pub(crate) fn verify_quota_path(path: &Path, create_dir: bool) -> io::Result<()> {
+    let user = User::current()?;
+    if create_dir && !path.try_exists()? {
+        user.create(path)?
+    }
+    user.verify(path)
+}

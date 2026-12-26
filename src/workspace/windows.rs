@@ -58,10 +58,13 @@ fn local_path(input: &str, private_config: bool) -> Option<PathBuf> {
 }
 
 fn pin(path: &Path, identity: &mut Sha256) -> Option<File> {
+    pin_shared(path, identity, FILE_SHARE_READ)
+}
+fn pin_shared(path: &Path, identity: &mut Sha256, share: u32) -> Option<File> {
     let file = OpenOptions::new()
         .read(true)
         .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
@@ -114,6 +117,20 @@ fn identify(file: &File, path: &Path, identity: &mut Sha256, directory: bool) ->
     Some(())
 }
 
+/// 配额采集只接受私有固定盘路径，父目录由返回值持续固定。
+pub(crate) fn quota_path(dir: &Path) -> Option<PathBuf> {
+    local_path(dir.to_str()?, true)
+}
+pub(crate) fn quota_folder(dir: &Path) -> Option<Directory> {
+    let dir = quota_path(dir)?;
+    open_shared(&dir, dir.clone(), None, FILE_SHARE_READ | FILE_SHARE_WRITE)
+}
+
+pub(crate) fn quota_file(file: &File, path: &Path) -> bool {
+    identify(file, path, &mut Sha256::new(), false).is_some()
+        && crate::windows_data::owns_file(file)
+}
+
 /// 只允许按固定布局打开本机 CLI 的确切 UUID。绝不扫描相邻项目或导入私人历史。
 pub fn claude_transcript(cwd: &str, session: uuid::Uuid) -> Option<(File, String)> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -161,6 +178,14 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
 }
 
 fn open_checked(root: &Path, path: PathBuf, expected_root: Option<&str>) -> Option<Directory> {
+    open_shared(root, path, expected_root, FILE_SHARE_READ)
+}
+fn open_shared(
+    root: &Path,
+    path: PathBuf,
+    expected_root: Option<&str>,
+    share: u32,
+) -> Option<Directory> {
     let mut pins = vec![];
     let mut id = Sha256::new();
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -171,7 +196,12 @@ fn open_checked(root: &Path, path: PathBuf, expected_root: Option<&str>) -> Opti
                 return None;
             }
         }
-        pins.push(pin(part, &mut id)?);
+        // 替换配置文件需要父目录共享写入，所有祖先和目标目录都禁止共享删除。
+        pins.push(pin_shared(
+            part,
+            &mut id,
+            if part == path { share } else { FILE_SHARE_READ },
+        )?);
         // 嵌套根指向同一目录时，选择凭据仍绑定当次授权的根。
         if part == root {
             id.update(b"\0JMux workspace root\0");

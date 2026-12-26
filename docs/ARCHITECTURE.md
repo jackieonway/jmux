@@ -20,6 +20,8 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
+Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
+
 ### Windows 专用终端
 
 服务进程持有每个会话的 ConPTY 和独立 Job。创建进程时即纳入 Job，关闭最后一个 Job 句柄会回收整棵进程树。会话表按用户与 UUID 隔离，创建中和活跃终端合计每账号最多 16 个。每次连接独占一个会话，断开只释放连接。后台持续排空输出，保留最近 224 KiB 字节，重连从同一缓冲区继续读取。Windows 不在 SQLite 重建活跃终端，服务退出后无法恢复原进程。Linux 仍由原有 PTY 代理管理。

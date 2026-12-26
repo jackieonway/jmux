@@ -113,6 +113,15 @@ fn task_route(path: &str) -> bool {
     )
 }
 
+pub(crate) fn quota_access(state: &AppState, user: i64) -> bool {
+    cfg!(target_os = "linux")
+        || (cfg!(windows)
+            && state
+                .db
+                .get_first_user()
+                .is_some_and(|owner| owner.id == user))
+}
+
 pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let session = match auth::require_auth(&state, &headers) {
         Ok(session) => session,
@@ -134,7 +143,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,
         "taskTerminal":linux,"taskModels":read,"taskGoal":linux,"taskArchive":linux,
-        "fileRead":linux,"notifications":linux,"quota":linux,"mirrorRead":mirror_read(),
+        "fileRead":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":Approval.enabled(),"terminalWrite":Terminal.enabled(),
@@ -229,6 +238,7 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                     path,
                     "/api/jmux/capabilities"
                         | "/api/jmux/status"
+                        | "/api/jmux/status/claude-quota"
                         | "/api/jmux/diagnostics"
                         | "/api/jmux/claude/models"
                         | "/api/providers/fs/dir-suggestions"

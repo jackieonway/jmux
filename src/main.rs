@@ -39,6 +39,8 @@ mod windows_data;
 #[cfg(windows)]
 mod windows_mirror;
 #[cfg(windows)]
+mod windows_quota;
+#[cfg(windows)]
 mod windows_sessions;
 mod workspace;
 mod ws;
@@ -62,6 +64,14 @@ use util::json_response;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|s| s == "--claude-quota") {
+        // 状态栏仅处理本次 stdin，不加载服务环境或凭据。
+        if windows_quota::capture(&args).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|s| s == "--pty-agent") {
         if dedicated::broker(&args).is_err() {
@@ -825,6 +835,21 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_contract() {
+        if std::env::var_os("JMUX_TEST_WINDOWS_CONTRACT").is_none() {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::windows_contract"])
+                .env("JMUX_TEST_WINDOWS_CONTRACT", "1")
+                .env("JMUX_DATA_DIR", &root)
+                .env("CLAUDE_CONFIG_DIR", &root)
+                .env("CODEX_HOME", &root)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(result.success());
+            return;
+        }
         let (state, dir) = test_state();
         let token = auth::generate_token(&state, &state.db.ensure_owner_user(), None);
         let app = build_router(state);
@@ -834,7 +859,7 @@ mod tests {
             ("GET", "/api/providers/dedicated", 200),
             ("GET", "/api/jmux/codex-tasks", 403),
             ("GET", "/api/jmux/sessions", 403),
-            ("GET", "/api/jmux/status/claude-quota", 403),
+            ("GET", "/api/jmux/status/claude-quota", 200),
             ("GET", "/api/providers/dedicated/test/history", 403),
             ("POST", "/api/providers/dedicated/test/files", 403),
             ("POST", "/api/providers/dedicated/test/goal", 403),
@@ -850,6 +875,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
             if path.ends_with("capabilities") {
                 assert_eq!(v["platform"], "windows");
+                assert_eq!(v["capabilities"]["quota"], true);
                 assert_eq!(v["codexTransport"], "disabled");
                 for flag in [
                     "taskRead",
@@ -858,7 +884,6 @@ mod tests {
                     "taskGoal",
                     "taskArchive",
                     "mirrorRead",
-                    "quota",
                     "notifications",
                     "fileRead",
                     "codexControl",
@@ -875,7 +900,10 @@ mod tests {
                 assert_eq!(v["system"]["environment"], "Windows x64");
                 assert!(v["system"]["memory"]["totalBytes"].as_u64().unwrap() > 0);
                 assert_eq!(v["terminals"]["limit"], 16);
-                assert!(v.get("quotas").is_none());
+                assert_eq!(v["quotas"]["codex"]["state"], "disabled");
+                assert!(v["quotas"]["claude"]["capture"].is_string());
+            } else if path.ends_with("/claude-quota") {
+                assert!(v["claude"]["capture"].is_string());
             } else if expected == 403 {
                 assert_eq!(v["code"], "CONTROL_DISABLED")
             } else {
