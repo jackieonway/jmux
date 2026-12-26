@@ -114,7 +114,8 @@ mod event_stream {
 
         pub(super) async fn turn(&mut self, view: &Value, id: &Value, end: &str) {
             let mut revision = view["revision"].as_u64().unwrap();
-            let mut started = false;
+            // 订阅前已开始的轮次由快照确认，不应再收到一次 started。
+            let mut started = id.is_string() && view["activeTurnId"] == *id;
             loop {
                 let msg = self.read().await;
                 assert_eq!(msg["threadId"], view["id"]);
@@ -122,6 +123,7 @@ mod event_stream {
                 assert_eq!(msg["revision"], revision);
                 if msg["kind"] == "task.turn.started" {
                     assert_eq!(msg["turnId"], *id);
+                    assert!(!started);
                     started = true;
                 }
                 if msg["kind"] == end {
@@ -182,7 +184,9 @@ async fn write_contract() {
         client.socket_path,
         PathBuf::from(env::var_os("JMUX_TEST_CODEX_SOCKET").unwrap())
     );
-    assert!(env::var_os("JMUX_TEST_STORED").is_some());
+    let mode = env::var("JMUX_TEST_LIVE_TUI").ok();
+    let live_tui = mode.is_some();
+    assert_ne!(live_tui, env::var_os("JMUX_TEST_STORED").is_some());
     let root = crate::config::workspace_home();
     let directory = crate::workspace::windows::page(&root, "~", 0, false, "").unwrap();
     let owner = state.db.ensure_owner_user();
@@ -212,16 +216,24 @@ async fn write_contract() {
             .header("x-jmux-assets", crate::asset_revision())
             .header("x-jmux-protocol", "2")
             .body(if body.is_null() {
-                Body::empty()
+                String::new()
             } else {
-                Body::from(body.to_string())
+                body.to_string()
             })
             .unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
         let endpoint = path.to_owned();
         async move {
-            let response = app.oneshot(req).await.unwrap();
+            // 加入时控制端可能正在补发审批。仅快照 GET 可以像手机端一样重新同步。
+            let retry = (live_tui && req.method() == "GET" && expected == 200).then(|| req.clone());
+            let mut response = app.clone().oneshot(req.map(Body::from)).await.unwrap();
+            if response.status().as_u16() == 409 {
+                if let Some(get) = retry {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    response = app.oneshot(get.map(Body::from)).await.unwrap();
+                }
+            }
             let status = response.status();
             let data = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let value = serde_json::from_slice::<Value>(&data).unwrap_or_default();
@@ -240,12 +252,93 @@ async fn write_contract() {
     let base = "/api/jmux/codex-tasks";
     let saved = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
     let saved_path = format!("{base}/{saved}");
+    // 先独立核实电脑已在等待。此时 JMux 尚未订阅线程。
+    let pending = match mode.as_deref() {
+        Some("approval") => Some("waitingOnApproval"),
+        Some("questions") => Some("waitingOnUserInput"),
+        _ => None,
+    };
+    if let Some(flag) = pending {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let before = client
+                    .rpc("thread/read", json!({"threadId":saved}))
+                    .await
+                    .unwrap();
+                if before["thread"]["status"]["activeFlags"] == json!([flag]) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        })
+        .await
+        .expect("电脑端未进入等待状态");
+    }
     let snapshot = api(&saved_path, Value::Null, 200).await;
-    assert_eq!(snapshot["status"], "notLoaded");
     let write = |v: &Value, text: &str| {
         json!({"operationId":operation(),"attachment":v["attachment"],
         "expectedTurnId":v["activeTurnId"],"lastStoredTurnId":v["lastStoredTurnId"],"text":text})
     };
+    if live_tui {
+        let active = wait_for(client, &saved, "inProgress", 1).await;
+        assert_eq!(snapshot["status"], "active");
+        assert_ne!(snapshot["externalRunning"], true);
+        assert_eq!(snapshot["activeTurnId"], active["id"]);
+        assert_eq!(snapshot["lastStoredTurnId"], active["id"]);
+        if let Some(flag) = pending {
+            assert_eq!(snapshot["activeFlags"], json!([flag]));
+            let prompt = &snapshot["prompts"][0];
+            assert_eq!(prompt["kind"], mode.as_deref().unwrap());
+            let path = format!("{saved_path}/prompts/{}", prompt["token"].as_str().unwrap());
+            let mut answer = write(&snapshot, "");
+            let end = if prompt["kind"] == "questions" {
+                answer["answer"] = json!({"color":"Blue"});
+                "completed"
+            } else {
+                assert!(prompt["choices"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("cancel")));
+                answer["answer"] = json!("cancel");
+                "interrupted"
+            };
+            api(&path, answer.clone(), 204).await;
+            assert_eq!(wait_for(client, &saved, end, 1).await["id"], active["id"]);
+            answer["operationId"] = json!(operation());
+            api(&path, answer, 409).await;
+            println!("已接续 {flag}，原轮次 {end}，重复响应被拒绝");
+            drop((router, state));
+            fs::remove_dir_all(db).unwrap();
+            return;
+        }
+        let mut stream = event_stream::Stream::open(&router, &token, &state.boot_id).await;
+        stream.subscribe(&snapshot, false).await;
+        let path = format!("{saved_path}/messages");
+        let interrupt = format!("{saved_path}/interrupt");
+        let mut wrong = write(&snapshot, "wrong-turn");
+        wrong["expectedTurnId"] = json!(operation());
+        api(&path, wrong.clone(), 409).await;
+        wrong["operationId"] = json!(operation());
+        api(&interrupt, wrong, 409).await;
+        api(&path, write(&snapshot, "fixture-mobile-steer"), 204).await;
+        let same = wait_for(client, &saved, "inProgress", 1).await;
+        assert_eq!(same["id"], active["id"]);
+        api(&interrupt, write(&snapshot, ""), 204).await;
+        let stopped = wait_for(client, &saved, "interrupted", 1).await;
+        assert_eq!(stopped["id"], active["id"]);
+        stream
+            .turn(&snapshot, &active["id"], "task.turn.interrupted")
+            .await;
+        drop(stream);
+        api(&path, write(&snapshot, "stale-turn"), 409).await;
+        assert_eq!(turns(client, &saved).await.len(), 1);
+        assert_eq!(state.terminals.occupied(owner.id), 0);
+        println!("电脑发起、手机路由订阅、追问和中断、原轮次事件及过期拒绝通过");
+        drop((router, state));
+        fs::remove_dir_all(db).unwrap();
+        return;
+    }
+    assert_eq!(snapshot["status"], "notLoaded");
     let caps = api("/api/jmux/capabilities", Value::Null, 200).await;
     if caps["capabilities"]["taskWrite"] != true || caps["capabilities"]["terminalWrite"] != true {
         api(create, new_task("forbidden"), 403).await;

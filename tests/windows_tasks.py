@@ -32,6 +32,12 @@ if __name__ == "__main__":
     cli = args.cli.resolve(strict=True)
     assert cli.name.lower() == "codex.exe"
     binary = windows_control.candidate()
+    if not args.long_idle:
+        for mode in ("steer", "questions", "approval"):
+            print(f"电脑端官方 TUI 在途任务，JMux 同轮接续 {mode}", flush=True)
+            windows_control.run(binary, cli, True, "codex::runtime::windows_tasks::write_contract",
+                                live=mode, extra_env={"JMUX_TASK_WRITE": "1", "JMUX_TERMINAL_WRITE": "0",
+                                                     "JMUX_APPROVAL": "1"})
     windows_control.Responses = Delayed
     for read_only, terminal, task in [(0,1,1), (1,1,1), (0,0,1), (0,1,0)]:
         print(f"隔离任务回归 read_only={read_only} terminal={terminal} task={task}", flush=True)

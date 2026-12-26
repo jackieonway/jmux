@@ -30,7 +30,12 @@ class Responses(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("content-length", "0")))
+        body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        if b"fixture-live-handoff" in body and self.server.live == "steer":
+            # 第一轮由电脑上的官方客户端发起。保持请求在途，直至另一客户端中断。
+            self.server.in_flight.set()
+            self.server.release.wait(45)
+            return
         if not self.path.startswith("/v1/responses"):
             return self.send_error(404)
         self.send_response(200)
@@ -43,6 +48,29 @@ class Responses(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
         send("response.created", response=dict(id=str(uuid.uuid4()), status="in_progress", output=[]))
+        if self.server.live in ("approval", "questions") and b"fixture-live-handoff" in body:
+            if not self.server.in_flight.is_set():
+                if self.server.live == "questions":
+                    name = "request_user_input"
+                    args = {"questions": [{"id": "color", "header": "Color", "question": "Choose",
+                                           "options": [{"label": "Blue", "description": "Sky"},
+                                                       {"label": "Green", "description": "Grass"}]}]}
+                else:
+                    # 只验证取消，测试不批准命令。
+                    tools = [t.get("name") for t in json.loads(body)["tools"]]
+                    name = "exec_command" if "exec_command" in tools else "shell_command"
+                    args = {"cmd" if name == "exec_command" else "command": "Write-Output jmux-fixture",
+                            "sandbox_permissions": "require_escalated", "justification": "fixture"}
+                item = dict(type="function_call", id="fc_fixture", call_id="fixture_ask",
+                            name=name, arguments=json.dumps(args))
+                send("response.output_item.added", output_index=0, item=item)
+                send("response.output_item.done", output_index=0, item=item)
+                send("response.completed", response=dict(id="resp_fixture", status="completed", output=[item]))
+                self.server.in_flight.set()
+                return
+            for entry in json.loads(body)["input"]:
+                if entry.get("call_id") == "fixture_ask" and entry.get("type") == "function_call_output":
+                    self.server.answers.append(entry["output"])
         outputs = []
         for index in range(getattr(self.server, "fixture_items", 1)):
             rid = str(uuid.uuid4())
@@ -55,7 +83,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
         send("response.completed", response=dict(id=rid, status="completed", output=outputs))
 
 
-def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1, extra_env=None, timeout=75):
+def run(binary, cli, trusted, case="codex::windows_control::isolated_control", restart=False, items=1, extra_env=None, timeout=75, live=None):
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
@@ -65,6 +93,10 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
     server = terminal = None
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
     model.fixture_items = items
+    model.live = live
+    model.answers = []
+    model.in_flight = threading.Event()
+    model.release = threading.Event()
     threading.Thread(target=model.serve_forever, daemon=True).start()
     port = model.server_port
     try:
@@ -77,7 +109,8 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
         (home / "config.toml").write_text(f"""model_provider = "fixture"
 model = "gpt-5"
 check_for_update_on_startup = false
-approval_policy = "never"
+approval_policy = "{'on-request' if live == 'approval' else 'never'}"
+{'features.default_mode_request_user_input = true' if live == 'questions' else ''}
 sandbox_mode = "read-only"
 [analytics]
 enabled = false
@@ -117,21 +150,27 @@ stream_max_retries = 0
                            check=True, stdout=subprocess.DEVNULL)
             env["JMUX_TEST_UNTRUSTED"] = "1"
         else:
-            # 必须先由独立的官方 TUI 创建线程并完成首轮。JMux 不参与创建。
+            # 先由独立的官方 TUI 创建线程。接续用例保留第一轮，其余用例等待完成。
+            if live:
+                assert not restart and case.endswith("::write_contract")
+                env["JMUX_TEST_LIVE_TUI"] = live
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startup.wShowWindow = 0
             terminal = subprocess.Popen(
-                [cli, "--remote", "unix://", "--no-alt-screen", "fixture-seed"],
+                [cli, "--remote", "unix://", "--no-alt-screen",
+                 "fixture-live-handoff" if live else "fixture-seed"],
                 env=env, cwd=workspace, creationflags=subprocess.CREATE_NEW_CONSOLE,
                 startupinfo=startup,
             )
             for _ in range(200):
                 assert terminal.poll() is None, "外部 CLI 提前退出"
                 files = list(home.glob("sessions/*/*/*/*.jsonl"))
-                if len(files) == 1 and b'task_complete' in files[0].read_bytes():
+                if len(files) == 1 and (model.in_flight.is_set() if live else b'task_complete' in files[0].read_bytes()):
                     break
                 time.sleep(.1)
+            if live:
+                assert model.in_flight.is_set(), "电脑端未发出请求"
             assert len(files) == 1, "没有可核对的外部线程"
             env["JMUX_TEST_CODEX_THREAD"] = str(uuid.UUID(files[0].stem[-36:]))
             print("外部 CLI 已创建线程", flush=True)
@@ -154,7 +193,13 @@ stream_max_retries = 0
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture"],
                        env=env, cwd=workspace, check=True, timeout=timeout)
+        if live:
+            assert terminal.poll() is None, "接续时电脑端不应退出"
+            if live == "questions":
+                assert len(model.answers) == 1
+                assert json.loads(model.answers[0]) == {"answers": {"color": {"answers": ["Blue"]}}}
     finally:
+        model.release.set()
         if terminal is not None:
             terminal.terminate()
             terminal.wait(timeout=10)

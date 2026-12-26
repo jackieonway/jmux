@@ -17,6 +17,10 @@ JMUX_WORKSPACE_ROOTS=["D:\\项目 甲","C:\\其他工作区"]
 
 Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex app-server daemon version` 核对运行状态，需要时由该用户在 Windows Terminal 运行 `codex app-server daemon start`。已单独启动的桌面实例不会自动接入。仅显式设置 `JMUX_TASK_WRITE=1` 才允许任务发送与中断，新建还需 `JMUX_TERMINAL_WRITE=1`。撤销开关并重启 JMux 可关闭相应写入，`JMUX_READ_ONLY=1` 优先。
 
+**从 Windows 电脑发起，离开后用手机继续**。在已授权的项目目录用同一 Windows 用户、相同 `CODEX_HOME` 打开 Windows Terminal，运行 `codex --remote unix://`。启动任务后保持电脑唤醒、JMux 和守护进程在线。在已配对的手机上打开「Codex」，选中同一会话即可追问或中断。处理待审批或工具提问还需 `JMUX_APPROVAL=1`，选项以控制端实际返回为准。
+
+若显示「外部运行中」，说明当前控制端没有该活动轮次。此时可查看进度，等原客户端完成或在原客户端停止后，再从手机继续会话。不要在另一实例上同时恢复同一线程。
+
 Windows 打开任务终端需 `JMUX_TERMINAL_WRITE=1`，归档、恢复和确认删除需 `JMUX_TASK_WRITE=1`。请把项目放在 Codex 配置目录之外。若项目目录与 `CODEX_HOME` 重叠且锁定了配置目录，JMux 会拒绝删除，需在本机管理线程。删除结果未确认时先核对本机会话和归档列表，详见[验收记录](validation/windows-task-terminal.md)。
 
 要在 Windows 发送图片或普通附件，需显式设置 `JMUX_UPLOAD=1`。Codex 同时要求任务写入，Claude 同时要求终端写入与有效转录绑定。关闭上传后已发文件仍按 24 小时策略清理。
