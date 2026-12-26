@@ -14,12 +14,14 @@ export function GoalBar({
   goal,
   view,
   t,
+  readOnly = false,
   goalBusy,
   changeGoal,
 }: {
   goal: Goal;
   view: ToolView;
   t: Translate;
+  readOnly?: boolean;
   goalBusy: boolean;
   changeGoal: (
     command: string,
@@ -50,11 +52,12 @@ export function GoalBar({
             )[goal.status] || goal.status}{" "}
             · {goal.objective}
           </span>
-          <small>
+          {Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 && <small>
             {Math.floor(goal.timeUsedSeconds / 3600)}h{" "}
             {Math.floor((goal.timeUsedSeconds % 3600) / 60)}m{" "}
             {goal.timeUsedSeconds % 60}s
-          </small>
+          </small>}
+          {readOnly ? <small>{t("只读", "Read only")}</small> : <>
           <button
             type="button"
             disabled={goalBusy}
@@ -91,9 +94,10 @@ export function GoalBar({
           >
             <Icon name="edit" />
           </button>
+          </> }
         </div>
       )}
-      {goalDraft !== null && view && (
+      {!readOnly && goalDraft !== null && view && (
         <div className="goal-editor">
           <label>
             {t("修改目标", "Edit goal")}

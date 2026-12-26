@@ -311,9 +311,10 @@ function Options({
             const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:references.expanded.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
             if (!response.ok) throw Error();
             const result = await response.json();
-            if (result.result?.goal?.objective !== objective.trim()) throw Error();
+            const saved = result.result?.goal;
+            if (saved?.objective !== references.expanded.trim() || (saved.threadId && saved.threadId !== view.id)) throw Error();
             setGoalSaved(true);
-            setCommandState(t("目标已设置：", "Goal set: ") + result.result.goal.objective);
+            setCommandState(t("目标已设置：", "Goal set: ") + objective.trim());
             window.dispatchEvent(new Event("jmux:goal-changed"));
           } catch { setCommandState(t("目标设置未确认，请检查会话或客户端版本。", "Goal was not confirmed; check the session or client version.")); }
           finally { setCommandLocked(false); }

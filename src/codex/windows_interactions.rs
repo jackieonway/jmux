@@ -117,6 +117,18 @@ async fn interaction_contract() {
             let receipt = api(&commands, command(name, objective), "", 200).await;
             let read = api(&goal, Value::Null, view, 200).await;
             let current = &read["goal"];
+            let list = api("/api/jmux/codex-tasks", Value::Null, "", 200).await;
+            let selected = list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .expect("原线程应出现在活动列表");
+            if name == "goal_delete" {
+                assert!(selected["goalStatus"].is_null());
+            } else {
+                assert_eq!(selected["goalStatus"], status);
+            }
             if name == "goal_delete" {
                 assert_eq!(current, &Value::Null);
                 assert_eq!(receipt["result"]["goal"], Value::Null);

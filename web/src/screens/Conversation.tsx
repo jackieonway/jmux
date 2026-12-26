@@ -1,5 +1,5 @@
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
-import { GoalBar } from "../features/GoalBar";
+import { GoalBar, type Goal } from "../features/GoalBar";
 import { ModelPicker } from "../features/ModelPicker";
 import { ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
 import { ReloadButton } from "./StartupNotice";
@@ -51,6 +51,8 @@ export function Conversation({
   const taskModels = !externalRunning && server.capabilities.taskModels;
   const taskTerminal = !externalRunning && server.capabilities.taskTerminal;
   const taskGoal = !externalRunning && server.capabilities.taskGoal;
+  const storedGoal = server.platform === "windows" && view?.status === "notLoaded";
+  const canReadGoal = server.capabilities.taskGoal && (server.platform === "windows" || view?.status !== "notLoaded");
   const approval = !externalRunning && server.capabilities.approval;
   const [acked, setAcked] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOptions>();
@@ -63,21 +65,49 @@ export function Conversation({
     resource("models", view, c.signal).then(result => {if(!c.signal.aborted) setModelOptions(result);}).catch(() => { if (!c.signal.aborted) setModelOptions(undefined); });
     return () => c.abort();
   }, [taskModels, view?.attachment, menu.panel === "model-picker"]);
-  const [goal, setGoal] = useState<{objective:string; status:string; timeUsedSeconds:number} | null>(null);
+  const [goalRecord, setGoal] = useState<{key: string; value: Goal} | null>(null);
+  const goalKey = view && canReadGoal && phase !== "lost" && phase !== "changed"
+    ? JSON.stringify([view.id, view.attachment, storedGoal, externalRunning]) : "";
+  const goal = goalKey && goalRecord?.key === goalKey ? goalRecord.value : null;
   const [goalError, setGoalError] = useState("");
   const [goalBusy, setGoalBusy] = useState(false);
   const [cursor, setCursor] = useState(0);
   useEffect(() => {
-    if (!view || !taskGoal || phase !== "live" || view.status === "notLoaded") return;
-    const controller = new AbortController();
-    const refresh = () => resource("goal", view, controller.signal).then(r => setGoal(r.goal ?? null)).catch(() => {});
-    refresh();
-    const timer = setInterval(refresh, 5000);
+    setGoal(null);
+    setGoalError("");
+  }, [goalKey]);
+  useEffect(() => {
+    if (!view || !goalKey || phase !== "live") return;
+    let pending: AbortController | undefined;
+    let timer: number | undefined;
+    const refresh = async () => {
+      clearTimeout(timer);
+      pending?.abort();
+      const c = new AbortController();
+      pending = c;
+      try {
+        const signal = AbortSignal.any([c.signal, AbortSignal.timeout(15000)]);
+        const { goal } = await resource("goal", view, signal);
+        if (c.signal.aborted) return;
+        const valid = typeof goal?.objective === "string" && goal.objective.trim() &&
+          typeof goal.status === "string" && (!goal.threadId || goal.threadId === view.id);
+        setGoal(valid ? {key: goalKey, value: goal} : null);
+      } catch {
+        if (!c.signal.aborted) setGoal(null);
+      } finally {
+        if (!c.signal.aborted) timer = window.setTimeout(refresh, 5000);
+      }
+    };
+    void refresh();
     window.addEventListener("jmux:goal-changed", refresh);
-    return () => { controller.abort(); clearInterval(timer); window.removeEventListener("jmux:goal-changed", refresh); };
-  }, [taskGoal, view?.attachment, view?.status, phase]);
+    return () => {
+      pending?.abort();
+      clearTimeout(timer);
+      window.removeEventListener("jmux:goal-changed", refresh);
+    };
+  }, [goalKey, phase]);
   async function changeGoal(command:string, objective?:string) {
-    if (!taskGoal || !taskWrite || !view || goalBusy) return;
+    if (!taskGoal || !taskWrite || !view || goalBusy || phase !== "live") return;
     setGoalBusy(true); setGoalError("");
     try {
       const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, objective, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
@@ -406,7 +436,7 @@ export function Conversation({
           <span>{t("思考强度", "Reasoning")} · {shownEffort || t("未知", "Unknown")}</span>
           {draft.model && <small>{running ? t("本轮不切换 · 下一轮生效", "Applies on the next turn") : t("发送后生效", "Applies on send")}</small>}
         </button>}
-        {view && taskGoal && goal && <GoalBar goal={goal} view={{...view, fileRead}} t={t} goalBusy={goalBusy || !taskWrite} changeGoal={changeGoal}/>}
+        {view && goal && <GoalBar key={goalKey} readOnly={externalRunning} goal={goal} view={{...view, fileRead}} t={t} goalBusy={goalBusy || !taskWrite || !live} changeGoal={changeGoal}/>}
         {goalError && <small role="alert">{goalError}</small>}
         <Selection t={t} extra={draft} change={change} disabled={frozen} />
         {view && taskWrite && !frozen && <Suggestions references={draft.refs} commands={!!taskGoal} view={{...view, fileRead}} t={t} value={draft.text} cursor={cursor} pick={(start,end,item) => {
