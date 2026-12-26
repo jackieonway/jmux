@@ -6,6 +6,13 @@ export type Server = {
   protocolVersion: number;
   assetRevision: string;
   capabilities: {
+    contractVersion?: number;
+    taskRead?: boolean;
+    codexControl?: boolean;
+    fileRead?: boolean;
+    quota?: boolean;
+    notifications?: boolean;
+    mirrorRead?: boolean;
     tmuxDiscovery?: boolean;
     terminalRecovery?: boolean;
     claudeChat?: boolean;
@@ -16,6 +23,30 @@ export type Server = {
     approval?: boolean;
   };
 };
+// Only legacy responses infer support from the platform. A versioned server
+// must advertise each feature, including on reconnect after an upgrade.
+export function normalizeServer(server: Server): Server {
+  const c = server.capabilities;
+  const legacy = c.contractVersion === undefined && server.platform !== "windows";
+  const enabled = (v?: boolean) => v === true || (v === undefined && legacy);
+  return {...server, capabilities: {...c,
+    taskRead: enabled(c.taskRead),
+    taskWrite: enabled(c.taskRead) && c.taskWrite === true,
+    codexControl: enabled(c.codexControl),
+    fileRead: enabled(c.fileRead),
+    quota: enabled(c.quota),
+    notifications: enabled(c.notifications),
+    mirrorRead: enabled(c.mirrorRead ?? (legacy ? c.tmuxDiscovery : undefined)),
+    claudeChat: enabled(c.claudeChat),
+  }};
+}
+
+export function hasTerminal(server: Server, cli: string) {
+  const provider = server.providers?.[cli];
+  if (!provider) return server.capabilities.contractVersion === undefined && server.platform !== "windows";
+  return provider.available === true && provider.kinds?.includes("terminal");
+}
+
 export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     cache: "no-store",

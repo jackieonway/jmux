@@ -18,18 +18,19 @@ function useTerminals(dedicated: boolean, enabled: boolean) {
   return { result, retry: () => retry(n => n + 1) };
 }
 
-export function TerminalChoices({ owned, t, go, close }: {
+export function TerminalChoices({ mirrorRead, owned, t, go, close }: {
+  mirrorRead: boolean;
   owned: boolean;
   t: Translate;
   go: (path: string, replace?: boolean, terminalCwd?: string) => void;
   close: () => void;
 }) {
-  const mirrors = useTerminals(false, true);
+  const mirrors = useTerminals(false, mirrorRead);
   const dedicated = useTerminals(true, owned);
-  const loading = mirrors.result === undefined || (owned && dedicated.result === undefined);
+  const loading = (mirrorRead && mirrors.result === undefined) || (owned && dedicated.result === undefined);
   const rows = [
     ...(owned ? dedicated.result?.sessions ?? [] : []),
-    ...(mirrors.result?.sessions ?? []),
+    ...(mirrorRead ? mirrors.result?.sessions ?? [] : []),
   ].filter(row => !row.archived);
   const title = t("选择终端", "Choose terminal");
   return <Panel label={title} close={close} sheet>
@@ -43,7 +44,7 @@ export function TerminalChoices({ owned, t, go, close }: {
       {owned && dedicated.result === null && <button onClick={dedicated.retry}>{t("专用终端加载失败 · 重试", "Dedicated terminals unavailable · Retry")}</button>}
       {mirrors.result?.unavailable && <small>{t("主机未提供 tmux", "tmux unavailable")}</small>}
       {loading && <small role="status">{t("正在查找终端…", "Looking for terminals…")}</small>}
-      {!loading && !rows.length && mirrors.result && (!owned || dedicated.result) && <p>
+      {!loading && !rows.length && (!mirrorRead || mirrors.result) && (!owned || dedicated.result) && <p>
         {owned ? t("没有正在运行的终端。", "No running terminals.") : t("没有可用的 tmux 镜像，且未启用终端控制。", "No tmux mirrors. Terminal control is disabled.")}
       </p>}
       {rows.map(row => {

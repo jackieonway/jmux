@@ -751,12 +751,16 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().boot_config.public_origin = Some(origin.into());
         let token = auth::generate_token(&state, &state.db.ensure_owner_user(), None);
         let app = build_router(state.clone());
-        for boot in ["old", &state.boot_id] {
+        for (boot, assets) in [
+            ("old", asset_revision()),
+            (&*state.boot_id, "old"),
+            (&*state.boot_id, asset_revision()),
+        ] {
             let mut req = request("PUT", "/api/settings/locale");
             for (key, val) in [
                 ("origin", origin),
                 ("x-jmux-boot", boot),
-                ("x-jmux-assets", asset_revision()),
+                ("x-jmux-assets", assets),
                 ("x-jmux-protocol", "2"),
             ] {
                 req.headers_mut().insert(key, val.parse().unwrap());
@@ -765,7 +769,7 @@ mod tests {
                 .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
             *req.body_mut() = Body::from(r#"{"locale":"en"}"#);
             let (code, body) = call(&app, req).await;
-            if boot == "old" {
+            if boot == "old" || assets == "old" {
                 assert_eq!(code, 409);
             } else {
                 assert!(code.is_success(), "{body}");
@@ -836,6 +840,12 @@ mod tests {
             if path.ends_with("capabilities") {
                 assert_eq!(v["platform"], "windows");
                 for flag in [
+                    "taskRead",
+                    "mirrorRead",
+                    "quota",
+                    "notifications",
+                    "fileRead",
+                    "codexControl",
                     "tmuxDiscovery",
                     "terminalRecovery",
                     "claudeChat",

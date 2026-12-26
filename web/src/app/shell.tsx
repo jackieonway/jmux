@@ -45,11 +45,15 @@ export function Shell({ server }: { server: Server }) {
     dedicated: t("专用终端", "Dedicated"),
     "codex-task": "Codex",
   };
-  const windows = server.platform === "windows";
-  const supported = (tab: string) => !windows || ["list","codex","status","settings","new","dedicated"].includes(tab);
+  const { taskRead, mirrorRead, claudeChat, quota } = server.capabilities;
+  const supported = (tab: string) => {
+    if (tab === "codex-task") return taskRead;
+    if (tab === "terminal" || tab === "session") return mirrorRead;
+    return true;
+  };
   useEffect(() => {
     if (!supported(route.name)) go("list",true);
-  }, [windows,route.name]);
+  }, [taskRead,mirrorRead,route.name]);
   const primary = isTab(route.name);
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -76,7 +80,7 @@ export function Shell({ server }: { server: Server }) {
                   </span>
                   <div className="min-w-0 flex-1">
                     <h1 className="truncate">{labels[tab]}</h1>
-                    <div className="scope-label">{tab === "status" ? windows ? t("主机资源与终端容量","Host and terminal capacity") : t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
+                    <div className="scope-label">{tab === "status" ? !quota ? t("主机资源与终端容量","Host and terminal capacity") : t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
                   </div>
                 </header>
               )}
@@ -109,7 +113,7 @@ export function Shell({ server }: { server: Server }) {
                 </Settings>
               ) : tab === "status" ? (
                 <Status t={t} active={route.name === tab} />
-              ) : tab === "list" || (windows && tab === "codex") ? (
+              ) : tab === "list" || (!taskRead && tab === "codex") ? (
                 <Terminals
                   codexOnly={tab === "codex"}
                   server={server}
@@ -179,7 +183,7 @@ export function Shell({ server }: { server: Server }) {
           </header>}
           {route.name === "dedicated" ? (
             <DedicatedSession
-              terminal={windows || route.terminal}
+              terminal={!claudeChat || route.terminal}
               back={back}
               drafts={claudeDrafts}
               menu={{ open: panel, back, panel: route.panel }}
@@ -200,8 +204,8 @@ export function Shell({ server }: { server: Server }) {
           )}
         </section>
       )}
-      {!windows && route.name === "codex" && route.panel === "terminal-choice" && (
-        <TerminalChoices owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
+      {taskRead && route.name === "codex" && route.panel === "terminal-choice" && (
+        <TerminalChoices mirrorRead={!!mirrorRead} owned={!!server.capabilities.terminalWrite} t={t} go={go} close={back} />
       )}
       {route.panel === "info" && (
         <Panel sheet label={labels[route.name]} close={back}>

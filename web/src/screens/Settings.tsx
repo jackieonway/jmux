@@ -68,13 +68,12 @@ export function Settings({
         identify(u.credentialId);
       })
       .catch(unavailable);
-    if (server.platform === "windows") return () => c.abort();
-    void read<Preference>(prefs, s).then(setPrefs).catch(unavailable);
-    void read<Capture>(quota, s)
+    if (server.capabilities.notifications) void read<Preference>(prefs, s).then(setPrefs).catch(unavailable);
+    if (server.capabilities.quota) void read<Capture>(quota, s)
       .then((r) => setCapture(r.claude.capture))
       .catch(unavailable);
     return () => c.abort();
-  }, [active, rev,server.platform]);
+  }, [active, rev,server.capabilities]);
   const row = list?.find((d) => d.id === target.current?.id);
   const label = (d: Device) =>
     `${d.id === self ? t("本设备", "This device") : t("其他设备", "Other device")} · ${d.deviceName || "Passkey"} · ${new Date(d.lastUsedAt).toLocaleString(document.documentElement.lang)}`;
@@ -136,7 +135,7 @@ export function Settings({
         <h2>{t("外观与语言", "Appearance and language")}</h2>
         {children}
       </section>
-      {server.platform !== "windows" && <>
+      {server.capabilities.notifications &&
       <section className="card">
         <h2>{t("通知", "Notifications")}</h2>
         <label className="settings-toggle"><span>{t("会话完成通知", "Completion preference")}</span>
@@ -154,8 +153,8 @@ export function Settings({
             setPrefs({...notifications,delivery:{...notifications.delivery,registered:true}});
             if (!notifications.preferences?.events?.stop) void write(prefs,"PUT",{events:{stop:true}});
           }}/>}
-      </section>
-      <section className="card settings-capture">
+      </section>}
+      {server.capabilities.quota && <section className="card settings-capture">
         <div className="settings-capture-copy">
           <h2>Claude · {t("配额采集", "Quota capture")}</h2>
           <small>{!can ? t("偏好只读", "Preferences read-only") : capture === "off" ? t("未启用 · 不采集配额", "Off · no quota capture") : enabled ? t("已启用 · 在状态页显示额度", "On · quotas shown in Status") : t("采集状态未知", "Capture status unknown")}</small>
@@ -163,8 +162,7 @@ export function Settings({
         {(capture === "off" || enabled) && <button type="button" className="capture-compact" disabled={busy || !can} onClick={() => menu.open("capture")}>
           {enabled ? t("停用采集", "Disable capture") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
         </button>}
-      </section>
-      </>}
+      </section>}
       <h2 className="settings-section-title">{t("安全与支持", "Security and support")}</h2>
       <button type="button" className="card settings-device-entry" onClick={() => menu.open("devices")}>
         <span><strong>{t("设备管理", "Devices")}</strong><small>{list ? t(`${list.length} 台已绑定设备`, `${list.length} devices paired`) : t("查看已绑定设备", "View paired devices")}</small></span><Icon name="next" size={16}/>

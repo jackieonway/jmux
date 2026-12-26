@@ -1,6 +1,6 @@
 import { terminalLimitMessage } from "../features/terminalSources";
 import { headers } from "../transport/task";
-import type { Server } from "../transport/read";
+import { hasTerminal, type Server } from "../transport/read";
 import { useRef, useState, useEffect } from "react";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge } from "../design/kit";
@@ -23,8 +23,8 @@ export function Terminals({
   active: boolean;
   codexOnly?: boolean;
 }) {
-  const mirrors = server.capabilities.tmuxDiscovery !== false && server.platform !== "windows";
-  const chat = server.capabilities.claudeChat !== false && server.platform !== "windows";
+  const mirrors = !!server.capabilities.mirrorRead;
+  const chat = !!server.capabilities.claudeChat;
   const [shared, save] = useState<TerminalRow[]>([]),
     [dedicated, keep] = useState<TerminalRow[]>([]),
     [error, fail] = useState(false),
@@ -117,7 +117,7 @@ export function Terminals({
                 : t("已连接", "Connected")}
           </div>
         </div>
-        <button className="primary" disabled={(!owned && !mirrors) || (codexOnly && !server.providers?.codex?.available)} onClick={() => go(codexOnly ? "new/codex-terminal" : "new")}>
+        <button className="primary" disabled={!owned || (!hasTerminal(server,"codex") && (codexOnly || !hasTerminal(server,"claude")))} onClick={() => go(codexOnly ? "new/codex-terminal" : "new")}>
           <Icon name="plus" size={16} />
           {t("新建", "New")}
         </button>

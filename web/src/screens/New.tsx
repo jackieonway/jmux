@@ -1,3 +1,4 @@
+import { hasTerminal } from "../transport/read";
 import { Suggestions } from "../features/Suggestions";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
@@ -26,17 +27,14 @@ export function NewSession({
 }) {
   const windows = server.platform === "windows";
   const terminalOnly = terminalCwd !== undefined;
-  const available = (cli:string) => {
-    const provider = server.providers?.[cli];
-    if (!windows) return true;
-    return !!provider?.available && provider.kinds.includes("terminal");
-  };
+  const available = (cli:string) => hasTerminal(server, cli);
+  const { claudeChat, taskRead, codexControl, fileRead } = server.capabilities;
   const [created, finish] = useState<{id: string; kind: string}>();
   useEffect(() => {
     if (!created || menu.panel) return;
     const id = encodeURIComponent(created.id);
     if (created.kind === "codex") go("codex-task/" + id, true);
-    else go("dedicated/" + id + (form.cli === "codex" || windows ? "/terminal" : ""), true);
+    else go("dedicated/" + id + (form.cli === "codex" || !claudeChat ? "/terminal" : ""), true);
   }, [created, menu.panel]);
   const allowed = !!server.capabilities.terminalWrite;
   const [form, edit] = useState({
@@ -49,7 +47,7 @@ export function NewSession({
     effort: "",
     prompt: "",
   });
-  const task = !windows && form.cli === "codex" && !terminalOnly && !!server.capabilities.taskWrite;
+  const task = taskRead && form.cli === "codex" && !terminalOnly && !!server.capabilities.taskWrite;
   const [launchError,setLaunchError] = useState("");
   const [cursor,setCursor] = useState(0);
   const promptInput = useRef<HTMLTextAreaElement>(null);
@@ -59,13 +57,13 @@ export function NewSession({
   useEffect(() => {
     const c = new AbortController();
     setModels([]); setModelError(false);
-    if (!available(form.cli) || (windows && form.cli === "codex")) return;
+    if (!allowed || !available(form.cli) || (!codexControl && form.cli === "codex")) return;
     const url = form.cli === "codex" ? "/api/providers/models" : "/api/jmux/claude/models";
     read<{models: {model?: string; value?: string; displayName?: string; efforts?: string[]; default?: boolean; defaultEffort?: string}[]}>(url, c.signal)
       .then(r => { if (c.signal.aborted) return; setModelError(!r.models?.length); setModels((r.models || []).flatMap(m => { const model = m.model || m.value; return model ? [{model, displayName: form.cli === "claude" ? m.displayName : undefined, efforts: m.efforts ?? (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : []), default: m.default ?? (model === "default"), defaultEffort: m.defaultEffort}] : []; })); })
       .catch(() => { if (!c.signal.aborted) setModelError(true); });
     return () => c.abort();
-  }, [form.cli,windows,server.providers]);
+  }, [form.cli,allowed,codexControl,server.providers]);
   type Directory = {name:string;path:string};
   type DirectoryPage = {home:string;suggestions:string[];hasMore?:boolean;exact?:boolean;current?:string;parent?:string|null;entries?:Directory[];directoryId?:string};
   const [page,setPage] = useState<DirectoryPage>();
@@ -158,7 +156,7 @@ export function NewSession({
       }
       if (r.status !== 201) throw Error();
       const { data } = await r.json();
-      if (!data?.id || (windows && data.kind !== "terminal")) throw Error();
+      if (!data?.id || (!taskRead && data.kind !== "terminal")) throw Error();
       if (!life.signal.aborted) finish({id:data.id, kind:data.kind || "dedicated"});
     } catch {
       if (!life.signal.aborted) set("unknown");
@@ -236,13 +234,13 @@ export function NewSession({
               <Icon name="folder" size={18} /><span>{cwd || t("选择目录", "Choose a directory")}</span><Icon name="next" size={16} />
             </button>
           </div>
-          {(!terminalOnly || windows) && <div className="initial-prompt">
+          {(!terminalOnly || !taskRead) && <div className="initial-prompt">
             <label>
               {t("初始提示", "Initial prompt")}
               <textarea
                 ref={promptInput}
                 maxLength={16000}
-                placeholder={windows ? t("可选，作为启动参数发送","Optional CLI prompt") : t("$ 技能 · / 命令 · @ 文件", "$ skills · / commands · @ files")}
+                placeholder={!fileRead ? t("可选，作为启动参数发送","Optional CLI prompt") : t("$ 技能 · / 命令 · @ 文件", "$ skills · / commands · @ files")}
                 value={form.prompt}
                 onSelect={e=>setCursor(e.currentTarget.selectionStart)}
                 onChange={e=>{
@@ -253,7 +251,7 @@ export function NewSession({
                 }}
               />
             </label>
-            {!windows && cwd && !menu.panel && <Suggestions
+            {fileRead && cwd && !menu.panel && <Suggestions
               view={{id:"new",cwd}} initial={{cli:form.cli,server}}
               value={form.prompt} cursor={cursor} t={t}
               pick={(start,end,item)=>{
@@ -275,7 +273,7 @@ export function NewSession({
               }}/>}
             {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
           </div>}
-          {(!windows || models.length > 0) && <>
+          {(codexControl || models.length > 0) && <>
           <label>
             {t("模型", "Model")}{models.length > 0 && ` (${models.length})`}
             <select value={form.model} onChange={(e) => edit({ ...form, model: e.target.value, effort: "" })}>
@@ -328,7 +326,7 @@ export function NewSession({
                 task ? form.prompt.trim() ? "Creates a Codex task and submits your prompt." : "Creates a blank Codex task without sending a message." : "Starts a dedicated terminal process; disconnecting leaves it running.",
               )}
             </p>
-            {windows && <p>{t("主机退出、升级或注销后，终端将结束。","Exiting, upgrading or signing out ends these terminals.")}</p>}
+            {server.capabilities.terminalRecovery === false && <p>{t("主机退出、升级或注销后，终端将结束。","Exiting, upgrading or signing out ends these terminals.")}</p>}
             {form.permission === "full" && <p role="alert">{t("完全访问允许 CLI 以当前账号权限修改工作区外的文件并运行命令。","Full access allows commands and changes outside the workspace with your account permissions.")}</p>}
             {state === "ready" && (
               <button className="primary" onClick={create}>

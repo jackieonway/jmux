@@ -101,12 +101,12 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     read<{sessions:{id:string;title?:string;provider:string;claudeSessionId?:string}[]}>("/api/providers/dedicated", c.signal).then(result => {
       const entry = result.sessions.find(row => row.id === id);
       setTitle(entry?.title || "");
-      const supported = server.capabilities.claudeChat !== false && server.platform !== "windows" && entry?.provider === "claude" && entry.claudeSessionId === id;
+      const supported = server.capabilities.claudeChat === true && entry?.provider === "claude" && entry.claudeSessionId === id;
       setChatAvailable(supported);
       setScreen(supported && !initialTerminal ? "chat" : "terminal");
     }).catch(() => { if (!c.signal.aborted) setScreen("terminal"); });
     return () => c.abort();
-  }, [id, initialTerminal,server.capabilities.claudeChat,server.platform]);
+  }, [id, initialTerminal,server.capabilities.claudeChat]);
   useEffect(() => {
     if (screen !== "chat") return;
     const c = new AbortController();

@@ -105,13 +105,28 @@ jmux/
 |---|---|---|---|
 |任务写|`JMUX_TASK_WRITE=1`|关|Codex 发送、追问、中断与内置命令|
 |审批|`JMUX_APPROVAL=1`|关|Codex 原请求答复|
-|终端控制|`JMUX_TERMINAL_WRITE=1`|关|仅 Linux，且只针对专用 PTY|
+|终端控制|`JMUX_TERMINAL_WRITE=1`|关|Linux、WSL2 与 Windows，仅限独占专用 PTY|
 |会话写|`JMUX_SESSION_WRITE=1`|关|移动会话写路径当前保持禁用|
 |上传|`JMUX_UPLOAD=1`|关|Codex 还需任务写；专用 Claude 还需终端控制|
 |偏好|`JMUX_PREFERENCES=0` 关闭|开|设置与语言偏好|
 |全局只读|`JMUX_READ_ONLY=1`|关|覆盖并停用所有修改能力，登录/注销/设备撤销仍可用|
 
 `JMUX_SESSION_WRITE` 不会重新开启旧写路径；共享 tmux 即使在写开关打开时也不能写入。
+
+#### 能力响应与路由
+
+`capabilities.contractVersion=1` 时逐项声明。缺省能力保持关闭，旧响应沿用首版平台行为。启动和服务重连均重新解析。控制通道探测只用于即时提示和模型入口，服务端每次请求仍校验授权、当前设备与目标。
+
+|响应字段|Linux / WSL2|Windows 原生|
+|---|---|---|
+|providers.*.available / kinds|分别解析本机 CLI 和启动类型|已安装 CLI 可选 terminal|
+|taskRead / codexControl|项目入口 / 600 ms 内 model/list 成功|关闭，Codex 页保留独立终端|
+|taskWrite / approval|按各自配置|关闭|
+|terminalWrite / preferences|按配置|按配置|
+|mirrorRead / tmuxDiscovery|提供只读镜像|关闭|
+|claudeChat / fileRead / upload|需可靠绑定，上传另受配置约束|关闭|
+|notifications / quota|可读取，修改需偏好授权|关闭|
+|terminalRecovery|支持恢复|关闭|
 
 ### 4.3 边缘防护
 

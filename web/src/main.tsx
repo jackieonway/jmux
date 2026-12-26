@@ -1,3 +1,4 @@
+import { normalizeServer } from "./transport/read";
 import { Shell } from "./app/shell";
 import "./design/theme";
 import { createRoot } from "react-dom/client";
@@ -28,7 +29,7 @@ async function check(revoked = false) {
       );
     const info = await fetch("/api/jmux/capabilities", { cache: "no-store" });
     if (!info.ok) throw Error();
-    let data = await info.json();
+    let data = normalizeServer(await info.json());
     if (current !== generation) return;
     if (!data?.assetRevision || !Number.isInteger(data.protocolVersion)) throw Error();
     if (!compatible(data)) return root.render(<StartupNotice />);
@@ -61,7 +62,7 @@ async function check(revoked = false) {
             if (current !== generation || active !== socket) return;
             if (next.bootId !== hello.bootId) throw Error();
             if (!compatible(next)) return root.render(<StartupNotice />);
-            data = next;
+            data = normalizeServer(next);
             root.render(<Shell key={current} server={data} />);
           } catch {
             active.close();
