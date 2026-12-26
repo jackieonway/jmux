@@ -126,7 +126,19 @@ exec '${cli}' --bare --strict-mcp-config --tools 'Bash,AskUserQuestion' --model 
       const text = document.querySelector('.chat-terminal-screen')?.textContent || '';
       return text.includes(dir) && /Accessing workspace|Trust this folder\?/.test(text);
     }, home, {timeout:20000});
-    await button('↓').click(); await button('确认').click();
+    // 新版 CLI 在切到工作区确认页时会短暂忽略输入。只在本次临时 HOME
+    // 的初始拒绝项可见时移动一次，并等到实际选中信任项才发确认。
+    const selectedTrust = (dir, expected) => page.waitForFunction(([dir, expected]) => {
+      const screen = document.querySelector('.chat-terminal-screen')?.innerText || '';
+      return screen.includes(dir) && screen.split('\n').some(line =>
+        line.trim().startsWith("❯") && line.includes(expected));
+    }, [dir,expected], {timeout:8000});
+    await selectedTrust(home, "No, exit");
+    await page.waitForTimeout(1200);
+    await selectedTrust(home, "No, exit");
+    await button('↓').click();
+    await selectedTrust(home, "Yes, I trust this folder");
+    await button('确认').click();
     await page.getByLabel('消息').fill('fixture-first');
     try { await button('发送').click({timeout:30000}); } catch(e) { console.log('无法发送，状态:',await page.locator('body').innerText(),'终端:', await page.locator('.chat-terminal-screen').innerText()); throw e; } console.log('已发送消息');
     try { await page.getByText('fixture-first', {exact:true}).first().waitFor({timeout:30000}); } catch(e) { console.log('发送后页面:', await page.locator('body').innerText(), '模型请求数:', requests); throw e; }
