@@ -20,7 +20,7 @@
 ```text
 .github/workflows/
   ci.yml              日常 CI：Web、fmt、clippy、test、release build、资源校验
-  build-release.yml   tag/手动触发：Linux 多架构制品与 GitHub Release
+  build-release.yml   Linux 多架构候选制品与 GitHub Release
 docs/                 系统架构、部署与开发文档
 scripts/install.sh    用户侧一键安装脚本
 src/                  Rust 服务与 CLI
@@ -145,8 +145,8 @@ JMUX_VISUAL_TEST=1 bash tests/dual.sh
 
 触发：
 
-- `v*` tag
-- 手动触发
+- 在 `dev` 修改发行工作流或手动运行时，构建并校验候选制品。
+- 推送 `v*` 标签时，校验完成后发布 GitHub Release。
 
 流程：
 
@@ -166,7 +166,7 @@ JMUX_VISUAL_TEST=1 bash tests/dual.sh
 4. 汇总 `SHA256SUMS`。
 5. 推送标签时，从根目录 `CHANGELOG.md` 提取与标签同名的二级标题下的内容作为 GitHub Release 正文。找不到对应内容时停止发布。
 
-交叉编译使用 `cross`，由 GitHub Ubuntu runner 的 Docker 提供工具链。x86_64 目标会额外运行 Rust 测试；其他架构仅交叉构建，不在 CI 内模拟执行。
+交叉编译使用工作流指定版本的 `cargo-zigbuild` 和 Zig。x86_64 任务额外运行 Rust 测试，并启动 musl 二进制核对版本和内嵌资源。其他架构仅交叉构建，不在 CI 内模拟执行。
 
 ## 6. 发布流程
 
