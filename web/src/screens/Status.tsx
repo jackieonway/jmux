@@ -4,6 +4,7 @@ import { read } from "../transport/read";
 type Usage = { usedBytes?: number; totalBytes?: number; usedPercent?: number };
 type Quota = {
   state: string;
+  reason?: string;
   capturedAt?: number;
   windows?: {
     id: string;
@@ -31,6 +32,58 @@ type Sample = {
 const valid = (n?: number): n is number =>
   typeof n === "number" && Number.isFinite(n) && n >= 0;
 const stamp = (n?: number): n is number => valid(n) && n >= 1e11 && n < 1e14;
+function codexNotice(reason: string | undefined, t: Translate) {
+  switch (reason) {
+    case "provider_no_account":
+      return [
+        t("请在服务商后台查看额度", "Check your provider’s usage dashboard"),
+        t("当前服务无需 OpenAI 登录，Codex 未关联可查询额度的 OpenAI 账号。",
+          "This provider does not require OpenAI sign-in. Codex has no linked OpenAI account to check."),
+      ];
+    case "provider_account":
+      return [
+        t("请在服务商后台查看额度", "Check your provider’s usage dashboard"),
+        t("当前认证方式无法通过 Codex 查询额度。", "Codex cannot read quotas with this authentication method."),
+      ];
+    case "login_required":
+      return [
+        t("需要登录 Codex", "Codex sign-in required"),
+        t("请在运行 JMux 的电脑上登录 Codex，然后刷新。", "Sign in to Codex on the JMux host, then refresh."),
+      ];
+    case "access_denied":
+      return [
+        t("额度查询被拒绝", "Quota access denied"),
+        t("请向服务商确认账号的额度查询权限。", "Check quota access with your provider."),
+      ];
+    case "authentication_failed":
+      return [
+        t("额度查询认证失败", "Quota authentication failed"),
+        t("请在运行 JMux 的电脑上检查 Codex 登录状态和服务商设置。", "Check Codex sign-in and provider settings on the JMux host."),
+      ];
+    case "untrusted_endpoint":
+      return [
+        t("无法确认控制端点归属", "Control endpoint could not be verified"),
+        t("请检查 Codex 与 JMux 的运行用户及本机控制目录权限。", "Check the users running Codex and JMux and the control directory permissions."),
+      ];
+    case "offline":
+      return [
+        t("控制服务离线", "Control service offline"),
+        t("请检查本机 Codex App Server 是否运行，然后刷新。", "Check that Codex App Server is running on the host, then refresh."),
+      ];
+    case "timeout":
+      return [t("额度查询超时", "Quota request timed out"), t("请稍后刷新。", "Refresh in a moment.")];
+    case "unsupported":
+      return [
+        t("控制端不支持额度查询", "Quota queries unavailable"),
+        t("请检查本机 Codex 版本和控制端点设置。", "Check the Codex version and control endpoint settings on the host."),
+      ];
+    case "no_windows":
+      return [t("当前服务未提供额度窗口", "No quota windows reported"), t("请在服务商后台查看用量。", "Check usage with your provider.")];
+    case "source_error":
+      return [t("无法读取额度", "Could not read quota"), t("请检查本机 Codex 状态并刷新。", "Check Codex on the host and refresh.")];
+  }
+}
+
 export function Status({ t, active }: { t: Translate; active: boolean }) {
   const [data, save] = useState<Sample>(),
     [now, tick] = useState(Date.now),
@@ -154,7 +207,14 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
   const quota = ["claude", "codex"].map((key) => {
     const q = data?.quotas?.[key as "codex" | "claude"];
     const name = key === "codex" ? "Codex" : "Claude";
-    if (q?.state !== "ok" || !Array.isArray(q.windows) || !q.windows.length)
+    if (q?.state !== "ok" || !Array.isArray(q.windows) || !q.windows.length) {
+      const notice = key === "codex" && codexNotice(q?.reason, t);
+      if (notice) return (
+        <article key={key} className="card">
+          <strong>{name} · {notice[0]}</strong>
+          <p>{notice[1]}</p>
+        </article>
+      );
       return (
         <article key={key} className="card">
           {name} · {q?.state === "disabled" ? t("未启用", "Disabled")
@@ -163,6 +223,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
             : q?.state === "unreadable" ? t("来源异常", "Source error") : unknown}
         </article>
       );
+    }
     return (
       <div key={key} className="fields">
         <small>

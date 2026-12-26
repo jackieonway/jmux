@@ -5,6 +5,7 @@ const now = Date.UTC(2026, 11, 26, 9);
 let preferences = true,
   capture = "off",
   source = "ok",
+  reason,
   conflict = false;
 const edits = [];
 await run(
@@ -46,6 +47,42 @@ await run(
         await text(provider + " · " + label).waitFor();
       assert.equal(await page.locator("progress").count(), 0);
     }
+    await page.setViewportSize({width:320,height:640});
+    for (const [status, code, label] of [
+      ["unsupported","provider_no_account","请在服务商后台查看额度"],
+      ["unsupported","provider_account","请在服务商后台查看额度"],
+      ["unauthorized","login_required","需要登录 Codex"],
+      ["unauthorized","authentication_failed","额度查询认证失败"],
+      ["unauthorized","access_denied","额度查询被拒绝"],
+      ["untrusted","untrusted_endpoint","无法确认控制端点归属"],
+      ["disabled","offline","控制服务离线"],
+      ["unreadable","timeout","额度查询超时"],
+      ["unsupported","unsupported","控制端不支持额度查询"],
+      ["unsupported","no_windows","当前服务未提供额度窗口"],
+      ["unreadable","source_error","无法读取额度"],
+    ]) {
+      source=status;
+      reason=code;
+      const response=page.waitForResponse(r=>r.url().endsWith("/api/jmux/status"));
+      await btn("刷新").click();
+      await response;
+      await text("Codex · "+label).waitFor();
+      if(code==="provider_no_account") await page.getByText(/当前服务无需 OpenAI 登录/).waitFor();
+      if(code==="provider_account") await page.getByText(/当前认证方式无法通过 Codex/).waitFor();
+      assert.equal(await page.locator("progress").count(),0);
+      assert(await page.locator(".metrics").evaluate(el=>el.scrollWidth<=el.clientWidth));
+    }
+    assert.equal(state.writes.length,0);
+    const en=await browser.newPage({locale:"en-US",viewport:{width:320,height:640}});
+    reason="provider_no_account";
+    source="unsupported";
+    await en.goto(base+"/#/status");
+    await en.getByText(/Check your provider’s usage dashboard/).waitFor({timeout:5000});
+    assert.equal(await en.locator("progress").count(),0);
+    assert(await en.locator(".metrics").evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await en.close();
+    reason=undefined;
+    await page.setViewportSize({width:390,height:844});
     await page.goto(base + "/#/settings");
     await btn("启用采集").click();
     await page.getByText(/已有自定义命令会保留/).waitFor();
@@ -105,7 +142,7 @@ await run(
       return {
         generatedAt: now,
         system: { environment: "Windows x64" },
-        quotas: { claude: quota(93), codex: quota(100) },
+        quotas: { claude: quota(93), codex: {...quota(100),reason} },
       };
     }
     if (path.endsWith("/claude-quota")) {

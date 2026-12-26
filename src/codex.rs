@@ -29,6 +29,8 @@ mod history;
 mod images;
 mod options;
 mod prompts;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod quota;
 pub mod runtime;
 use crate::auth::Session;
 
@@ -303,19 +305,21 @@ fn map_rpc_error(error: &Value) -> AppError {
     #[cfg(windows)]
     let message = "Codex request failed.";
     #[cfg(windows)]
-    if matches!(code, 401 | 403)
+    if code == 403 || lower.starts_with("403 ") || lower.contains("forbidden") {
+        return AppError::new(502, "CODEX_FORBIDDEN", message);
+    }
+    #[cfg(windows)]
+    if code == 401
         || [
             "login",
             "sign in",
             "not authenticated",
             "authentication required",
             "unauthorized",
-            "forbidden",
         ]
         .iter()
         .any(|s| lower.contains(s))
         || lower.starts_with("401 ")
-        || lower.starts_with("403 ")
     {
         return AppError::new(502, "CODEX_UNAUTHORIZED", message);
     }
@@ -343,4 +347,12 @@ fn redacted_quota_error() {
     let err = map_rpc_error(&json!({"message":"Authentication required: private"}));
     assert_eq!(err.code.as_deref(), Some("CODEX_UNAUTHORIZED"));
     assert!(!err.message.contains("private"));
+    for input in [
+        json!({"code":403,"message":"Authentication required: private"}),
+        json!({"code":-32600,"message":"Forbidden: private"}),
+    ] {
+        let err = map_rpc_error(&input);
+        assert_eq!(err.code.as_deref(), Some("CODEX_FORBIDDEN"));
+        assert!(!err.message.contains("private"));
+    }
 }

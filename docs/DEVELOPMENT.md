@@ -47,6 +47,8 @@ Windows 项目列表在前台每 5 秒刷新。桌面端与 JMux 控制端可能
 
 Windows 从 goals_1.sqlite 读取最近 100 条目标状态，详情通过当前线程的 `thread/goal/get` 获取。已保存线程按原权限编辑，外部运行时只读。目标进行中可以没有正在执行的轮次。用 `python -X utf8 tests/windows_interactions.py` 和 `node web/tests/windows-live-status.mjs` 检查目标与任务的独立状态和操作回读。
 
+Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没有可用窗口时再查询控制端，认证异常时只读诊断账号类型。运行 `python -X utf8 tests/windows_quota.py` 及 `node web/tests/windows-quota.mjs`，详见[额度验证](validation/windows-quota.md)。
+
 文件读取回归使用 `cargo test --locked --bin jmux -- workspace::windows windows_image_scope windows_contract`。在 Windows 原生控制台单独执行 `cargo test --locked --bin jmux claude_binding_contract`，再运行 `python -X utf8 tests/windows_tasks.py`。该夹具把测试工作区与 CLI 私有目录分开。浏览器用例见 `web/tests/windows-files.mjs` 和 `web/tests/document-preview.mjs`。
 
 在原生控制台执行 `python -X utf8 tests/windows_task_terminal.py`，在已构建的 Web 目录执行 `node tests/windows-task-terminal.mjs`，验证同目录两个线程、终端复用、重叠目录保护及归档删除，详见[实测记录](validation/windows-task-terminal.md)。

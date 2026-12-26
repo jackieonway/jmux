@@ -9,11 +9,10 @@ import time
 from windows_control import candidate
 
 
-def run():
+def run(binary, provider):
     assert os.name == "nt"
     cli = Path(os.environ["LOCALAPPDATA"]) / "Programs/OpenAI/Codex/bin/codex.exe"
     assert cli.is_file()
-    binary = candidate()
     with tempfile.TemporaryDirectory(prefix="jq") as folder:
         home = Path(folder)
         socket = home / "app-server-control/app-server-control.sock"
@@ -27,6 +26,13 @@ def run():
             'check_for_update_on_startup=false\n[analytics]\nenabled=false\n',
             encoding="utf-8",
         )
+        if provider:
+            (home / "config.toml").write_text(
+                'model_provider="fixture"\ncheck_for_update_on_startup=false\n'
+                '[analytics]\nenabled=false\n[model_providers.fixture]\nname="fixture"\n'
+                'base_url="http://127.0.0.1:1/v1"\nwire_api="responses"\n'
+                'requires_openai_auth=false\n', encoding="utf-8",
+            )
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP",
         }}
@@ -35,6 +41,8 @@ def run():
                    JMUX_TEST_CODEX_SOCKET=str(socket),
                    OPENAI_BASE_URL="http://127.0.0.1:1/v1",
                    HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
+        if provider:
+            env["JMUX_TEST_PROVIDER"] = "1"
         server = subprocess.Popen([cli, "app-server", "--listen", "unix://"],
                                   cwd=folder, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -54,4 +62,6 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    binary = candidate()
+    for provider in (False, True):
+        run(binary, provider)

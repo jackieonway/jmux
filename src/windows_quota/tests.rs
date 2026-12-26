@@ -34,11 +34,62 @@ fn codex_windows_filter_private_fields() {
     for (code, message, expected) in [
         ("CODEX_OFFLINE", "", "disabled"),
         ("CODEX_UNAUTHORIZED", "401 private", "unauthorized"),
-        ("CODEX_UNTRUSTED_ENDPOINT", "", "unauthorized"),
+        ("CODEX_UNTRUSTED_ENDPOINT", "", "untrusted"),
+        ("CODEX_FORBIDDEN", "", "unauthorized"),
+        ("CODEX_TIMEOUT", "", "unreadable"),
         ("CODEX_FAILED", "internal private", "unreadable"),
     ] {
         let result = codex_snapshot(Err(AppError::new(503, code, message)));
         assert_eq!(result["state"], expected);
+        assert!(!result.to_string().contains("private"));
+    }
+}
+
+#[test]
+fn account_diagnosis_is_redacted() {
+    for (account, required, state, reason) in [
+        (Value::Null, false, "unsupported", "provider_no_account"),
+        (Value::Null, true, "unauthorized", "login_required"),
+        (
+            json!({"type":"chatgpt","email":"private"}),
+            true,
+            "unauthorized",
+            "authentication_failed",
+        ),
+        (
+            json!({"type":"apiKey"}),
+            true,
+            "unsupported",
+            "provider_account",
+        ),
+        (
+            json!({"type":"other"}),
+            false,
+            "unauthorized",
+            "authentication_failed",
+        ),
+    ] {
+        let result = account_reason(
+            &json!({"account":account,"requiresOpenaiAuth":required,"userId":"private"}),
+        );
+        assert_eq!(result["state"], state);
+        assert_eq!(result["reason"], reason);
+        assert_eq!(result["windows"], json!([]));
+        assert!(result["capturedAt"].is_null());
+        assert!(!result.to_string().contains("private"));
+    }
+    assert_eq!(
+        account_reason(&json!({"requiresOpenaiAuth":false}))["reason"],
+        "authentication_failed"
+    );
+    for (code, reason) in [
+        ("CODEX_UNTRUSTED_ENDPOINT", "untrusted_endpoint"),
+        ("CODEX_FORBIDDEN", "access_denied"),
+        ("CODEX_TIMEOUT", "timeout"),
+        ("CODEX_OFFLINE", "offline"),
+    ] {
+        let result = codex_snapshot(Err(AppError::new(502, code, "private")));
+        assert_eq!(result["reason"], reason);
         assert!(!result.to_string().contains("private"));
     }
 }
@@ -324,7 +375,14 @@ async fn isolated_account_quota() {
     );
     assert_eq!(client.control_status().await, "ready");
     let value = codex(&client).await;
-    println!("未登录配额响应 {}", value["state"]);
-    assert_eq!(value["state"], "unauthorized");
+    let provider = env::var_os("JMUX_TEST_PROVIDER").is_some();
+    let (state, reason) = if provider {
+        ("unsupported", "provider_no_account")
+    } else {
+        ("unauthorized", "login_required")
+    };
+    assert_eq!(value["state"], state);
+    assert_eq!(value["reason"], reason);
+    println!("额度诊断已核对 {reason}");
     assert_eq!(value["windows"], json!([]));
 }

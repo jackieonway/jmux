@@ -38,3 +38,19 @@ python -X utf8 tests/windows_quota.py
 升级后若程序位置改变，请从设置中确认修复采集路径。切换 CLI 配置目录、实例数据目录、卸载或退回旧程序前先停用采集并确认状态栏已恢复。用户后续替换的状态栏不会被回写。配置目录身份不匹配、无法验证或记录损坏时须先核实原目录和状态栏，保留用户修改。没有新增服务环境变量、表或数据迁移。
 
 补充验证用原生 ConPTY 启动 2.1.358 的隔离 CLI。临时配置目录继承权限过宽时拒绝接入，单独限制新建测试目录权限后通过配置检查。15 秒内未观察到 CLI 就绪和自动采集，保留为待验。本轮未使用真实付费账号读取配额，也未在日常 Claude 进程启用状态栏。实际付费额度、原生 CLI 自动触发、手机展示、升级安装和四环境同版交付仍由 P21 单列。
+
+## 额度诊断复验
+
+Windows 11 和官方 Codex 0.180.0 的两个全新测试目录均在额度接口收到认证错误。服务在此类错误后调用同一已验证控制端的 `account/read`，使用 `refreshToken: false`，两次读取共用三秒超时。只区分账号类型和认证要求，不向前端发送账号资料。正常额度响应不额外读取账号。
+
+- 默认服务要求 OpenAI 登录，空账号显示“需要登录 Codex”。自定义服务无需 OpenAI 登录，空账号显示“请在服务商后台查看额度”。API 密钥及其他受支持的外部账号类型由服务商提供用量。以上状态不显示进度和百分比。
+- 查询被拒绝、身份校验失败、控制端点归属不可信、离线、超时、未提供窗口与数据异常分别显示处理提示。未读取第三方服务用量，不自动登录或修改账号。
+- `python -X utf8 tests/windows_quota.py` 自动建立并清理两个隔离环境，Windows 11 两项通过。另运行 `cargo test --offline --locked --bin jmux -- windows_quota::tests::codex_windows_filter_private_fields windows_quota::tests::account_diagnosis_is_redacted redacted_quota_error`，三项通过。WSL2 格式、严格 Clippy、Rust 67 项、Web 构建以及 windows-quota、status、capabilities 浏览器回归通过，包含 320 像素宽度和中英文文案。
+
+## Windows 本地额度与 Linux 对齐
+
+Windows 首先读取当前 Codex 控制端对应的 `CODEX_HOME/sessions`，与 Linux 共用最近一次 `token_count.rate_limits` 的解析、采集时间、重置、过期及耗尽判定。只展示窗口字段。若最新记录无可用窗口，继续查询官方额度接口，认证错误才执行上节的只读账号诊断。历史记录不覆盖最新的空额度事件。整个查询共享三秒预算。
+
+- 逐级固定本地目录，拒绝重解析点、硬链接、跨用户会话、非日期目录和不符合 Codex 文件名格式的记录。若 CODEX_HOME 本身不归当前用户，必须再核验同根控制目录及 AF_UNIX 端点的用户身份和私有 ACL。sessions、下级日期目录及每个文件仍须归当前用户所有。只检查最多 21 个日期目录、12 个文件及每个文件末尾 2 MiB，另设 96 个目录句柄、8192 个目录项及两个并发读取上限。
+- Windows 11 原生 `cargo test --offline --locked --bin jmux -- windows_rollout_contract rollout_windows_only_and_latest_record codex_windows_filter_private_fields account_diagnosis_is_redacted redacted_quota_error` 五项通过。包括私有字段过滤、无端点读取、拒绝硬链接、目录联接、错误文件名及尾部上限。首次联接夹具使用混合斜杠导致 mklink 失败，改用本机分隔符后通过。独立 `python -X utf8 tests/windows_quota.py` 两种无本地记录的账号诊断通过。WSL2 格式、严格 Clippy、68 项 Rust 测试通过。
+- 经授权在本机执行 `windows_quota::rollout::tests::local_windows_metadata` 的只读核验，近期记录含 token_count、可读 rate_limits，且最新事件存在可用窗口。未输出原文、用量数值、用户标识或路径。该忽略测试需显式设置 `JMUX_TEST_LOCAL_QUOTA_METADATA=1`，普通测试无需使用真实目录。

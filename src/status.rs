@@ -318,95 +318,7 @@ impl StatusSampler {
 // Codex quota (rollout token_count events)
 // ---------------------------------------------------------------------------
 
-fn parse_codex_rate_limit_line(line: &str) -> Option<Value> {
-    if !line.contains("\"token_count\"") {
-        return None;
-    }
-    let entry: Value = serde_json::from_str(line).ok()?;
-    let payload = entry.get("payload")?;
-    if payload.get("type").and_then(|v| v.as_str()) != Some("token_count") {
-        return None;
-    }
-    let timestamp = entry.get("timestamp").and_then(|v| v.as_str())?;
-    let captured_at = crate::transcript::parse_iso_ms(timestamp)?;
-    let limits_value = payload.get("rate_limits");
-    let limits = match limits_value {
-        None | Some(Value::Null) => {
-            return Some(
-                json!({ "capturedAt": captured_at, "rateLimits": Value::Null, "unreadable": false }),
-            );
-        }
-        Some(Value::Object(obj)) => obj,
-        Some(_) => {
-            return Some(
-                json!({ "capturedAt": captured_at, "rateLimits": Value::Null, "unreadable": true }),
-            );
-        }
-    };
-    let mut windows = Vec::new();
-    let mut unrecognized = false;
-    for id in ["primary", "secondary"] {
-        let Some(raw) = limits.get(id) else { continue };
-        let mut parsed_window = None;
-        if let Some(raw_obj) = raw.as_object() {
-            if let Some(used) = raw_obj.get("used_percent").and_then(|v| v.as_f64()) {
-                if used.is_finite() {
-                    let window_minutes = raw_obj
-                        .get("window_minutes")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| *v > 0.0);
-                    let resets_at = if let Some(r) = raw_obj
-                        .get("resets_at")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| *v > 0.0)
-                    {
-                        Some((r * 1000.0) as i64)
-                    } else {
-                        raw_obj
-                            .get("resets_in_seconds")
-                            .and_then(|v| v.as_f64())
-                            .filter(|v| *v >= 0.0)
-                            .map(|s| captured_at + (s * 1000.0) as i64)
-                    };
-                    parsed_window = Some(json!({
-                        "id": id,
-                        "windowMinutes": window_minutes,
-                        "usedPercent": used.max(0.0),
-                        "resetsAt": resets_at,
-                    }));
-                }
-            }
-        }
-        if let Some(w) = parsed_window {
-            windows.push(w);
-        } else {
-            unrecognized = true;
-        }
-    }
-    if windows.is_empty() {
-        let unreadable = unrecognized || !limits.contains_key("primary");
-        return Some(
-            json!({ "capturedAt": captured_at, "rateLimits": Value::Null, "unreadable": unreadable }),
-        );
-    }
-    Some(json!({
-        "capturedAt": captured_at,
-        "rateLimits": {
-            "windows": windows,
-            "limitReached": limits.get("rate_limit_reached_type").map(|v| !v.is_null()).unwrap_or(false),
-        },
-        "unreadable": false,
-    }))
-}
-
-fn latest_codex_event(text: &str) -> Option<Value> {
-    for line in text.lines().rev() {
-        if let Some(event) = parse_codex_rate_limit_line(line) {
-            return Some(event);
-        }
-    }
-    None
-}
+use crate::codex::quota::{latest_codex_event, read_tail_text, snapshot, MAX_DAYS, MAX_FILES};
 
 fn recent_rollout_files(sessions_dir: &Path) -> Vec<(PathBuf, u64, i64)> {
     fn numeric_dirs_desc(dir: &Path) -> Vec<(i64, PathBuf)> {
@@ -431,7 +343,7 @@ fn recent_rollout_files(sessions_dir: &Path) -> Vec<(PathBuf, u64, i64)> {
         for (_, month) in numeric_dirs_desc(&year) {
             for (_, day) in numeric_dirs_desc(&month) {
                 day_dirs.push(day);
-                if day_dirs.len() >= 21 {
+                if day_dirs.len() >= MAX_DAYS {
                     break 'outer;
                 }
             }
@@ -460,33 +372,13 @@ fn recent_rollout_files(sessions_dir: &Path) -> Vec<(PathBuf, u64, i64)> {
                 }
             }
         }
-        if files.len() >= 12 {
+        if files.len() >= MAX_FILES {
             break;
         }
     }
     files.sort_by_key(|item| std::cmp::Reverse(item.2));
-    files.truncate(12);
+    files.truncate(MAX_FILES);
     files
-}
-
-fn read_tail_text(path: &Path, size: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path).ok()?;
-    let tail_bytes: u64 = 2 * 1024 * 1024;
-    let length = size.min(tail_bytes);
-    if size > length {
-        file.seek(SeekFrom::Start(size - length)).ok()?;
-    }
-    let mut buf = vec![0u8; length as usize];
-    file.read_exact(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf).to_string();
-    if size > length {
-        if let Some(pos) = text.find('\n') {
-            return Some(text[pos + 1..].to_string());
-        }
-        return Some(String::new());
-    }
-    Some(text)
 }
 
 pub fn read_codex_quota() -> Value {
@@ -499,86 +391,16 @@ pub fn read_codex_quota() -> Value {
     let files = recent_rollout_files(&codex_home.join("sessions"));
     let mut events: Vec<Value> = Vec::new();
     for (path, size, _mtime) in files {
-        if let Some(text) = read_tail_text(&path, size) {
+        if let Some(text) = fs::File::open(path)
+            .ok()
+            .and_then(|f| read_tail_text(f, size))
+        {
             if let Some(event) = latest_codex_event(&text) {
                 events.push(event);
             }
         }
     }
-    let now = now_ms();
-    events.sort_by(|a, b| {
-        b.get("capturedAt")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .cmp(&a.get("capturedAt").and_then(|v| v.as_i64()).unwrap_or(0))
-    });
-    let Some(latest) = events.first() else {
-        return json!({ "provider": "codex", "state": "waiting", "capturedAt": null, "windows": [] });
-    };
-    let with_limits = events
-        .iter()
-        .find(|e| e.get("rateLimits").map(|v| v.is_object()).unwrap_or(false));
-    let latest_captured = latest.get("capturedAt").and_then(|v| v.as_i64());
-    let latest_unreadable = latest
-        .get("unreadable")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let Some(with_limits) = with_limits else {
-        return json!({
-            "provider": "codex",
-            "state": if latest_unreadable { "unreadable" } else { "unsupported" },
-            "capturedAt": latest_captured,
-            "windows": [],
-        });
-    };
-    if !std::ptr::eq(with_limits, latest)
-        && !latest
-            .get("rateLimits")
-            .map(|v| v.is_object())
-            .unwrap_or(false)
-    {
-        return json!({
-            "provider": "codex",
-            "state": if latest_unreadable { "unreadable" } else { "unsupported" },
-            "capturedAt": latest_captured,
-            "windows": [],
-        });
-    }
-    let rate_limits = with_limits.get("rateLimits").unwrap();
-    let raw_windows = rate_limits
-        .get("windows")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let limit_reached = rate_limits
-        .get("limitReached")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let most_used = raw_windows
-        .iter()
-        .filter_map(|w| w.get("usedPercent").and_then(|v| v.as_f64()))
-        .fold(0.0_f64, f64::max);
-    let windows: Vec<Value> = raw_windows
-        .iter()
-        .map(|w| {
-            let used = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let resets_at = w.get("resetsAt").and_then(|v| v.as_i64());
-            json!({
-                "id": w.get("id"),
-                "windowMinutes": w.get("windowMinutes"),
-                "usedPercent": used,
-                "resetsAt": resets_at,
-                "expired": resets_at.map(|r| r <= now).unwrap_or(false),
-                "exhausted": used >= 100.0 || (limit_reached && (used - most_used).abs() < f64::EPSILON),
-            })
-        })
-        .collect();
-    json!({
-        "provider": "codex",
-        "state": "ok",
-        "capturedAt": with_limits.get("capturedAt"),
-        "windows": windows,
-    })
+    snapshot(events)
 }
 
 // ---------------------------------------------------------------------------
