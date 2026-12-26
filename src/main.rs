@@ -194,6 +194,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/diagnostics", post(routes::diagnostics::ingest))
         .route("/codex-tasks", get(routes::codex_tasks::list_tasks))
         .route("/codex-tasks/catalog", get(routes::codex_tasks::catalog))
+        .route(
+            "/codex-tasks/{id}/archived",
+            post(routes::codex_tasks::manage_archived),
+        )
         .route("/codex-tasks/{id}", get(routes::codex_tasks::task_detail))
         .route(
             "/codex-tasks/{id}/terminal",
@@ -311,6 +315,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/push/test/{id}", post(routes::settings::push_test_path));
 
     let providers_api = Router::new()
+        .route(
+            "/initial/{kind}",
+            post(routes::providers::initial_suggestions),
+        )
         .route("/models", get(routes::providers::models))
         .route(
             "/dedicated",

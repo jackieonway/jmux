@@ -5,7 +5,7 @@ use super::{
 use crate::errors::AppError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-fn skills(page: &Value, cwd: &str) -> Result<Vec<Value>, AppError> {
+pub(super) fn skills(page: &Value, cwd: &str) -> Result<Vec<Value>, AppError> {
     let row = page["data"]
         .as_array()
         .and_then(|r| r.iter().find(|r| r["cwd"] == cwd))

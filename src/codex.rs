@@ -29,6 +29,13 @@ pub struct CodexTasks {
 }
 
 impl CodexTasks {
+    pub async fn initial_skills(&self, cwd: &str) -> Result<Value, AppError> {
+        let page = self
+            .rpc("skills/list", json!({"cwds":[cwd],"forceReload":false}))
+            .await?;
+        Ok(json!({"skills":options::skills(&page,cwd)?}))
+    }
+
     pub fn new() -> Self {
         let home = std::env::var("CODEX_HOME")
             .ok()

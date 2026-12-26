@@ -63,6 +63,7 @@ pub struct Runtime {
 pub struct StartTask<'a> {
     pub cwd: &'a str,
     pub prompt: &'a str,
+    pub skill_ids: &'a [Value],
     pub name: &'a str,
     pub permission: &'a str,
     pub model: &'a str,
@@ -104,6 +105,7 @@ impl Registry {
         let StartTask {
             cwd,
             prompt,
+            skill_ids,
             name,
             permission,
             model,
@@ -209,8 +211,24 @@ impl Registry {
                 Some(permit.clone()),
             )
             .await;
-        let body = json!({"text":prompt,"expectedTurnId":null,"lastStoredTurnId":null});
-        if rt.send_message(&body, permit).await.is_err() {
+        let mut body = json!({"text":prompt,"expectedTurnId":null,"lastStoredTurnId":null});
+        if !skill_ids.is_empty() {
+            body["skillIds"] = json!(skill_ids);
+        }
+        let (verb, args) = prompt
+            .split_once(char::is_whitespace)
+            .unwrap_or((prompt, ""));
+        let initial = match verb {
+            "" if skill_ids.is_empty() => Ok(Value::Null),
+            "/review" | "/goal" if skill_ids.is_empty() => {
+                body["command"] = json!(&verb[1..]);
+                body["instructions"] = json!(args.trim());
+                body["objective"] = json!(args.trim());
+                rt.command(&body, permit).await
+            }
+            _ => rt.send_message(&body, permit).await,
+        };
+        if initial.is_err() {
             rt.release(&view);
             return Err(AppError::new(
                 502,

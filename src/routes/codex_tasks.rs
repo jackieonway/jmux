@@ -74,8 +74,45 @@ pub async fn catalog(State(state): State<Arc<AppState>>, headers: HeaderMap, uri
         Ok(c) => c,
         Err(_) => return bare_bad_request(),
     };
-    match state.codex.catalog(cursor.as_deref()).await {
+    match state
+        .codex
+        .catalog(
+            cursor.as_deref(),
+            query_string(&params, "archived").as_deref() == Some("true"),
+        )
+        .await
+    {
         Ok(value) => json_response(StatusCode::OK, &value),
+        Err(err) => err.into_response(),
+    }
+}
+
+pub async fn manage_archived(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    if let Err(err) = require_thread_id(&id) {
+        return err.into_response();
+    }
+    let delete = match parse_json_body(&body) {
+        Ok(v) if v["action"] == "restore" => false,
+        Ok(v) if v["action"] == "delete" => true,
+        Ok(_) => return bare_bad_request(),
+        Err(err) => return err.into_response(),
+    };
+    // Serialize archive-management mutations so a concurrent restore cannot race a delete.
+    static MANAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MANAGE.lock().await;
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match state.codex.manage_archived(&id, delete).await {
+        Ok(_) => json_response(StatusCode::OK, &json!({"ok":true})),
         Err(err) => err.into_response(),
     }
 }

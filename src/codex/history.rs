@@ -13,6 +13,71 @@ fn summary(thread: &Value) -> Value {
     json!({"id":thread["id"],"title":thread["name"].as_str().or(thread["preview"].as_str()),
         "cwd":thread["cwd"],"status":thread["status"]["type"].as_str().or(thread["status"].as_str()),"activeFlags":thread["status"]["activeFlags"],"projectId":thread["projectId"],"updatedAt":thread["updatedAt"],"parentThreadId":thread["parentThreadId"],"agentNickname":thread["agentNickname"],"agentRole":thread["agentRole"]})
 }
+// Async questions are delivered on agent messages, independently of blocking RPC prompts.
+fn async_questions(item: &Value) -> Option<Value> {
+    if item["type"] != "agentMessage" {
+        return None;
+    }
+    let questions = item["questions"].as_array()?;
+    if questions.is_empty() || questions.len() > 16 {
+        return None;
+    }
+    let mut result = Vec::new();
+    for (index, q) in questions.iter().enumerate() {
+        let title = q["title"].as_str()?;
+        if title.trim().is_empty() || title.len() > 8000 || q["isSecret"] == true {
+            return None;
+        }
+        let mut question = json!({"id":index.to_string(),"question":title,"isOther":true});
+        if let Some(options) = q["options"].as_array() {
+            if options.len() > 32 {
+                return None;
+            }
+            let mut labels = Vec::new();
+            for option in options {
+                let label = option.as_str()?;
+                if label.trim().is_empty() || label.len() > 4000 {
+                    return None;
+                }
+                labels.push(json!({"label": label}));
+            }
+            if !labels.is_empty() {
+                question["options"] = json!(labels);
+            }
+        }
+        result.push(question);
+    }
+    Some(json!(result))
+}
+
+fn pending_questions(messages: &Value, latest: &Value) -> Option<Value> {
+    if !latest.is_string() {
+        return None;
+    }
+    for row in messages.as_array()?.iter().rev() {
+        if &row["turnId"] != latest || row["type"] == "userMessage" {
+            return None;
+        }
+        if row["questions"].is_array() {
+            return Some(
+                json!({"kind":"questions","token":format!("async:{}:{}",latest,row["id"]),"questions":row["questions"],"description":row["text"]}),
+            );
+        }
+    }
+    None
+}
+
+#[test]
+fn project_unanswered_async_questions_only_for_latest_turn() {
+    let mut rows=entries(&json!({"data":[{"turnId":"a","item":{"type":"agentMessage","id":"msg","delivery":"async","questions":[{"title":"Pick","options":["One","Two"],"private":"ignored"},{"title":"Why?","options":null}]}}]}),false).unwrap();
+    let card = pending_questions(&json!(rows), &json!("a")).unwrap();
+    assert_eq!(card["questions"][0]["options"][1]["label"], "Two");
+    assert!(!card.to_string().contains("private"));
+    assert!(pending_questions(&json!(rows), &json!("b")).is_none());
+    rows.push(json!({"type":"userMessage","turnId":"a"}));
+    assert!(pending_questions(&json!(rows), &json!("a")).is_none());
+}
+
 fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
     let mut seen = HashSet::new();
     let mut list = Vec::new();
@@ -46,6 +111,10 @@ fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
                     })
                     .collect();
                 list.push(json!({"turnId":turn,"id":id,"type":"reasoning","summary":summary}));
+                continue;
+            }
+            if let Some(questions) = async_questions(item) {
+                list.push(json!({"turnId":turn,"id":id,"type":"agentMessage","text":item["text"],"questions":questions}));
                 continue;
             }
             list.push(json!({"turnId":turn,"id":id,"type":item["type"],"images":super::images::references(item),"content":item["content"].as_array().map(|parts|parts.iter().filter(|p|p["type"]=="text").map(|p|json!({"text":p["text"]})).collect::<Vec<_>>()),"text":item["text"],"name":item["name"],"command":item["command"].as_str().map(|s|s.chars().take(16384).collect::<String>()),"output":item["aggregatedOutput"].as_str().map(|s|s.chars().take(32768).collect::<String>()),"commandStatus":item["status"],"exitCode":item["exitCode"],"changes":item["changes"].as_array().map(|changes| changes.iter().take(50).map(|c| json!({"path":c["path"],"kind":c["kind"],"diff":c["diff"].as_str().map(|v|v.chars().take(32768).collect::<String>())})).collect::<Vec<_>>()),"agentTool":item["tool"],"receiverThreadIds":item["receiverThreadIds"],"agentsStates":item["agentsStates"],"agentThreadId":item["agentThreadId"],"agentPath":item["agentPath"],"agentKind":item["kind"]}));
@@ -132,8 +201,10 @@ impl CodexTasks {
         }
         Ok(json!({"tasks":tasks,"nextCursor":value["nextCursor"]}))
     }
-    pub async fn catalog(&self, cursor: Option<&str>) -> Result<Value, AppError> {
-        let page = self.rpc("thread/list", scope(cursor)).await?;
+    pub async fn catalog(&self, cursor: Option<&str>, archived: bool) -> Result<Value, AppError> {
+        let mut params = scope(cursor);
+        params["archived"] = json!(archived);
+        let page = self.rpc("thread/list", params).await?;
         let tasks: Vec<_> = page["data"]
             .as_array()
             .ok_or_else(stale)?
@@ -141,6 +212,30 @@ impl CodexTasks {
             .map(summary)
             .collect();
         Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
+    }
+    pub async fn manage_archived(&self, id: &str, delete: bool) -> Result<Value, AppError> {
+        let mut params = scope(None);
+        params["archived"] = json!(true);
+        params["includedThreadIds"] = json!([id]);
+        params["useStateDbOnly"] = json!(true);
+        let page = self.rpc("thread/list", params).await?;
+        if !page["data"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["id"] == id
+                    && matches!(row["status"]["type"].as_str(), Some("idle" | "notLoaded"))
+            })
+        }) {
+            return Err(stale());
+        }
+        self.rpc(
+            if delete {
+                "thread/delete"
+            } else {
+                "thread/unarchive"
+            },
+            json!({"threadId":id}),
+        )
+        .await
     }
     pub async fn view(&self, session: &Session, id: &str) -> Result<Value, AppError> {
         self.snapshot_for(session, id, None).await
@@ -205,6 +300,9 @@ impl CodexTasks {
         };
         let snap = rt.snapshot.lock().unwrap();
         result["prompts"] = json!(snap.prompts.values().map(prompts::card).collect::<Vec<_>>());
+        if snap.prompts.is_empty() && latest["status"] != "interrupted" {
+            result["asyncQuestion"] = json!(pending_questions(&result["messages"], &latest["id"]));
+        }
         result["interruption"] = if latest["status"] == "interrupted" {
             json!("interrupted")
         } else if latest["status"] == "inProgress"

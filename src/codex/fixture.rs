@@ -411,6 +411,7 @@ async fn native_start_from_prompt() {
             runtime::StartTask {
                 cwd: "/tmp",
                 prompt: "initial task",
+                skill_ids: &[],
                 name: "demo",
                 permission: "full",
                 model: "",

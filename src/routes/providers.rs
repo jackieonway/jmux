@@ -23,17 +23,26 @@ pub(crate) const TERMINAL_LIMIT: usize = 16;
 const MAX_SPAWN_PROMPT_LENGTH: usize = 16_000;
 
 fn valid_spawn_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 || name.eq_ignore_ascii_case("company") {
+    if name.is_empty() || name.chars().count() > 64 || name.eq_ignore_ascii_case("company") {
         return false;
     }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    if !first.is_ascii_alphanumeric() {
+    if !first.is_alphanumeric() {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+}
+
+#[test]
+fn unicode_project_names() {
+    assert!(valid_spawn_name("项目 甲-测试_v1.0"));
+    assert!(valid_spawn_name(&"甲".repeat(64)));
+    for name in ["", "../目录", "a/b", "测试\n", "Company", &"甲".repeat(65)] {
+        assert!(!valid_spawn_name(name));
+    }
 }
 
 fn expand_cwd(input: &str, home: &Path) -> Option<PathBuf> {
@@ -359,7 +368,7 @@ pub async fn spawn_external(
     };
     let body_obj = parsed.as_object().cloned().unwrap_or_default();
     let name = match body_obj.get("name").and_then(|v| v.as_str()) {
-        Some(n) if valid_spawn_name(n) => n.to_string(),
+        Some(n) if valid_spawn_name(n.trim()) => n.trim().to_string(),
         _ => {
             return AppError::new(
                 400,
@@ -489,6 +498,9 @@ pub async fn spawn_external(
             }
         }
     }
+    if cli == "codex" && prompt.as_deref() == Some("/goal") {
+        return AppError::bare(400, "Goal requires an objective").into_response();
+    }
     let cwd_input = body_obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
     if cwd_input.trim().is_empty() {
         return AppError::new(400, "EMPTY_CWD", "cwd is required.").into_response();
@@ -510,7 +522,15 @@ pub async fn spawn_external(
             {
                 return Err(AppError::bare(403, "Disabled"));
             }
-            if cli == "codex" && prompt.is_some() {
+            if cli == "codex" && (prompt.is_some() || parsed["kind"] == "codex") {
+                let skill_ids = parsed
+                    .get("skillIds")
+                    .and_then(|s| s.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if skill_ids.len() > 8 || skill_ids.iter().any(|v| !v.is_string()) {
+                    return Err(AppError::bare(400, "Invalid skills"));
+                }
                 return state
                     .codex
                     .registry
@@ -520,6 +540,7 @@ pub async fn spawn_external(
                         crate::codex::runtime::StartTask {
                             cwd: &cwd,
                             prompt: prompt.as_deref().unwrap_or_default(),
+                            skill_ids,
                             name: &name,
                             permission,
                             model,
@@ -545,6 +566,63 @@ pub async fn spawn_external(
         .await;
     match result {
         Ok(data) => json_response(StatusCode::CREATED, &json!({"data":data})),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// New sessions have no view token yet. Reopen the selected workspace for
+/// each read and return only the same file names and skill metadata as chat.
+pub async fn initial_suggestions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(kind): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    let result: Result<serde_json::Value, AppError> = async {
+        let data = parse_json_body(&body)?;
+        let invalid = || AppError::bare(400, "Invalid suggestion request");
+        let cwd = validate_cwd(
+            data["expectedRoot"].as_str().ok_or_else(invalid)?,
+            &crate::config::workspace_home(),
+        )
+        .ok_or_else(invalid)?;
+        match (kind.as_str(), data["cli"].as_str()) {
+            ("skills", Some("claude")) => {
+                Ok(json!({"skills":crate::transcript::discover_session_skills(Some(&cwd))}))
+            }
+            ("skills", Some("codex")) if crate::capabilities::Capability::Task.enabled() => {
+                state.codex.initial_skills(&cwd).await
+            }
+            ("files", Some("codex" | "claude")) => {
+                let dir = data["directory"].as_str().ok_or_else(invalid)?;
+                if !Path::new(dir).starts_with(&cwd)
+                    || Path::new(dir)
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return Err(invalid());
+                }
+                let relative = dir.strip_prefix('/').ok_or_else(invalid)?;
+                if let Some(q) = data["query"].as_str().filter(|v| !v.is_empty()) {
+                    crate::transcript::search_files(relative, q).await
+                } else {
+                    crate::transcript::list_workspace_files(
+                        Some("/"),
+                        Some("/"),
+                        Some(relative),
+                        data["page"].as_i64(),
+                    )
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+    .await;
+    match result {
+        Ok(data) => json_response(StatusCode::OK, &data),
         Err(e) => e.into_response(),
     }
 }

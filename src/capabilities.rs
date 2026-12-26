@@ -106,6 +106,7 @@ fn required(path: &str) -> Option<Capability> {
             if path.ends_with("/messages")
                 || path.ends_with("/interrupt")
                 || path.ends_with("/commands")
+                || path.ends_with("/archived")
             {
                 Task
             } else {
