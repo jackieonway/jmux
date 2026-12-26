@@ -65,8 +65,12 @@ export function NewSession({
     return () => c.abort();
   }, [form.cli,allowed,codexControl,server.providers]);
   type Directory = {name:string;path:string};
-  type DirectoryPage = {home:string;suggestions:string[];hasMore?:boolean;exact?:boolean;current?:string;parent?:string|null;entries?:Directory[];directoryId?:string};
+  type Workspace = {id:string; path:string};
+  type DirectoryPage = {home:string;roots?:Workspace[];rootId?:string;suggestions:string[];hasMore?:boolean;exact?:boolean;current?:string;parent?:string|null;entries?:Directory[];directoryId?:string};
   const [page,setPage] = useState<DirectoryPage>();
+  const [roots,setRoots] = useState<Workspace[]>([]);
+  const [selectedRoot,setSelectedRoot] = useState<string>();
+  const rootId = selectedRoot ?? roots[0]?.id;
   const [homeId,setHomeId] = useState<string>();
   const [dirs, show] = useState<Directory[]>([]),
     [state, set] = useState<"ready" | "busy" | "invalid" | "exited" | "unknown">("ready");
@@ -92,6 +96,18 @@ export function NewSession({
   const browsing = menu.panel === "directory";
   const prefix = browsing ? browse : "~";
   function move(path: string) { setBrowse(path); search(""); setDirPage(0); }
+  function changeRoot(id:string) {
+    const root = roots.find(item => item.id === id);
+    if (!root || id === rootId) return;
+    setSelectedRoot(id);
+    edit(previous => ({...previous, cwd:undefined, directoryId:undefined}));
+    setHome(root.path);
+    setHomeId(undefined);
+    setPage(undefined);
+    setDirState("loading");
+    setValidated("");
+    move("~");
+  }
   useEffect(() => {
     if (!allowed) return;
     setPage(undefined); show([]); setMore(false); setDirState("loading");
@@ -99,11 +115,17 @@ export function NewSession({
     const timer = setTimeout(async () => {
       try {
         const params = new URLSearchParams({prefix,...(windows ? {} : {scope:"account"}),q:browsing ? query : "",page:String(dirPage),hidden:hidden ? "1" : "0"});
+        if (selectedRoot) params.set("rootId",selectedRoot);
         const {data} = await read<{data:DirectoryPage}>(
           `/api/providers/fs/dir-suggestions?${params}`, AbortSignal.any([c.signal,AbortSignal.timeout(8000)]));
         if (!Array.isArray(data?.suggestions) || typeof data.home !== "string") throw Error();
         if (c.signal.aborted) return;
         if (windows && (!data.current || !data.directoryId || !Array.isArray(data.entries))) throw Error();
+        if (selectedRoot && data.rootId !== selectedRoot) throw Error();
+        if (data.roots !== undefined) {
+          if (!Array.isArray(data.roots) || !data.roots.some(r => r.id === data.rootId && r.path === data.home)) throw Error();
+          setRoots(data.roots);
+        }
         setPage(data);
         if (prefix === "~") setHomeId(data.directoryId);
         setHome(data.home);
@@ -113,7 +135,7 @@ export function NewSession({
       } catch { if (!c.signal.aborted) setDirState("error"); }
     }, 150);
     return () => {clearTimeout(timer); c.abort();};
-  }, [prefix, browsing, query, allowed, hidden, dirPage, retry, windows]);
+  }, [prefix, browsing, query, allowed, hidden, dirPage, retry, windows, selectedRoot]);
   const absolute = windows ? page?.current ?? "" : browse.startsWith("/") ? browse : home && (browse === "~" ? home : `${home}/${browse.replace(/^~\//, "")}`);
   const current = absolute.replace(/\/+/g, "/").replace(/\/+$/, "");
   const parent = windows ? page?.parent : current ? current.slice(0, current.lastIndexOf("/")) || "/" : undefined;
@@ -131,7 +153,7 @@ export function NewSession({
         redirect: "error",
         body: JSON.stringify({
           ...form,
-          name, cwd, directoryId,
+          name, cwd, rootId, directoryId,
           kind: task ? "codex" : "terminal",
           skillIds: task ? selectedSkills.map(s=>s.id) : undefined,
           fullAccess: form.permission === "full",
@@ -170,6 +192,12 @@ export function NewSession({
     <main className="launch-workspace p-4">
       {browsing && <Panel sheet className="workspace-browser" label={t("选择工作目录", "Choose working directory")} close={menu.back}>
         <header><h2>{t("选择工作目录", "Choose working directory")}</h2><button type="button" aria-label={t("关闭", "Close")} onClick={menu.back}>×</button></header>
+        {roots.length > 1 && <label className="workspace-path">
+          {t("工作区", "Workspace")}
+          <select className="w-full min-w-0" value={rootId} onChange={event => changeRoot(event.target.value)}>
+            {roots.map(root => <option key={root.id} value={root.id}>{root.path}</option>)}
+          </select>
+        </label>}
         <label className="workspace-path"><span className="sr-only">{t("目录路径", "Directory path")}</span><input value={browse === "~" ? (home || "~") : browse} onChange={e => move(e.target.value)} autoComplete="off" spellCheck={false} /></label>
         <label className="workspace-search"><Icon name="search" size={17} /><input type="search" aria-label={t("搜索子目录", "Search folders")} placeholder={t("搜索当前目录", "Search current directory")} value={query} onChange={e => {search(e.target.value);setDirPage(0);}} /></label>
         <div className="workspace-nav"><button type="button" onClick={() => move("~")}>{t("主目录", "Home")}</button><button type="button" disabled={!parent} onClick={() => parent && move(parent)}>{t("上一级", "Parent")}</button><button type="button" aria-pressed={hidden} onClick={() => {setHidden(!hidden);setDirPage(0);}}>{t("隐藏目录", "Hidden folders")}</button></div>

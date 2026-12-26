@@ -563,8 +563,21 @@ pub async fn spawn_external(
         return AppError::new(400, "EMPTY_CWD", "cwd is required.").into_response();
     }
     #[cfg(windows)]
-    let Some(home) = crate::workspace::windows::configured() else {
+    let Some(roots) = crate::workspace::windows::workspaces() else {
         return AppError::new(403, "WORKSPACE_REQUIRED", "请配置本地工作区").into_response();
+    };
+    #[cfg(windows)]
+    let home = {
+        let id = match body_obj.get("rootId") {
+            None => None,
+            Some(serde_json::Value::String(id)) => Some(id.as_str()),
+            _ => return AppError::bare(400, "Invalid workspace").into_response(),
+        };
+        let Some(root) = roots.select(id) else {
+            return AppError::new(409, "WORKSPACE_CHANGED", "工作区已改变，请重新选择。")
+                .into_response();
+        };
+        root
     };
     #[cfg(windows)]
     let cwd = cwd_input.to_owned();
@@ -631,7 +644,7 @@ pub async fn spawn_external(
                     user: session.user.id,
                     name: name.clone(),
                     cli: cli.clone(),
-                    root: home,
+                    root: home.path.clone(),
                     cwd,
                     directory_id: parsed["directoryId"].as_str().unwrap_or_default().into(),
                     prompt: prompt.unwrap_or_default(),
@@ -736,13 +749,8 @@ pub async fn dir_suggestions(
     }
     let params = query_params(&uri);
     #[cfg(windows)]
-    let Some(home) = crate::workspace::windows::configured() else {
-        return AppError::new(
-            403,
-            "WORKSPACE_REQUIRED",
-            "请设置本地工作区 JMUX_WORKSPACE_HOME",
-        )
-        .into_response();
+    let Some(roots) = crate::workspace::windows::workspaces() else {
+        return AppError::new(403, "WORKSPACE_REQUIRED", "请配置本地工作区").into_response();
     };
     #[cfg(not(windows))]
     let home = if params.get("scope").is_some_and(|v| v == "account") {
@@ -752,13 +760,19 @@ pub async fn dir_suggestions(
     };
     let prefix = params.get("prefix").map(String::as_str).unwrap_or_default();
     let page = params.get("page").and_then(|v| v.parse().ok()).unwrap_or(0);
-    match directory_page_matching(
-        &home,
+    let hidden = params.get("hidden").is_some_and(|v| v == "1");
+    let query = params.get("q").map(String::as_str).unwrap_or("");
+    #[cfg(windows)]
+    let result = roots.browse(
+        params.get("rootId").map(String::as_str),
         prefix,
         page,
-        params.get("hidden").is_some_and(|v| v == "1"),
-        params.get("q").map(String::as_str).unwrap_or(""),
-    ) {
+        hidden,
+        query,
+    );
+    #[cfg(not(windows))]
+    let result = directory_page_matching(&home, prefix, page, hidden, query);
+    match result {
         Some(data) => json_response(StatusCode::OK, &json!({"success":true,"data":data})),
         None => AppError::bare(400, "Directory unavailable").into_response(),
     }
@@ -773,9 +787,6 @@ fn directory_page(
 ) -> Option<serde_json::Value> {
     directory_page_matching(home, input, page, hidden, "")
 }
-
-#[cfg(windows)]
-use crate::workspace::windows::page as directory_page_matching;
 
 #[cfg(not(windows))]
 fn directory_page_matching(

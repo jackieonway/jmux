@@ -58,6 +58,11 @@ async fn wait_for(ws: &mut Socket, s: &str) {
 async fn shell_contract() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     if std::env::var_os("JMUX_TEST_SHELL_CHILD").is_none() {
+        let home = root.join("工作区 甲");
+        let extra = root.join("工作区 乙");
+        for base in [&home, &extra] {
+            std::fs::create_dir_all(base.join("同名 项目")).unwrap();
+        }
         let pkg = root.join("node_modules/@openai/codex");
         std::fs::create_dir_all(pkg.join("bin")).unwrap();
         std::fs::write(
@@ -65,11 +70,12 @@ async fn shell_contract() {
             r#"{"name":"@openai/codex","bin":{"codex":"bin/codex.js"}}"#,
         )
         .unwrap();
-        std::fs::write(pkg.join("bin/codex.js"),r#"process.stdin.setRawMode(true);process.stdin.on('data',b=>process.stdout.write('ECHO='+b+';'));process.stdout.write('TTY-READY')"#).unwrap();
+        std::fs::write(pkg.join("bin/codex.js"),r#"if(!require('fs').existsSync('selected-root'))process.exit(2);process.stdin.setRawMode(true);process.stdin.on('data',b=>process.stdout.write('ECHO='+b+';'));process.stdout.write('TTY-READY')"#).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::windows_shell_test::shell_contract"])
             .env("JMUX_CLI_PATH", &root)
-            .env("JMUX_WORKSPACE_HOME", &root)
+            .env("JMUX_WORKSPACE_HOME", &home)
+            .env("JMUX_WORKSPACE_ROOTS", json!([extra]).to_string())
             .env("JMUX_TEST_SHELL_CHILD", "1")
             .env("JMUX_READ_ONLY", "0")
             .env("JMUX_TERMINAL_WRITE", "1")
@@ -128,7 +134,46 @@ async fn exercise() {
         page["current"],
         std::env::var("JMUX_WORKSPACE_HOME").unwrap()
     );
-    let payload = json!({"kind":"terminal","cli":"codex","name":"fixture","operationId":uuid::Uuid::new_v4().to_string(),"cwd":page["current"],"directoryId":page["directoryId"],"prompt":"中 & text"});
+    let extra = &page["roots"][1];
+    let id = extra["id"].as_str().unwrap();
+    let project = std::path::PathBuf::from(extra["path"].as_str().unwrap()).join("同名 项目");
+    let encoded: String = project
+        .to_str()
+        .unwrap()
+        .bytes()
+        .map(|v| format!("%{v:02X}"))
+        .collect();
+    let path = format!("/api/providers/fs/dir-suggestions?scope=account&prefix={encoded}");
+    // account 不能从主根越界，即便该路径另有显式授权。
+    assert_eq!(call(&router, signed("GET", &path, &a)).await.0, 400);
+    let path = format!("{path}&rootId={id}");
+    let browse = || async {
+        let (status, body) = call(&router, signed("GET", &path, &a)).await;
+        assert_eq!(status, 200);
+        let data = serde_json::from_str::<Value>(&body).unwrap()["data"].clone();
+        assert_eq!(data["current"], json!(project));
+        json!({"kind":"terminal","cli":"codex","name":"fixture","operationId":uuid::Uuid::new_v4().to_string(),
+            "cwd":data["current"],"rootId":data["rootId"],"directoryId":data["directoryId"],"prompt":"中 & text"})
+    };
+    let old = browse().await;
+    std::fs::rename(&project, project.with_file_name("old")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("selected-root"), "").unwrap();
+    let payload = browse().await;
+    assert_ne!(old["directoryId"], payload["directoryId"]);
+    let mut invalid = payload.clone();
+    invalid["rootId"] = json!("unknown");
+    for bad in [old, invalid] {
+        let mut req = signed("POST", "/api/providers/dedicated", &a);
+        *req.body_mut() = Body::from(bad.to_string());
+        let (status, body) = call(&router, req).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["code"],
+            "WORKSPACE_CHANGED"
+        );
+        assert!(state.terminals.list(user.id).is_empty());
+    }
     let mut id = String::new();
     for _ in 0..2 {
         let mut req = signed("POST", "/api/providers/dedicated", &a);

@@ -6,7 +6,14 @@
 
 Windows 验证版在 `doctor` 和启动时先查 `JMUX_CLI_PATH`（分号分隔的可信绝对目录），再查 PATH 和已知目录，含 `%LOCALAPPDATA%\OpenAI\Codex\bin`、`%APPDATA%\npm` 与用户的 `.local\bin`。同组优先 exe。npm 仅识别官方包名及已知的 JS 入口，直接用 Node 运行，忽略 cmd 和 ps1 脚本。版本检查不验证登录。保持 CLI 的用户配置目录，子进程不继承 JMux 私有变量。
 
-Windows 验证版需明确设置一个本地固定磁盘上的工作区，例如 `JMUX_WORKSPACE_HOME=C:\work`。未设置时拒绝浏览和启动。工作区本身及各级目录都不能为联接或符号链接。
+Windows 需要在本地固定磁盘上指定默认工作区。仅配置 `JMUX_WORKSPACE_HOME` 时仍是单根。需要更多目录时，在私有 `jmux.env` 中添加 `JMUX_WORKSPACE_ROOTS`，值为一行 JSON 字符串数组。也可用 `setup --workspace-roots` 传入相同 JSON。路径中的反斜杠需要按 JSON 规则转义。
+
+```dotenv
+JMUX_WORKSPACE_HOME=C:\work
+JMUX_WORKSPACE_ROOTS=["D:\\项目 甲","C:\\其他工作区"]
+```
+
+运行 `doctor` 核对工作区数量，重启后在「新建 → 选择目录 → 工作区」切换。手动输入完整路径前先选目标工作区。未指定默认根时不能浏览或启动专用终端。附加根必须是目录，不能使用整个盘符、重复目录、网络路径或设备路径，所有根及子目录都拒绝联接和符号链接。附加配置无效时拒绝保存或启动。根或目录被替换后旧选择失效，需核实路径、重启并重新选择。移除附加配置或设为 `[]` 后重启即可恢复单根。目录设置约束 JMux 的浏览和启动范围，CLI 仍按实际账号和所选权限运行。
 
 ### Windows 单实例验证步骤
 

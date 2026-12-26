@@ -23,6 +23,8 @@ const VALUE_OPTIONS: &[&str] = &[
     #[cfg(windows)]
     "workspace",
     #[cfg(windows)]
+    "workspace-roots",
+    #[cfg(windows)]
     "terminal-write",
     "origin",
     "rp-id",
@@ -131,7 +133,7 @@ fn show_help() {
         "  start                      Start the JMux server (default when no command is given)"
     );
     #[cfg(windows)]
-    println!("  setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录 [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
+    println!("  setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录 [--workspace-roots JSON数组] [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
     #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
     println!("  doctor                     Check the local installation");
@@ -189,6 +191,9 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
         if let Some(dir) = env_value(options, "workspace") {
             updates.insert("JMUX_WORKSPACE_HOME".into(), Some(dir));
         }
+        if let Some(roots) = options.get("workspace-roots") {
+            updates.insert("JMUX_WORKSPACE_ROOTS".into(), Some(roots.clone()));
+        }
         if let Some(flag) = env_value(options, "terminal-write") {
             if !matches!(flag.as_str(), "0" | "1") {
                 eprintln!("--terminal-write 仅接受 0 或 1");
@@ -210,10 +215,13 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
     }
     #[cfg(windows)]
     {
-        if !crate::workspace::windows::valid_root(
+        if crate::workspace::windows::Roots::parse(
             candidate.get("JMUX_WORKSPACE_HOME").map(String::as_str),
-        ) {
-            eprintln!("请用 --workspace 指定可访问的本地固定磁盘目录。");
+            candidate.get("JMUX_WORKSPACE_ROOTS").map(String::as_str),
+        )
+        .is_none()
+        {
+            eprintln!("请用 --workspace 指定本地工作区，--workspace-roots 使用不重复的本地目录 JSON 数组。");
             return 1;
         }
         if let Err(e) = crate::windows_data::prepare(true) {
@@ -324,12 +332,10 @@ async fn run_doctor(_options: &HashMap<String, String>) -> i32 {
     #[cfg(windows)]
     {
         let cfg = &config_result.config;
-        if crate::workspace::windows::valid_root(
-            std::env::var("JMUX_WORKSPACE_HOME").ok().as_deref(),
-        ) {
-            println!("ok    工作区与数据目录权限");
+        if let Some(roots) = crate::workspace::windows::workspaces() {
+            println!("ok    工作区与数据目录权限，工作区数量 {}", roots.len());
         } else {
-            eprintln!("error 工作区不可访问或未设置");
+            eprintln!("error 工作区不可访问或配置无效，请检查 JMUX_WORKSPACE_HOME 和 JMUX_WORKSPACE_ROOTS");
             problems += 1
         }
         println!(

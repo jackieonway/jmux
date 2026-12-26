@@ -1,4 +1,4 @@
-//! 单工作区。逐级以不跟随重解析点的方式打开，浏览或创建进程期间一直持有所有祖先。
+//! 显式授权的本地工作区。逐级以不跟随重解析点的方式打开，浏览或创建进程期间一直持有所有祖先。
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,7 +40,7 @@ fn local(input: &str) -> Option<PathBuf> {
     if b.len() < 3 || b.len() > 4096 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" {
         return None;
     }
-    let mut path = PathBuf::from(&s[..3]);
+    let mut path = PathBuf::from(s[..3].to_ascii_uppercase());
     let tail = s[3..].strip_suffix('\\').unwrap_or(&s[3..]);
     if !tail.is_empty() {
         for name in tail.split('\\') {
@@ -89,6 +89,9 @@ fn pin(path: &Path, identity: &mut Sha256) -> Option<File> {
     {
         return None;
     }
+    // 同一对象被改名后，旧选择也应失效。使用句柄返回的名称，拒绝短路径别名。
+    identity.update(final_name.as_bytes());
+    identity.update([0]);
     for v in [
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
@@ -120,6 +123,10 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
             }
         }
         pins.push(pin(part, &mut id)?);
+        // 嵌套根指向同一目录时，选择凭据仍绑定当次授权的根。
+        if part == root {
+            id.update(b"\0JMux workspace root\0");
+        }
     }
     Some(Directory {
         path,
@@ -128,12 +135,81 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
     })
 }
 
-pub fn valid_root(input: Option<&str>) -> bool {
-    input.and_then(local).and_then(|p| open(&p, "")).is_some()
+#[derive(serde::Serialize)]
+struct Root {
+    path: PathBuf,
+    id: String,
+}
+
+pub struct Roots(Vec<Root>);
+
+impl Roots {
+    pub fn parse(home: Option<&str>, extra: Option<&str>) -> Option<Self> {
+        let additional: Vec<String> = serde_json::from_str(extra.unwrap_or("[]")).ok()?;
+        let mut roots = Vec::new();
+        for raw in std::iter::once(home?).chain(additional.iter().map(String::as_str)) {
+            let path = local(raw)?;
+            if !roots.is_empty() && path.parent().is_none() {
+                return None;
+            }
+            let id = open(&path, "")?.id;
+            if roots.iter().any(|r: &Root| r.id == id) {
+                return None;
+            }
+            roots.push(Root { path, id });
+        }
+        Some(Self(roots))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    // 仅旧客户端省略 rootId 时回到主根。未知标识绝不降级。
+    pub fn select(&self, id: Option<&str>) -> Option<Directory> {
+        let root = match id {
+            Some(id) => self.0.iter().find(|r| r.id == id)?,
+            None => self.0.first()?,
+        };
+        recheck(&root.path, "", &root.id)
+    }
+
+    pub fn browse(
+        &self,
+        id: Option<&str>,
+        input: &str,
+        index: usize,
+        hidden: bool,
+        query: &str,
+    ) -> Option<Value> {
+        let root = self.select(id)?;
+        let mut data = page(&root.path, input, index, hidden, query)?;
+        data["rootId"] = json!(root.id);
+        data["roots"] = json!(self.0);
+        Some(data)
+    }
+}
+
+// 进程启动时记录根身份，不持有长期目录锁。每次浏览及启动均重新核对。
+pub fn workspaces() -> Option<&'static Roots> {
+    static ROOTS: std::sync::OnceLock<Option<Roots>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let home = std::env::var("JMUX_WORKSPACE_HOME").ok()?;
+            let extra = std::env::var_os("JMUX_WORKSPACE_ROOTS");
+            Roots::parse(
+                Some(&home),
+                match &extra {
+                    Some(raw) => Some(raw.to_str()?),
+                    None => None,
+                },
+            )
+        })
+        .as_ref()
 }
 
 pub fn configured() -> Option<PathBuf> {
-    local(&std::env::var("JMUX_WORKSPACE_HOME").ok()?)
+    Some(workspaces()?.select(None)?.path)
 }
 
 pub fn recheck(root: &Path, input: &str, expected: &str) -> Option<Directory> {
@@ -201,6 +277,72 @@ mod tests {
         assert!(open(Path::new(r"C:\work"), r"D:\work").is_none());
         assert!(open(Path::new(r"C:\work"), r"C:\work2").is_none());
     }
+    #[test]
+    fn multiple_workspace_roots() {
+        let parent = std::env::temp_dir().join(format!("jmux-{}", uuid::Uuid::new_v4()));
+        let a = parent.join("工作区 甲");
+        let b = parent.join("工作区 乙");
+        for base in [&a, &b] {
+            fs::create_dir_all(base.join("同名 项目")).unwrap();
+        }
+        for i in 0..50 {
+            fs::create_dir(b.join(format!("p{i:02}"))).unwrap();
+        }
+        fs::create_dir(b.join(".隐藏")).unwrap();
+        let home = a.to_str();
+        let extra = json!([b]).to_string();
+        assert!(Roots::parse(None, Some(&extra)).is_none());
+        for invalid in [
+            json!([a]),
+            json!([b, b]),
+            json!([b.join("missing")]),
+            json!([r"\\server\dir"]),
+            json!([r"\\?\C:\dir"]),
+            json!([r"C:\"]),
+            json!([1]),
+            json!("not an array"),
+        ] {
+            assert!(Roots::parse(home, Some(&invalid.to_string())).is_none());
+        }
+        let roots = Roots::parse(home, Some(&extra)).unwrap();
+        let first = roots.browse(None, "~", 0, false, "").unwrap();
+        assert_eq!(first["home"], json!(a));
+        assert_eq!(first["roots"].as_array().unwrap().len(), 2);
+        assert_ne!(first["rootId"], first["roots"][1]["id"]);
+        let id = first["roots"][1]["id"].as_str();
+        let second = roots.browse(id, "~", 0, false, "").unwrap();
+        assert_eq!(second["home"], json!(b));
+        assert_eq!(second["entries"].as_array().unwrap().len(), 50);
+        assert_eq!(second["hasMore"], true);
+        let next = roots.browse(id, "~", 1, false, "").unwrap();
+        assert_eq!(next["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(next["entries"][0]["name"], "同名 项目");
+        assert_eq!(
+            roots.browse(id, "~", 0, true, "隐藏").unwrap()["entries"][0]["name"],
+            ".隐藏"
+        );
+        let project = b.join("同名 项目");
+        let path = project.to_str().unwrap();
+        assert!(roots.browse(None, path, 0, false, "").is_none());
+        assert!(roots
+            .browse(id, a.to_str().unwrap(), 0, false, "")
+            .is_none());
+        assert!(roots.browse(Some("unknown"), "~", 0, false, "").is_none());
+        let selected = roots.browse(id, path, 0, false, "").unwrap();
+        let sid = selected["directoryId"].as_str().unwrap();
+        assert_eq!(recheck(&b, path, sid).unwrap().path, project);
+        assert!(recheck(&project, path, sid).is_none());
+        assert!(recheck(&a, a.join("同名 项目").to_str().unwrap(), sid).is_none());
+        assert!(Roots::parse(home, None).unwrap().select(id).is_none());
+        assert!(Roots::parse(home, Some("[]")).unwrap().select(id).is_none());
+        fs::rename(&b, parent.join("old")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        assert!(roots.select(id).is_none());
+        assert!(recheck(&b, path, sid).is_none());
+        assert!(roots.select(None).is_some());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
     #[test]
     fn workspace_identity() {
         let root = std::env::temp_dir().join(format!("工作 空间-{}", uuid::Uuid::new_v4()));

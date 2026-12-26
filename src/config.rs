@@ -675,6 +675,14 @@ pub fn read_deployment_config_env() -> DeploymentConfigResult {
 }
 
 pub fn require_production_config() -> Result<DeploymentConfig, Vec<String>> {
+    #[cfg(windows)]
+    if crate::workspace::windows::workspaces().is_none()
+        && std::env::var_os("JMUX_WORKSPACE_ROOTS").is_some()
+    {
+        return Err(vec![
+            "工作区配置无效，请检查 JMUX_WORKSPACE_HOME 和 JMUX_WORKSPACE_ROOTS。".into(),
+        ]);
+    }
     let result = read_deployment_config_env();
     if result.errors.is_empty() {
         Ok(result.config)

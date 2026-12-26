@@ -1,4 +1,5 @@
 """普通账号首次配置与负例。隔离用户、环境、CLI、端口和数据库。"""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -50,6 +51,20 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     env["PATH"]=tmp+os.pathsep+str(Path(node).parent)
     report = run("doctor", JMUX_READ_ONLY="1")
     assert b"skip" in report and b"false" in report
+    extra = root / "附加 项目"
+    extra.mkdir()
+    roots = json.dumps([str(extra)], ensure_ascii=False)
+    run("setup", "--no-service", "--workspace-roots", roots)
+    assert "工作区数量 2".encode() in run("doctor")
+    saved = (data / "jmux.env").read_text(encoding="utf8")
+    assert "JMUX_WORKSPACE_ROOTS=" + roots in saved
+    for invalid in ["", "bad", "{}", json.dumps([str(project)]), json.dumps([str(root / "missing")])]:
+        run("setup", "--no-service", "--workspace-roots", invalid, code=1)
+        assert (data / "jmux.env").read_text(encoding="utf8") == saved
+    extra.rename(root / "old")
+    assert b"JMUX_WORKSPACE_ROOTS" in run("doctor", code=1)
+    run("setup", "--no-service", "--workspace-roots", "[]")
+    assert "工作区数量 1".encode() in run("doctor")
     unsafe = root / "acl-fixture"
     unsafe.mkdir()
     subprocess.run([str(Path(env["SystemRoot"]) / "System32/icacls.exe"),str(unsafe),
