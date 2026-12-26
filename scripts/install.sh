@@ -15,7 +15,7 @@ warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
 die()  {
   printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2
   printf '\n修复建议：\n'
-  printf '  1. 查看部署文档：https://github.com/%s/blob/dev/docs/DEPLOYMENT.md\n' "$REPO"
+  printf '  1. 查看部署文档：https://github.com/%s/blob/main/docs/DEPLOYMENT.md\n' "$REPO"
   printf '  2. 检查 GitHub Release：https://github.com/%s/releases\n' "$REPO"
   printf '  3. 若反复失败，带上完整终端输出提交 Issue。\n'
   exit 1
@@ -174,7 +174,7 @@ setup_config() {
 
 部署示例见：
 TIP
-  printf '  https://github.com/%s/blob/dev/docs/DEPLOYMENT.md\n' "$REPO"
+  printf '  https://github.com/%s/blob/main/docs/DEPLOYMENT.md\n' "$REPO"
 }
 
 run_doctor() {

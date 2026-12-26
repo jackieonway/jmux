@@ -31,7 +31,7 @@ JMux 是自托管的移动端 PWA，用于安全查看和控制长时间运行�
 GitHub Release 发布后，可在 Linux/WSL2 上执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jackieonway/jmux/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jackieonway/jmux/main/scripts/install.sh -o jmux-install.sh && bash jmux-install.sh
 ```
 
 脚本会识别 CPU 架构、下载对应 Release 包、校验 SHA256、安装二进制、交互式写入 `~/.jmux/jmux.env`、运行 `jmux doctor`、检查 `/health/probe` 的客户端 IP 归因，并给出反向代理和配对指引。

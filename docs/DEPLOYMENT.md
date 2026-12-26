@@ -21,7 +21,7 @@ JMux 不支持裸 IP 作为 `PUBLIC_ORIGIN`，因为 WebAuthn Passkey 不能可�
 发布到 `https://github.com/jackieonway/jmux/` 后，推荐使用仓库根目录的 `scripts/install.sh`：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jackieonway/jmux/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jackieonway/jmux/main/scripts/install.sh -o jmux-install.sh && bash jmux-install.sh
 ```
 
 脚本会：

@@ -164,7 +164,7 @@ JMUX_VISUAL_TEST=1 bash tests/dual.sh
    - `jmux-linux-<arch>.sha256`
 
 4. 汇总 `SHA256SUMS`。
-5. 推送 tag 时创建 GitHub Release。
+5. 推送标签时，从根目录 `CHANGELOG.md` 提取与标签同名的二级标题下的内容作为 GitHub Release 正文。找不到对应内容时停止发布。
 
 交叉编译使用 `cross`，由 GitHub Ubuntu runner 的 Docker 提供工具链。x86_64 目标会额外运行 Rust 测试；其他架构仅交叉构建，不在 CI 内模拟执行。
 
@@ -178,10 +178,10 @@ gh auth status
 
 发布步骤：
 
-1. 确认 `ci` 通过。
-2. 在本地验证要发布的修改，确认锁定依赖可重建 Web 资源。
-3. 提交并推送到远端。
-4. 打 tag 并推送：
+1. 在 `dev` 核对 `Cargo.toml` 和锁文件中的版本，先更新根目录 `CHANGELOG.md`。二级标题以版本标签开头，例如 `## v1.0.0 — 首次公开发布`。
+2. 本地验证修改和锁定依赖，推送 `dev` 并确认 CI 通过。
+3. 将已验证的提交合入 `main`，核对 CI 和候选制品。
+4. 获得发布授权后，在已验证的 `main` 提交上创建并推送标签。
 
 ```bash
 git tag -a v1.0.0 -m 'JMux v1.0.0'
