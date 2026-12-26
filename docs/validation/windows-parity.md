@@ -16,11 +16,27 @@
 | 检查 | 结果 |
 | --- | --- |
 | 升级前 | 原独立路径的 CLI 仅接受 ws/wss 远程终端。临时 App Server 可以通过官方代理读写隔离夹具。 |
-| 升级后既有端点 | `codex app-server daemon version` 连接默认 app-server-control.sock 返回系统错误 10050。独立普通 TUI 在隔离 CODEX_HOME 中生成真实线程并收到本地模型桩响应，未生成可接入的默认控制套接字。隔离目录的 `codex app-server daemon start` 明确报告 Windows 启动器限制子进程生存期，系统错误 5。未停止用户桌面、启动常驻服务或变更系统防护。 |
+| 升级后首次探测 | `codex app-server daemon version` 连接默认 app-server-control.sock 返回系统错误 10050。独立普通 TUI 在隔离 CODEX_HOME 中生成真实线程并收到本地模型桩响应，未生成可接入的默认控制套接字。隔离目录的 `codex app-server daemon start` 明确报告 Windows 启动器限制子进程生存期，系统错误 5。未停止用户桌面、启动常驻服务或变更系统防护。 |
 | 显式共享的隔离正例 | 运行 `python -X utf8 tests/windows_control.py`。在临时私有目录启动官方 `app-server --listen unix://`，外部官方 TUI 用 `--remote unix://` 创建并完成首轮，随后 JMux Windows 适配器通过官方代理初始化、读取模型、匹配已加载线程、核对首轮、订阅同一线程的新轮次 ID、重连并再次回读。只连接本地 Responses 桩。初测空线程尚未生成 rollout，后改用外部 TUI 已完成的首轮。 |
 | 反例与缺口 | 缺端点、错误对象类型、额外 ACL、超时及不支持的方法错误映射通过。没有第二个真实登录账号证明不同所有者隔离。单独启动的测试服务只作验证，不能证明既有实例共享。P03 保持 BLOCKED。 |
 
-恢复时应在可使用既有共享端点的普通 Windows 控制台核验指定测试线程、外部轮次通知和重新接入，并验证不同所有者拒绝。不得接管未明确共享的进程。P03 当前未提交路径为 `src/codex.rs`、`src/codex/runtime.rs`、`src/codex/windows_control.rs`、`src/windows_data.rs`、`tests/windows_control.py`。这五个文件按上述顺序的 SHA-256 前 16 位为 `22a985eb66763b6b`、`f0ee8de685549a3c`、`1c01b112c862aca5`、`45a0c9cf3a90e44a`、`bdd04fb68f198c27`。
+### 当前用户守护进程复测
+
+2026-12-26，Windows 11 普通用户。经授权在日常 Windows 账号启动 Codex 守护进程。从 WSL 直接调 PowerShell 仍报错误 5。改在该用户的 Windows Terminal 新窗口中执行下列官方命令，启动窗口退出后从独立进程反复复核。
+
+```powershell
+codex app-server daemon start
+codex app-server daemon version
+```
+
+状态为 `running`，后端 `pid`，CLI、托管程序及 App Server 均为 `0.180.0`。默认控制套接字已存在，目录归当前用户。未修改桌面客户端、开机启动设置或防火墙。
+
+在临时源码副本中对现有 Windows 适配器追加两个原生测试，执行 `cargo test --locked --offline --bin jmux` 并分别按以下名称过滤。没有向模型发送请求内容或读取私人对话正文。
+
+- `local_daemon_readonly` 在临时线程测试前后分别运行，单轮两次独立握手。每次 `model/list` 返回 36 项，`thread/loaded/list` 在前后均为 0。
+- `shared_ephemeral_readonly` 在同一守护进程创建临时空线程，通过两个新连接分别核对加载列表和 `thread/read` 的线程标识。2/2 成功，没有启动轮次，未生成历史文件路径。测试副本已清理，守护进程继续运行。
+
+现有 Desktop 使用独立 App Server 进程。下一步仍需核验既有外部线程的轮次通知、重连和不同所有者拒绝。不得接管未明确共享的进程。P03 当前未提交路径为 `src/codex.rs`、`src/codex/runtime.rs`、`src/codex/windows_control.rs`、`src/windows_data.rs`、`tests/windows_control.py`。这五个文件按上述顺序的 SHA-256 前 16 位为 `22a985eb66763b6b`、`f0ee8de685549a3c`、`1c01b112c862aca5`、`45a0c9cf3a90e44a`、`bdd04fb68f198c27`。
 
 ## 自动化回归
 
@@ -36,7 +52,7 @@
 
 | 环境 | 本轮覆盖 | 仍缺 |
 | --- | --- | --- |
-| Windows 11 | 原生控制台、CLI、ConPTY、路径、档案、网卡、镜像和隔离协议 | 既有共享端点、本机 TCP、真实账号与设备、休眠注销、安装回退、服务接回 |
+| Windows 11 | 原生控制台、CLI、ConPTY、路径、档案、网卡、镜像和隔离协议 | 既有外部线程的共享与隔离、本机 TCP、真实账号与设备、休眠注销、安装回退、服务接回 |
 | Windows 10 22H2 | 无主机 | 全量 |
 | 原生 Linux | 无独立主机 | 全量 |
 | WSL2 | 构建、单测、虚拟 Passkey、共享控制、真实 tmux、PTY、Claude 及本地 HTTPS/WSS | 同版真机、登录和交付验收 |
