@@ -299,7 +299,7 @@ fn boot_time_secs() -> u64 {
     0
 }
 
-fn clock_ticks_per_second() -> i64 {
+fn clock_ticks_per_second() -> libc::c_long {
     #[cfg(unix)]
     {
         unsafe { libc::sysconf(libc::_SC_CLK_TCK) }
