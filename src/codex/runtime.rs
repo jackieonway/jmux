@@ -269,9 +269,13 @@ impl Registry {
             {
                 return Err(stale());
             }
+            // 0.180.0 跨秒创建时，thread/start 响应时间与后续 thread/read 的
+            // 创建时间可能相差一秒。用同一连接的首次回读建立精确时间基准。
+            let readback = rt.call("thread/read", json!({"threadId":id})).await?;
+            let actual = &readback["thread"];
             let created = Arc::new(Created {
                 directory: project.id.clone(),
-                timestamp: thread["createdAt"].as_i64().ok_or_else(stale)?,
+                timestamp: actual["createdAt"].as_i64().ok_or_else(stale)?,
                 provider: thread["modelProvider"]
                     .as_str()
                     .ok_or_else(stale)?
@@ -279,7 +283,7 @@ impl Registry {
                 name: name.to_owned(),
                 indexed: AtomicBool::new(false),
             });
-            if !created.matches(&id, thread) {
+            if !created.matches(&id, actual) {
                 return Err(stale());
             }
             let _ = rt.created.set(created);
