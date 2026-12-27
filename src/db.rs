@@ -684,6 +684,21 @@ impl Db {
         (code, hash, expires_at)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cancel_pairing(&self, hash: &str) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM pairing_tokens WHERE token_hash=? AND used=0",
+            [hash],
+        )?;
+        tx.execute(
+            "DELETE FROM auth_challenges WHERE pairing_token_hash=?",
+            [hash],
+        )?;
+        tx.commit()
+    }
+
     pub fn purge_expired(&self, now: i64) {
         let guard = self.conn.lock().unwrap();
         let _ = guard.execute(

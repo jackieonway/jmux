@@ -53,3 +53,14 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 | 窗口与互斥 | PASS。`python -X utf8 tests/windows_tray.py target/debug/jmux.exe` 验证静默启动、重复启动只唤回原窗口、关闭隐藏、模拟 TaskbarCreated 后恢复、Tab 顺序、同数据库手动控制台排斥。`target/windows-desktop/d05/tray.png` 为合成窗口客户区截图，816×496，无文字截断 |
 | 终端与自启 | PASS。原生独立控制台执行 `native_sessions tray_startup_owns_only_its_value desktop_auto_policy windows_account_contract --test-threads=1` 退出 0，覆盖 16 个终端、取消后原 PID 与输入、退出回收、启动项归属与静默策略。实际注销、双系统登录及设备键盘另验 |
 | 回归 | PASS。WSL2 格式、严格 Clippy、67 项测试通过。Windows 原有未使用代码提示仍在。 |
+
+## D06
+
+2026-12-27。Win11 的 `tests/windows_wizard.py` 使用独立临时目录、短期 localhost 证书、Chrome 与虚拟 WebAuthn。
+
+| 条件 | 结果与证据 |
+| --- | --- |
+| 首次配置与代理前置条件 | PASS（分层）。原生调试程序完成 RP ID 推导、端口冲突拒绝、损坏数据库触发配置回退、无工作区保存及自动重启。合成窗口截图 `target/windows-desktop/d06/wizard.png`。测试代理分别验证不受信任的证书、错误启动标识及 /ws、/shell 返回异常，不生成二维码 |
+| 配对生命周期 | PASS（隔离）。使用同版测试 exe 的 `tray_fixture`，Python 本机 TLS 夹具与正式 Axum 路由、Win32 配对页和 Chrome 完成注册。刷新、取消、模拟锁屏均清除旧码，`tray_cancel_and_consume` 验证过期、挑战撤销及重复消费拒绝 |
+
+原生程序独立端口的回环访问超时，直接网络链路未通过。未修改防火墙。隔离测试通过内存转发请求，非正式 exe 的 TCP 验收。此项必须在 D11 独立 exe 校验与 D13 真机重新验证。

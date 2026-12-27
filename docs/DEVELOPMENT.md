@@ -109,6 +109,8 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 
 原生运行 `python -X utf8 tests/windows_tray.py target/debug/jmux.exe`。用独立用户目录和临时端口检查托盘与控制台互斥、重复打开、关闭收起和托盘重建消息。可选 `JMUX_CAPTURE_DIR` 仅保存合成管理窗口，需安装 Pillow。运行 `tray_startup_owns_only_its_value` 测试时只创建测试专用空键，结束即移除。
 
+在隔离 Windows 测试环境运行 `python -X utf8 tests/windows_wizard.py target/debug/jmux.exe 临时证书目录`。该目录需包含临时 CA 的 `ca.pem`、为 localhost 签发的 `server.pem` 和对应 `server.key`。需本机 Chrome、Node 和 Playwright（可用 `JMUX_TEST_PLAYWRIGHT` 指定包位置）。额外传入由 `cargo test --no-run` 生成的测试 exe 可分别验证向导和隔离协议。此模式下临时代理经标准流将 HTTP 请求送入 Axum 内存监听器，正式程序不编入夹具。报告中应区别真实监听与隔离协议。严禁保存配对页截图、测试密钥及浏览器凭据。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

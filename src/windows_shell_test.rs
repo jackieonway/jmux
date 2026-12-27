@@ -268,3 +268,50 @@ async fn exercise() {
 mod mirrors {
     include!("windows_mirror_test.rs");
 }
+
+/// 在原生测试程序内使用与线上一致的路由和托盘。每个 HTTP 请求走一个
+/// DuplexStream。夹具父进程负责隔离的 TLS 端点，正式程序不提供该入口。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "由 tests/windows_wizard.py 在私有临时目录创建"]
+async fn tray_fixture() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::BufRead;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    assert_eq!(std::env::var("JMUX_WIZARD_FIXTURE").as_deref(), Ok("1"));
+    windows_data::verify_env().unwrap();
+    config::load_env_file();
+    let config = config::require_production_config().unwrap();
+    assert!(config
+        .public_origin
+        .as_deref()
+        .unwrap()
+        .starts_with("https://localhost:"));
+    let _lock = windows_tray::claim(true, &[]).unwrap().unwrap();
+    let db = db::Db::open(&config::database_path()).unwrap();
+    let state = Arc::new(AppState::new(db, config));
+    let app = build_router(state.clone()).layer(Extension(ConnectInfo(SocketAddr::from((
+        [127, 0, 0, 1],
+        50001,
+    )))));
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        axum::serve(Local(rx), app.into_make_service())
+            .await
+            .unwrap()
+    });
+    windows_tray::ready(&state, "127.0.0.1");
+    println!("READY");
+    for line in std::io::stdin().lock().lines() {
+        let raw = STANDARD.decode(line.unwrap()).unwrap();
+        let (mut client, server) = tokio::io::duplex(65536);
+        tx.send(server).await.unwrap();
+        client.write_all(&raw).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        println!("REPLY {}", STANDARD.encode(out));
+    }
+    server.abort();
+}

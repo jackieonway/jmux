@@ -110,6 +110,10 @@ async fn run(args: Vec<String>) {
         eprintln!("JMux 配置文件权限校验失败，{e}");
         std::process::exit(1);
     }
+    #[cfg(windows)]
+    if args.first().is_some_and(|v| v == "tray") {
+        windows_tray::capture_environment();
+    }
     config::load_env_file();
     config::configure_cli_path();
 
@@ -138,6 +142,8 @@ async fn run(args: Vec<String>) {
         #[cfg(windows)]
         if tray {
             windows_tray::unavailable(error).await;
+            drop(_instance);
+            windows_tray::restart_if_requested();
             return;
         }
         eprintln!("{error}");
@@ -149,6 +155,11 @@ async fn run(args: Vec<String>) {
             let _ = std::io::stdin().read_line(&mut String::new());
         }
         std::process::exit(1);
+    }
+    #[cfg(windows)]
+    if tray {
+        drop(_instance);
+        windows_tray::restart_if_requested();
     }
 }
 

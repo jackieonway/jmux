@@ -1,6 +1,9 @@
 //! 同一服务进程内的 Win32 桌面入口。窗口线程只接收本机事件，网络服务仍由 Tokio 驱动。
 mod autostart;
+mod pairing;
+mod settings;
 use crate::{config, state::AppState, windows_data};
+pub use settings::{capture_environment, restart_if_requested};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -12,6 +15,7 @@ use std::{
     },
 };
 use windows_sys::core::w;
+use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -31,7 +35,18 @@ const TERMINALS: usize = 106;
 const VERSION: usize = 107;
 const TITLE: usize = 108;
 
+const ON_UI: u32 = WM_APP + 4;
+const SETUP: u32 = WM_APP + 5;
+const SETTINGS: usize = 109;
+const PAIR: usize = 110;
+const BACK: usize = 111;
+const NOTE: usize = 112;
+type Action = Box<dyn FnOnce(HWND) + Send>;
+
 struct Host {
+    runtime: tokio::runtime::Handle,
+    queue: Mutex<Vec<Action>>,
+    height: AtomicU32,
     hwnd: AtomicIsize,
     taskbar: AtomicU32,
     state: OnceLock<Weak<AppState>>,
@@ -109,6 +124,9 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
     if tray {
         let silent = args.iter().any(|v| v == "--autostart");
         HOST.set(Host {
+            runtime: tokio::runtime::Handle::current(),
+            queue: Mutex::new(Vec::new()),
+            height: AtomicU32::new(378),
             hwnd: AtomicIsize::new(0),
             taskbar: AtomicU32::new(0),
             state: OnceLock::new(),
@@ -137,6 +155,11 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
     Ok(Some(instance))
 }
 
+fn post(action: impl FnOnce(HWND) + Send + 'static) {
+    host().queue.lock().unwrap().push(Box::new(action));
+    notify(ON_UI);
+}
+
 fn notify(msg: u32) {
     let hwnd = host().hwnd.load(Ordering::Acquire) as HWND;
     if !hwnd.is_null() {
@@ -156,7 +179,7 @@ pub fn ready(state: &Arc<AppState>, bind: &str) {
 pub async fn unavailable(message: String) {
     *host().status.lock().unwrap() = message;
     notify(REFRESH);
-    notify(ACTIVATE);
+    notify(SETUP);
     host().stop.notified().await;
 }
 pub async fn wait_for_exit() -> bool {
@@ -333,7 +356,7 @@ fn window(class: &str, silent: bool) -> io::Result<HWND> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             480 * dpi / 96,
-            320 * dpi / 96,
+            378 * dpi / 96,
             null_mut(),
             null_mut(),
             instance,
@@ -347,33 +370,61 @@ fn window(class: &str, silent: bool) -> io::Result<HWND> {
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Release,
         );
-        control(
-            hwnd,
-            TITLE,
-            w!("STATIC"),
-            "JMux  本机管理",
-            [24, 19, 420, 32],
-            0,
-        );
-        control(hwnd, STATUS, w!("STATIC"), "", [24, 62, 420, 45], 0);
-        control(hwnd, TERMINALS, w!("STATIC"), "", [24, 112, 420, 24], 0);
-        control(
-            hwnd,
-            VERSION,
-            w!("STATIC"),
-            &format!("Windows x64    ·    v{}", config::RUNNING_VERSION),
-            [24, 151, 420, 20],
-            0,
-        );
-        button(hwnd, STARTUP, "登录后自动启动", [24, 207, 152, 36]);
-        button(hwnd, MINIMIZE, "收起到托盘", [190, 207, 132, 36]);
-        button(hwnd, EXIT, "退出", [336, 207, 100, 36]);
-        refresh(hwnd);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        home(hwnd);
         if !icon(hwnd, NIM_ADD) || !silent {
             ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         Ok(hwnd)
     }
+}
+fn page(hwnd: HWND, height: i32) {
+    pairing::cancel(hwnd);
+    host().height.store(height as u32, Ordering::Release);
+    let old = CONTROLS.take();
+    // SAFETY: 所有子控件均由本线程创建，布局切换后不再持有旧控件。
+    unsafe {
+        for (child, _, _) in old {
+            DestroyWindow(child);
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            scale(hwnd, 480),
+            scale(hwnd, height),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+fn home(hwnd: HWND) {
+    page(hwnd, 378);
+    button(hwnd, SETTINGS, "访问设置", [24, 204, 152, 36]);
+    button(hwnd, PAIR, "配对新设备", [190, 204, 246, 36]);
+    control(
+        hwnd,
+        TITLE,
+        w!("STATIC"),
+        "JMux  本机管理",
+        [24, 19, 420, 32],
+        0,
+    );
+    control(hwnd, STATUS, w!("STATIC"), "", [24, 62, 420, 45], 0);
+    control(hwnd, TERMINALS, w!("STATIC"), "", [24, 112, 420, 24], 0);
+    control(
+        hwnd,
+        VERSION,
+        w!("STATIC"),
+        &format!("Windows x64    ·    v{}", config::RUNNING_VERSION),
+        [24, 151, 420, 20],
+        0,
+    );
+    button(hwnd, STARTUP, "登录后自动启动", [24, 273, 152, 36]);
+    button(hwnd, MINIMIZE, "收起到托盘", [190, 273, 132, 36]);
+    button(hwnd, EXIT, "退出", [336, 273, 100, 36]);
+    refresh(hwnd);
 }
 fn dispatch(hwnd: HWND) {
     // SAFETY: 消息来自当前窗口线程，按对话框规则处理 Tab / 键盘导航。
@@ -443,6 +494,21 @@ fn menu(hwnd: HWND) {
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        ON_UI => {
+            let work = std::mem::take(&mut *host().queue.lock().unwrap());
+            for run in work {
+                run(hwnd);
+            }
+        }
+        SETUP => {
+            show(hwnd);
+            settings::open(hwnd);
+        }
+        WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK as usize => {
+            pairing::hide(hwnd);
+        }
+        WM_PAINT if pairing::paint(hwnd) => {}
+        WM_TIMER if wparam == pairing::TIMER => pairing::tick(hwnd),
         ACTIVATE => show(hwnd),
         REFRESH => refresh(hwnd),
         ICON => match lparam as u32 {
@@ -451,6 +517,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             _ => {}
         },
         WM_COMMAND => match wparam & 0xffff {
+            SETTINGS => settings::open(hwnd),
+            PAIR => pairing::open(hwnd),
+            BACK => home(hwnd),
+            settings::SAVE => settings::save(hwnd),
+            settings::ORIGIN if (wparam >> 16) as u32 == EN_CHANGE => {
+                settings::origin_changed(hwnd)
+            }
             OPEN => show(hwnd),
             EXIT => exit(hwnd),
             STARTUP => {
@@ -465,6 +538,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 refresh(hwnd);
             }
             MINIMIZE | 2 => {
+                pairing::hide(hwnd);
                 ShowWindow(hwnd, SW_HIDE);
             }
             _ => {}
@@ -477,7 +551,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 0,
                 0,
                 scale(hwnd, 480),
-                scale(hwnd, 320),
+                scale(hwnd, host().height.load(Ordering::Acquire) as i32),
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             CONTROLS.with_borrow(|items| {
@@ -489,9 +563,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             });
         }
         WM_CLOSE => {
+            pairing::hide(hwnd);
             ShowWindow(hwnd, SW_HIDE);
         }
         WM_DESTROY => {
+            pairing::cancel(hwnd);
+            WTSUnRegisterSessionNotification(hwnd);
             icon(hwnd, NIM_DELETE);
             host().hwnd.store(0, Ordering::Release);
             PostQuitMessage(0);
