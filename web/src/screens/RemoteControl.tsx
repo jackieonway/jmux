@@ -1,14 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Translate } from "../app/shell";
 import type { Server } from "../transport/read";
 import { headers } from "../transport/task";
 import { compatible } from "../transport/version";
-import { Badge } from "../design/kit";
-import { label, status } from "../features/filter";
+import { Icon, Panel } from "../design/kit";
+import { KeyboardAssist } from "../features/KeyboardAssist";
+import { TaskHistory } from "../features/Timeline";
 import { ReloadButton } from "./StartupNotice";
 
 type Timeline = {
-  messages: { role: "user" | "assistant"; text: string }[];
+  messages: { id?: string; turnId?: string; role: "user" | "assistant"; text: string }[];
   hasMore: boolean;
 };
 export function messages(data: Timeline) {
@@ -24,21 +25,22 @@ export function messages(data: Timeline) {
   return data;
 }
 
-export function RemoteMessages({ data, t }: { data: Timeline; t: Translate }) {
+export function RemoteMessages({ data, id, t }: { data: Timeline; id: string; t: Translate }) {
+  // 只投影文本。不给远程内容传入本地目录、附件、图片或分页游标。
+  const rows = data.messages.map((message, index) => ({
+    type: message.role === "user" ? "userMessage" : "agentMessage",
+    id: nonempty(message.id) ? message.id : "remote-" + index,
+    turnId: nonempty(message.turnId) ? message.turnId : "remote",
+    text: message.text,
+  }));
   return (
     <>
-      {data.hasMore && (
-        <p className="sub">
-          {t("仅展示最近的消息。", "Showing recent messages only.")}
-        </p>
-      )}
-      {!data.messages.length && <p>{t("暂无消息", "No messages yet")}</p>}
-      {data.messages.map((message, i) => (
-        <article key={i} className="card">
-          <strong>{message.role === "user" ? t("你", "You") : "Codex"}</strong>
-          <p dir="auto">{message.text}</p>
-        </article>
-      ))}
+      {data.hasMore && <small className="remote-range">
+        {t("仅展示最近的消息。", "Showing recent messages only.")}
+      </small>}
+      {rows.length ? (
+        <TaskHistory messages={rows} attachment="" fileRead={false} id={id} t={t} />
+      ) : <main className="remote-empty"><p>{t("暂无消息", "No messages yet")}</p></main>}
     </>
   );
 }
@@ -253,11 +255,15 @@ function RemotePrompt({
 
 export function RemoteControl({
   url,
+  id,
+  heading,
   server,
   t,
   exit,
 }: {
   url: string;
+  id: string;
+  heading: ReactNode;
   server: Server;
   t: Translate;
   exit: () => void;
@@ -269,12 +275,25 @@ export function RemoteControl({
   const pending = operation !== "";
   // 轮询期间可继续输入，避免移动键盘每隔数秒失焦。
   const frozen = operation === "write" || !!issue;
-  const history = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const [expanded, expand] = useState(false);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const [dismissed, dismiss] = useState("");
+  const answered = useRef(new Set<string>());
+  const [target, bind] = useState("");
+  const turn = JSON.stringify([view?.activeTurnId, view?.lastStoredTurnId]);
+  const stale = !!draft.trim() && target !== turn;
+  const promptKey = JSON.stringify([turn, view?.prompts.map(p => p.token)]);
   useLayoutEffect(() => {
-    if (history.current && follow.current)
-      history.current.scrollTop = history.current.scrollHeight;
-  }, [view]);
+    const el = editor.current;
+    if (!el) return;
+    const height = window.visualViewport?.height || window.innerHeight;
+    el.style.height = "auto";
+    el.style.height = Math.max(
+      expanded ? Math.min(180, height * 0.35) : 44,
+      Math.min(el.scrollHeight, height * (expanded ? 0.44 : 0.18)),
+    ) + "px";
+  }, [draft, expanded]);
   const locked = useRef(false);
   const alive = useRef(false);
   const attachment = useRef("");
@@ -318,7 +337,7 @@ export function RemoteControl({
   }
 
   useEffect(() => {
-    // 只有点击接入才会挂载。切换时若接入仍在途中，也要释放迟到的视图。
+    // 仅服务端明确授权的工作区会挂载。切换时也要释放迟到的视图。
     alive.current = true;
     if (allowed && !document.hidden)
       void post({ action: "attach" })
@@ -350,12 +369,13 @@ export function RemoteControl({
       return;
     if (
       write?.action === "send" &&
-      (!view.canSend || view.prompts.length || !write.text.trim())
+      (!view.canSend || view.prompts.length || !write.text.trim() || stale || composing.current)
     )
       return;
     if (
       write?.action === "answer" &&
       (server.capabilities.approval !== true ||
+        answered.current.has(write.token) ||
         !view.prompts.some((p) => p.token === write.token))
     )
       return;
@@ -382,6 +402,7 @@ export function RemoteControl({
         if (response.ok !== true) throw Error();
         unknown = false;
         if (write.action === "send") edit("");
+        if (write.action === "answer") answered.current.add(write.token);
       }
       if (!document.hidden) {
         const next = await post({
@@ -412,7 +433,9 @@ export function RemoteControl({
     };
   }, [view, issue, pending]);
 
-  const state = view?.prompts.length ? "wait" : status(view?.status);
+  const live = !!view && !issue;
+  const actionable = !!view?.prompts.length && server.capabilities.approval === true;
+  const running = !!view?.activeTurnId;
   const awaitingApproval = view?.prompts.some(
     (p) => p.kind === "approval" || p.kind === "permissions",
   );
@@ -436,96 +459,89 @@ export function RemoteControl({
     refresh: t("状态未同步，请手动刷新。", "Out of sync. Refresh to continue."),
   };
   return (
-    <div className="remote-control">
-      <div className="remote-actions">
-        {view ? (
-          <Badge state={state}>
-            {awaitingApproval
-              ? t("等待审批", "Approval pending")
-              : label(t)[state]}
-          </Badge>
-        ) : (
-          !issue && <small>{t("接入中…", "Attaching…")}</small>
-        )}
-        {view && (
-          <button
-            type="button"
-            onClick={() => void update()}
-            disabled={pending}
-          >
-            {t("刷新", "Refresh")}
-          </button>
-        )}
-        <button type="button" onClick={exit}>
-          {t("退出控制", "Leave control")}
-        </button>
-      </div>
-      {issue && <p role="alert">{notices[issue]}</p>}
-      {issue === "version" && <ReloadButton t={t} warnDraft={!!draft} />}
-      {view && (
-        <>
-          <div
-            className="remote-messages"
-            onScroll={(event) => {
-              const el = event.currentTarget;
-              follow.current =
-                el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-            }}
-            ref={history}
-          >
-            <RemoteMessages data={view} t={t} />
-          </div>
-          {view.prompts.map((p) => (
-            <fieldset key={p.token} disabled={frozen}>
-              <RemotePrompt
-                t={t}
-                p={p}
-                enabled={server.capabilities.approval === true}
-                pending={pending}
-                answer={(answer) =>
-                  void update({ action: "answer", token: p.token, answer })
+    <section className="detail conversation remote-detail remote-control"
+      data-phase={live ? "live" : issue ? "lost" : "sync"}>
+      <header className="top compact">
+        {heading}
+        {view && <button type="button" aria-label={t("刷新", "Refresh")}
+          onClick={() => void update()} disabled={pending}><Icon name="refresh" size={18}/></button>}
+      </header>
+      {view ? <RemoteMessages data={view} id={id} t={t} /> : (
+        <main className="remote-empty">
+          {issue ? <>
+            <p role="alert">{notices[issue]}</p>
+            {issue === "version" && <ReloadButton t={t} warnDraft={!!draft}/>}
+            <button type="button" onClick={exit}>{t("退出控制","Leave control")}</button>
+          </> : <p role="status">{t("正在同步远程会话…", "Syncing remote session…")}</p>}
+        </main>
+      )}
+      {view && <>
+        <KeyboardAssist t={t}/>
+        <footer>
+          {issue && <div role="alert">
+            {notices[issue]}
+            <button type="button" disabled={pending} onClick={()=>void update()}>{t("核对状态","Check status")}</button>
+          </div>}
+          {!!view.prompts.length && (actionable
+            ? <button type="button" className="pending" disabled={!live} onClick={()=>dismiss("")}>
+                {t("查看待处理","Review requests")} · {view.prompts.length}
+              </button>
+            : <p className="pending" role="status">{t("请在原端处理。","Resolve on the original client.")}</p>)}
+          {actionable && live && dismissed !== promptKey && (
+            <Panel label={t("审批与提问","Requests")} className="prompt-panel remote-prompts" sheet
+              close={()=>dismiss(promptKey)}>
+              <button type="button" onClick={()=>dismiss(promptKey)}>{t("关闭","Close")}</button>
+              <p role="status">{awaitingApproval?t("等待审批","Approval pending"):t("等待输入","Waiting for input")}</p>
+              {view.prompts.map(p=><fieldset key={p.token} disabled={frozen || answered.current.has(p.token)}>
+                <RemotePrompt t={t} p={p} enabled={actionable} pending={pending}
+                  answer={answer=>void update({action:"answer", token:p.token, answer})}/>
+              </fieldset>)}
+            </Panel>
+          )}
+          {stale && !issue && <div className="review">
+            {t("轮次已变化，请核对旧稿","Turn changed. Review draft.")}
+            <button type="button" onClick={()=>bind(turn)}>{t("确认沿用","Keep draft")}</button>
+          </div>}
+          {running && !view.prompts.length && <div className="running">
+            {t("正在运行…","Running…")}
+            {view.canInterrupt && <button type="button" disabled={pending || !!issue}
+              onClick={()=>void update({action:"interrupt"})}>{t("停止","Stop")}</button>}
+          </div>}
+          <div className="composer">
+            <textarea aria-label={t("消息","Message")} rows={1} inputMode="text" maxLength={16000}
+              ref={editor} readOnly={frozen} value={draft}
+              onChange={event=>{
+                if(!draft.trim())bind(turn);
+                edit(event.target.value);
+              }}
+              onCompositionStart={()=>{composing.current=true;}}
+              onCompositionEnd={()=>{composing.current=false;}}
+              onKeyDown={event=>{
+                if(event.key==="Enter" && !event.shiftKey && !event.nativeEvent.isComposing &&
+                    !composing.current && !matchMedia("(pointer:coarse)").matches) {
+                  event.preventDefault();
+                  void update({action:"send",text:draft});
                 }
-              />
-            </fieldset>
-          ))}
-          <div className="remote-composer">
-            <textarea
-              aria-label={t("消息", "Message")}
-              rows={2}
-              maxLength={12000}
-              readOnly={frozen}
-              value={draft}
-              onChange={(e) => edit(e.target.value)}
-              placeholder={t("输入远程消息…", "Message this remote session…")}
-            />
+              }}
+              placeholder={t("发消息给 Codex…","Message Codex…")}/>
             <div>
-              {view.canInterrupt && view.activeTurnId && (
-                <button
-                  type="button"
-                  disabled={pending || !!issue}
-                  onClick={() => void update({ action: "interrupt" })}
-                >
-                  {t("停止", "Stop")}
-                </button>
-              )}
-              <button
-                className="primary"
-                type="button"
-                disabled={
-                  pending ||
-                  !!issue ||
-                  !view.canSend ||
-                  !!view.prompts.length ||
-                  !draft.trim()
-                }
-                onClick={() => void update({ action: "send", text: draft })}
-              >
-                {view.activeTurnId ? t("追加", "Steer") : t("发送", "Send")}
+              <div className="toolrow">
+                <button type="button" onClick={exit}>{t("退出控制","Leave control")}</button>
+                <button type="button" aria-label={expanded?t("收起输入框","Collapse input"):t("展开输入框","Expand input")}
+                  aria-pressed={expanded} onPointerDown={event=>{if(event.pointerType==="touch")event.preventDefault();}}
+                  onClick={()=>expand(!expanded)}>{expanded?t("收起","Collapse"):t("展开","Expand")}</button>
+              </div>
+              <small role="status">{issue?t("待核对","Check status"):operation==="write"
+                ? t("提交中","Submitting"):t("已同步 · 文本","Live · Text")}</small>
+              <button type="button" className="primary" disabled={pending || !!issue || stale ||
+                  !view.canSend || !!view.prompts.length || !draft.trim()}
+                onClick={()=>void update({action:"send",text:draft})}>
+                {running?t("追加","Steer"):t("发送","Send")}
               </button>
             </div>
           </div>
-        </>
-      )}
-    </div>
+        </footer>
+      </>}
+    </section>
   );
 }

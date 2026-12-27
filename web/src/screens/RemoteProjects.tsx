@@ -185,46 +185,50 @@ export function RemoteDetail({ selection, server, t, back }: {
 }) {
   const { workspace, thread } = selection;
   const [version, refresh] = useState(0);
-  const [control, setControl] = useState(false);
+  const [released, leave] = useState(false);
   const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id);
-  const timeline = useRemote(detail, version, messages);
-  const allowed = workspace.writable === true && server.capabilities.taskWrite === true;
-  const controlling = control && allowed;
-  useEffect(() => { if (!allowed) setControl(false); }, [allowed]);
+  const allowed = server.capabilities.remoteCodex === true && server.capabilities.taskWrite === true &&
+    workspace.available === true && workspace.writable === true;
+  const controlling = allowed && !released;
+  // 可控会话直接取接入快照；只读加载不申请控制凭据。
+  const timeline = useRemote(controlling ? undefined : detail, version, messages);
+  const heading = <>
+    <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
+      <Icon name="back" size={18} />
+    </button>
+    <span className="logo"><Icon name="code" size={16} /></span>
+    <div className="min-w-0 flex-1">
+      <h1 className="truncate">{thread.title || t("未命名会话", "Untitled session")}</h1>
+      <div className="scope-label">
+        <ProjectName name={workspace.label} host={workspace.host} t={t} />
+      </div>
+    </div>
+  </>;
+  if (controlling) return (
+    <RemoteControl key={server.bootId + detail} url={detail + "/control"} server={server}
+      heading={heading} id={thread.id} t={t} exit={() => leave(true)} />
+  );
   const retry = () => refresh(n => n + 1);
   return (
-    <>
+    <section className="detail conversation remote-detail" data-phase={timeline?.data ? "live" : "sync"}>
       <header className="top compact">
-        <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
-          <Icon name="back" size={18} />
-        </button>
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate">{thread.title || t("未命名会话", "Untitled session")}</h1>
-          <div className="scope-label">
-            <ProjectName name={workspace.label} host={workspace.host} t={t} />
-          </div>
-        </div>
-        {!controlling && <button type="button" aria-label={t("刷新", "Refresh")} onClick={retry}>
+        {heading}
+        <button type="button" aria-label={t("刷新", "Refresh")} onClick={retry}>
           <Icon name="refresh" />
-        </button>}
+        </button>
       </header>
-      <section className="project remote-detail">
-        {timeline?.failed ? (
-          <div role="alert">
+      {timeline?.data ? <RemoteMessages data={timeline.data} id={thread.id} t={t} /> : (
+        <main className="remote-empty">
+          {timeline?.failed ? <div role="alert">
             <p>{t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}</p>
             <button type="button" onClick={retry}>{t("重试", "Retry")}</button>
-          </div>
-        ) : !timeline?.data ? (
-          <p role="status">{t("正在读取…", "Loading…")}</p>
-        ) : controlling ? (
-          <RemoteControl url={detail + "/control"} server={server} t={t}
-            exit={() => { setControl(false); retry(); }} />
-        ) : <>
-          {allowed && <button type="button" className="primary remote-attach"
-            onClick={() => setControl(true)}>{t("接入控制", "Attach control")}</button>}
-          <RemoteMessages data={timeline.data} t={t} />
-        </>}
-      </section>
-    </>
+          </div> : <p role="status">{t("正在读取…", "Loading…")}</p>}
+        </main>
+      )}
+      <footer className="remote-readonly">
+        <small role="status">{t("远程会话 · 只读", "Remote session · Read only")}</small>
+        {allowed && <button type="button" onClick={() => leave(false)}>{t("重新接入", "Reattach")}</button>}
+      </footer>
+    </section>
   );
 }

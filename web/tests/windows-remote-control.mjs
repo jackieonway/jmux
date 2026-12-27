@@ -1,5 +1,19 @@
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { run } from "./server.mjs";
+
+const preview = process.env.JMUX_PREVIEW_DIR;
+const hosts = {a: "dev-linux", b: "studio"};
+const example = [
+  {id:"request",turnId:"previous",role:"user",text:"检查一下手机上搜索栏被键盘遮挡的问题，保留当前筛选条件。"},
+  {id:"response",turnId:"previous",role:"assistant",text:[
+    "已在窄屏复现。键盘打开后，搜索栏仍按原窗口高度定位。",
+    "### 调整方案",
+    "1. 根据可视区域重新计算布局。\n2. 保留搜索词和筛选条件。\n3. 切回竖屏后恢复滚动位置。",
+    "建议先检查 **输入和切屏** 两个场景，再运行移动端用例。",
+  ].join("\n\n")},
+];
 
 const root = "/api/jmux/codex-remote";
 const thread = "shared-id";
@@ -17,7 +31,7 @@ let canWrite = true,
 const choice = {
   token: "opaque-approval",
   kind: "approval",
-  description: "操作预览",
+  description: "npm run test:mobile\n验证搜索栏布局和筛选状态。",
   choices: ["decline", "cancel"],
 };
 const questions = {
@@ -48,7 +62,7 @@ const snapshot = (workspace) => ({
   canSend: true,
   canInterrupt: false,
   prompts: [],
-  messages: [{ role: "assistant", text: "连接 " + workspace }],
+  messages: workspace==="a" ? [...example] : [{role:"assistant",text:"另一台主机的会话"}],
   hasMore: false,
 });
 let view = snapshot("a");
@@ -66,18 +80,26 @@ await run(
       viewport: { width: 320, height: 740 },
       hasTouch: true,
     });
-    p.setDefaultTimeout(5500);
+    p.setDefaultTimeout(7500);
+    const shot=async name=>{
+      if(!preview)return;
+      await mkdir(preview,{recursive:true});
+      await p.setViewportSize({width:393,height:852});
+      await p.evaluate(async()=>{await document.fonts.ready; document.activeElement?.blur();});
+      await p.screenshot({path:join(preview,"remote-"+name+".png"), animations:"disabled"});
+      await p.setViewportSize({width:320,height:740});
+    };
     await p.clock.install();
     p.on("pageerror", (e) => errors.push(e.name));
     const detail = p.locator(".remote-detail");
     const back = button(p, "返回会话列表");
-    const attach = button(p, "接入控制"),
+    const attach = button(p, "重新接入"),
       exit = button(p, "退出控制"),
       refresh = button(p, "刷新");
     const editor = p.getByLabel("消息", { exact: true });
     const open = async (id) => {
       // 两台主机上的同名工作区和同 ID 线程不能共享控制视图。
-      const host = "fixture-" + id;
+      const host = hosts[id];
       const project = p.locator(".project.remote-project").filter({
         has: p
           .locator(".project-toggle .project-host")
@@ -88,7 +110,8 @@ await run(
       if ((await toggle.getAttribute("aria-expanded")) !== "true")
         await toggle.click();
       await project.locator(".task-card").click();
-      await detail.getByText("只读 " + id, { exact: true }).waitFor();
+      await detail.waitFor();
+      assert.equal(await button(p,"接入控制").count(),0);
       assert(
         (await p.locator(".scope-label .project-host").innerText()).includes(
           host,
@@ -104,17 +127,14 @@ await run(
       );
       await open("a");
     };
-    const active = async () => {
-      await attach.click();
-      await editor.waitFor();
-    };
+    const idle = async () => p.waitForFunction(
+      () => document.querySelector(".remote-control header button[aria-label='刷新']")?.disabled === false,
+    );
     const reload = async () => {
       const next = p.waitForResponse((r) => r.url().endsWith("/control"));
       await refresh.click();
       await next;
-      await p.waitForFunction(
-        () => !document.querySelector(".remote-actions button").disabled,
-      );
+      await idle();
     };
     const hidden = async (value) =>
       p.evaluate((h) => {
@@ -137,48 +157,63 @@ await run(
       [true, undefined],
     ]) {
       await go();
+      await detail.getByText("远程会话 · 只读").waitFor();
+      await detail.locator(".timeline .mine").waitFor();
+      await detail.locator(".reply .markdown h3").waitFor();
       assert.equal(await attach.count(), 0);
+      assert.equal(await editor.count(), 0);
+      if(!canWrite)await shot("01-readonly");
     }
+    assert.equal(calls.length,0);
     writable = true;
+    const readRequests=state.requests.filter(r=>r===root+"/a/"+thread).length;
     await go();
-    await p.clock.fastForward(12000);
-    assert.equal(calls.length, 0);
-    await attach.evaluate((el) => {
-      el.click();
-      el.click();
-    });
     await editor.waitFor();
-    assert.equal(activity("attach").length, 1);
+    assert.equal(activity("attach").length,1);
+    assert.equal(state.requests.filter(r=>r===root+"/a/"+thread).length,readRequests);
+    assert.equal(await detail.locator(".card,.remote-attach").count(),0);
+    assert(await p.locator(".frame > nav").isHidden());
+    await detail.locator(".mine").waitFor();
+    await detail.locator(".reply .markdown strong").waitFor();
+    await detail.locator(".composer textarea").waitFor();
+    await button(p,"展开输入框").click();
+    assert.equal(await button(p,"收起输入框").getAttribute("aria-pressed"),"true");
+    await button(p,"收起输入框").click();
+    await editor.fill("移动端换行");
+    await editor.press("Enter");
+    assert.equal(await editor.inputValue(),"移动端换行\n");
+    assert.equal(activity("send").length,0);
+    await editor.fill("");
+    await shot("02-conversation");
     await nextPoll();
+    await idle();
     await hidden(true);
     const pause = calls.length;
     await p.clock.fastForward(20000);
     assert.equal(calls.length, pause);
     await hidden(false);
     await wait(() => calls.length > pause);
-    await p.waitForFunction(
-      () => !document.querySelector(".remote-actions button").disabled,
-    );
+    await idle();
     mode = "slow";
     await nextPoll();
     await wait(() => !!resume);
-    await editor.fill("第一轮");
+    await editor.fill("先验证竖屏，再检查横屏。");
     assert(await editor.isEditable());
     assert(await button(p, "发送").isDisabled());
     mode = "";
     resume();
-    await p.waitForFunction(
-      () => !document.querySelector(".remote-composer button").disabled,
-    );
+    await idle();
     await button(p, "发送").evaluate((b) => {
       b.click();
       b.click();
     });
     await button(p, "追加").waitFor();
     assert.equal(activity("send").length, 1);
-    assert.equal(activity("send")[0].text, "第一轮");
+    assert.equal(activity("send")[0].text, "先验证竖屏，再检查横屏。");
     assert.equal(await editor.inputValue(), "");
-    await editor.fill("继续检查");
+    await editor.fill("也检查一下切回竖屏后的状态。");
+    await detail.locator(".running").waitFor();
+    await shot("03-running");
     await button(p, "追加").click();
     await p.getByText("已追加", { exact: true }).waitFor();
     assert.equal(activity("send")[1].expectedTurnId, "turn");
@@ -194,10 +229,12 @@ await run(
     view.canSend = false;
     view.revision++;
     await reload();
-    await p
-      .locator(".remote-actions")
-      .getByText(/等待审批/)
-      .waitFor();
+    const panel=p.getByRole("dialog",{name:"审批与提问"});
+    await panel.getByText("等待审批",{exact:true}).waitFor();
+    await shot("04-approval");
+    await button(panel,"关闭").click();
+    await p.locator(".pending").click();
+    await panel.waitFor();
     assert.equal(await button(p, "同意").count(), 0);
     await button(p, "拒绝").evaluate((b) => {
       b.click();
@@ -213,6 +250,7 @@ await run(
     assert(await button(p, "提交回答").isDisabled());
     await p.getByLabel("说明", { exact: true }).fill("确认");
     await nextPoll();
+    await idle();
     await button(p, "提交回答").click();
     await p.getByText("已答复", { exact: true }).waitFor();
     assert.equal(activity("answer")[1].token, questions.token);
@@ -227,6 +265,26 @@ await run(
         .evaluate((el) => el.scrollWidth <= el.clientWidth),
     );
 
+    // 新快照保持阅读位置，有新增内容时由用户决定是否回到底部。
+    const timeline = detail.locator("main.timeline");
+    view.messages=Array.from({length:30},(_,i)=>({id:"row-"+i,turnId:"turn",role:"assistant",text:"记录 "+i}));
+    await reload();
+    await timeline.getByText("记录 29",{exact:true}).waitFor();
+    await p.waitForFunction(()=>{const el=document.querySelector(".timeline");return el.scrollHeight>el.clientHeight && el.scrollHeight-el.clientHeight-el.scrollTop<3;});
+    await timeline.evaluate(el=>{el.scrollTop=0;el.dispatchEvent(new Event("scroll"));});
+    view.messages.push({role:"assistant",text:"最后一条",id:"row-30",turnId:"turn"});
+    await reload();
+    await detail.locator(".latest").waitFor();
+    assert(await timeline.evaluate(el=>el.scrollTop<5));
+    await detail.locator(".latest").click();
+    await p.waitForFunction(()=>{const el=document.querySelector(".timeline");return el.scrollHeight-el.clientHeight-el.scrollTop<3;});
+    await editor.fill("轮次变化前的草稿");
+    view.lastStoredTurnId="new-turn";
+    view.revision++;
+    await reload();
+    await button(p,"确认沿用").waitFor();
+    assert(await button(p,"发送").isDisabled());
+    await button(p,"确认沿用").click();
     mode = "unknown";
     await editor.fill("待核对");
     await button(p, "发送").click();
@@ -248,12 +306,12 @@ await run(
     mode = "";
     await reload();
     await back.click();
+    view = snapshot("b");
     await open("b");
     await wait(() => activity("release").length === 1);
     assert.equal(activity("release")[0].attachment, "hidden-a");
-    assert.equal(await editor.count(), 0);
-    view = snapshot("b");
-    await active();
+    await editor.waitFor();
+    await detail.getByText("另一台主机的会话").waitFor();
     assert.equal(await editor.inputValue(), "");
     await exit.click();
     await attach.waitFor();
@@ -264,16 +322,21 @@ await run(
     await attach.click();
     await wait(() => !!finish);
     await back.click();
+    mode="";
+    view=snapshot("a");
     await open("a");
+    await editor.waitFor();
     finish();
     await wait(() => activity("release").length === 3);
-    assert.equal(await editor.count(), 0);
-
+    assert.equal(activity("release")[2].attachment,"hidden-b");
+    assert.equal(await detail.getByText("另一台主机的会话").count(),0);
+    await exit.click();
+    await attach.waitFor();
     mode = "";
     approval = false;
     view = { ...snapshot("a"), prompts: [choice] };
     await go();
-    await active();
+    await editor.waitFor();
     await p.getByText("请在原端处理。").waitFor();
     assert.equal(await button(p, "拒绝").count(), 0);
     assert.equal(activity("answer").length, 2);
@@ -310,7 +373,7 @@ await run(
     );
     assert.deepEqual(errors, []);
     console.log(
-      "远程显式接入、追加、中断、审批、单选多选与文字、可见刷新、未知锁定、旧快照、释放、权限、版本和撤销通过",
+      "远程只读、自动接入、Markdown、滚动与手机草稿、追加、中断、审批、单选多选与文字、可见刷新、未知锁定、旧快照、释放、权限、版本和撤销通过",
     );
   },
   (url, req, res, state) => {
@@ -335,8 +398,8 @@ await run(
       return {
         workspaces: ["a", "b"].map((id) => ({
           id,
-          host: "fixture-" + id,
-          label: "同名应用",
+          host: hosts[id],
+          label: "atlas-web",
           available: true,
           writable,
         })),
@@ -346,14 +409,14 @@ await run(
     if (!target)
       return {
         threads: [
-          { id: thread, title: "任务 " + work, status: "idle", updatedAt: 100 },
+          { id: thread, title: "修复移动端搜索栏遮挡", status: "idle", updatedAt: 100 },
         ],
         hasMore: false,
       };
     assert.equal(target, thread);
     if (!kind)
       return {
-        messages: [{ role: "user", text: "只读 " + work }],
+        messages: example,
         hasMore: false,
       };
     assert.equal(kind, "control");
@@ -418,9 +481,9 @@ await run(
       if (mode === "unknown") return reply({ code: "OUTCOME_UNKNOWN" }, 502);
       view.revision++;
       if (action === "send") {
-        view.messages.push({
+        view.messages.push({role:"user",text:body.text},{
           role: "assistant",
-          text: view.activeTurnId ? "已追加" : "运行中",
+          text: view.activeTurnId ? "已追加" : "正在检查竖屏输入，随后会测试横屏切换。",
         });
         Object.assign(view, {
           status: "active",

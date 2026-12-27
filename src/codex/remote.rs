@@ -230,7 +230,12 @@ fn messages(page: &Value) -> Result<Value, AppError> {
                 more = true;
             }
             budget -= text.len();
-            messages.push(json!({"role":role,"text":text}));
+            let mut message = json!({"role":role,"text":text});
+            if let (Some(turn), Some(id)) = (turn["id"].as_str(), item["id"].as_str()) {
+                message["turnId"] = json!(turn);
+                message["id"] = json!(id);
+            }
+            messages.push(message);
         }
     }
     messages.reverse();

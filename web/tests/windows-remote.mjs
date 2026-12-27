@@ -172,8 +172,7 @@ await run(
         "alpha",
       ),
     );
-    const answer = detail.locator("article").last().locator("p");
-    assert((await answer.textContent()).startsWith("回答 1\n<img"));
+    assert((await detail.textContent()).includes("回答 1"));
     assert.equal(
       await detail
         .locator("a,img,script,textarea,input,#send,#msg,#interrupt")

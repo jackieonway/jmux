@@ -30,62 +30,28 @@
 .project:has(.project-toggle[aria-expanded="false"]) h3 { margin-bottom: 0; }
 .remote-project > p, .remote-project [role="alert"] { margin-bottom: 10px; }
 .scope-label .project-identity { font-size: 12px; }
-.remote-detail {
-  overflow-wrap: anywhere;
-  padding-bottom: 16px;
-}
-.remote-detail h2,
-.remote-detail > p,
-.remote-detail article {
-  margin-block: 8px 12px;
-}
-.remote-detail article {
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  line-height: 1.6;
-}
-.remote-detail article strong {
-  color: var(--accent);
-  font-size: 13px;
-}
-.remote-detail article p {
-  margin-top: 4px;
-  white-space: pre-wrap;
-}
-.remote-attach { width: 100%; margin-bottom: 10px; }
-.remote-actions, .remote-composer > div {
+/* 远程详情沿用本机时间线和固定输入区，只有消息正文独立滚动。 */
+.frame:has(.screen.codex:not([hidden]) .remote-detail) > nav { display: none; }
+.screen.codex:has(.remote-detail) { overflow: hidden; }
+.remote-detail { background: var(--bg); overflow-wrap: anywhere; }
+.remote-detail .scope-label .project-identity { gap: 5px; }
+.remote-detail .scope-label .project-folder { display: none; }
+.remote-detail .scope-label .project-host { color: var(--accent); }
+.remote-detail .remote-range { text-align: center; padding: 4px 0; }
+.remote-empty, .remote-readonly {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  justify-content: flex-end;
-}
-.remote-actions {
-  position: sticky;
-  top: 64px;
-  background: var(--task-bg);
-  z-index: 1;
-  padding-block: 4px;
-}
-.remote-actions .badge { margin-right: auto; }
-.remote-control button { padding-inline: 12px; }
-.remote-control button:not(.primary) { border: 1px solid var(--line); }
-.remote-control fieldset { min-width: 0; }
-.remote-control .approval { margin-bottom: 10px; background: var(--surface); }
-.remote-control .approval .prompt-text { display: grid; gap: 4px; }
-.remote-control .approval input { flex: none; font-size: 16px; accent-color: var(--solid); }
-.remote-control .approval pre { overflow-wrap: anywhere; }
-.remote-control .approval legend { font-weight: 650; }
-.remote-control .approval .primary { background: var(--solid); color: var(--on); }
-.remote-composer { padding-block: 6px; }
-.remote-composer textarea { font-size: 16px; border: 1px solid var(--line); background: var(--surface); }
-.remote-messages {
-  max-height: min(42dvh, 540px);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.remote-control button:disabled {
-  opacity: 1;
-  background: var(--line);
   color: var(--sub);
 }
+.remote-empty { flex-direction: column; text-align: center; }
+.remote-empty button, .remote-readonly button { color: var(--accent); }
+.remote-readonly { min-height: 44px; border-top: 1px solid var(--line); }
+.remote-control .toolrow button { white-space: nowrap; font-size: 13px; }
+.remote-control .composer .primary:disabled { color: var(--sub); }
+.remote-prompts > section > fieldset { min-width: 0; margin-top: 8px; }
+.remote-prompts .approval input { flex: none; accent-color: var(--solid); }
+.remote-prompts .approval pre { overflow-wrap: anywhere; }
+.remote-prompts .approval legend { font-weight: 650; }
+.remote-prompts .approval .primary { background: var(--solid); color: var(--on); }

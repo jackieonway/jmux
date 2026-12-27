@@ -158,7 +158,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     return !page?.data || page.data.hasMore;
   });
   if (remoteEnabled && detail) {
-    return <RemoteDetail selection={detail} server={server} t={t} back={() => {
+    return <RemoteDetail key={JSON.stringify([server.bootId, detail.workspace.id, detail.thread.id])} selection={detail} server={server} t={t} back={() => {
       openDetail(undefined);
       remote.load(detail.workspace);
     }} />;
