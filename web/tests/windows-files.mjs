@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { run } from "./server.mjs";
 
 const cwd = "D:\\工作区 甲";
@@ -76,6 +78,44 @@ const results = [
   { name: "同名 文件.txt", kind: "file", path: "目录 乙\\同名 文件.txt" },
   { name: "同名 文件.txt", kind: "file", path: "E:\\跨根\\同名 文件.txt" },
 ];
+// 同一会话先用旧协议验证原边界，再用新协议浏览不同的授权根。
+let withDrives = false;
+const deep = "D:\\开发\\工作区 甲";
+const sessionCwd = () => withDrives ? deep : cwd;
+const fileDrives = ["D:\\", "E:\\", "F:\\", "G:\\"];
+const fileRoots = [
+  { id: "d", path: "D:\\" },
+  { id: "e", path: "E:\\" },
+  { id: "f", path: "F:\\部分" },
+];
+const browsing = new Map([
+  [deep, { name: "项目说明.txt", kind: "file" }],
+  ["D:\\开发", { name: "工作区 甲", kind: "directory" }],
+  ["D:\\", { name: "开发", kind: "directory" }],
+  ["E:\\", { name: "设计", kind: "directory" }],
+  ["E:\\设计", { name: "原型.txt", kind: "file" }],
+  ["F:\\部分", { name: "规范.txt", kind: "file" }],
+]);
+function driveResponse(url, body, res) {
+  const file = body.path || body.directory;
+  const preview = body.kind === "file";
+  const codex = url.startsWith(taskPath + "/");
+  assert.equal(url, codex ? taskPath + (preview ? "/file" : "/files") : chatPath + "/files");
+  if (file === deep) assert(body.browseRootId == null);
+  else {
+    const root = fileRoots.find(r => r.id === body.browseRootId);
+    assert(root && (file === root.path || file.startsWith(root.path.replace(/\\$/, "") + "\\")));
+  }
+  if (preview) {
+    assert.equal(file, "E:\\设计\\原型.txt");
+    res.end(JSON.stringify({ content: "跨盘预览 · 移动端布局检查" }));
+    return;
+  }
+  assert(browsing.has(file), "未授权或跳过了上级目录：" + file);
+  res.end(JSON.stringify({
+    entries: [browsing.get(file)], hasMore: false, fileRoots, fileDrives,
+  }));
+}
 let allowed = true;
 const button = (p, name) => p.getByRole("button", { name, exact: true });
 const option = (p, name) => p.getByRole("option", { name, exact: true });
@@ -245,6 +285,7 @@ await run(
       await button(p, "文件").click();
       await button(p, "目录 甲/").waitFor();
       assert(await button(p, "↑ " + cwd).isDisabled());
+      assert.equal(await p.getByRole("heading", { name: "选择盘符" }).count(), 0);
       assert.equal(await p.getByText(/下载/).count(), 0);
       await button(p, "示例.png").click();
       await p.locator(".file-preview .image-preview").waitFor();
@@ -291,6 +332,81 @@ await run(
       }
       console.log(cli, "引用和预览通过");
     }
+    withDrives = true;
+    for (const cli of ["codex", "claude"]) {
+      const codex = cli === "codex";
+      const start = requests.length;
+      await go(codex ? "codex-task/one" : "dedicated/chat");
+      if (codex) await p.locator("[data-phase=live]").waitFor();
+      else await text(p, "已同步 · 文本").waitFor();
+      const panel = p.getByRole("dialog", { name: "工作区" });
+      const field = codex ? p.locator("#msg") : p.getByLabel("消息", { exact: true });
+      const capture = async name => {
+        assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        if (!process.env.JMUX_PREVIEW_DIR) return;
+        await mkdir(process.env.JMUX_PREVIEW_DIR, { recursive: true });
+        await p.evaluate(async () => { await document.fonts.ready; document.activeElement?.blur(); });
+        await p.screenshot({
+          path: join(process.env.JMUX_PREVIEW_DIR, "files-" + cli + "-" + name + ".png"),
+          animations: "disabled",
+        });
+      };
+      const up = path => button(panel, "↑ " + path);
+      const drives = async () => {
+        await button(p, "文件").click();
+        await button(panel, "项目说明.txt").waitFor();
+        await up(deep).click();
+        await button(panel, "工作区 甲/").waitFor();
+        await up("D:\\开发").click();
+        await button(panel, "开发/").waitFor();
+        await up("D:\\").click();
+        await panel.getByRole("heading", { name: "选择盘符", level: 3 }).waitFor();
+        for (const drive of fileDrives)
+          assert.equal(await button(panel, drive).isDisabled(), drive === "G:\\");
+      };
+
+      await drives();
+      await capture("01-drives");
+      await button(panel, "E:\\").click();
+      await up("E:\\").waitFor();
+      await button(panel, "设计/").click();
+      await up("E:\\设计").waitFor();
+      await button(panel, "原型.txt").click();
+      await text(panel, "跨盘预览 · 移动端布局检查").waitFor();
+      await capture("02-preview");
+      await button(panel, "插入引用").click();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(await field.inputValue(), "@原型.txt ");
+      assert.equal(await p.locator(".reference-tags span").getAttribute("title"), "E:\\设计\\原型.txt");
+
+      // 再次打开仍定位原会话目录。部分盘只允许选择已授权的子目录。
+      await drives();
+      const beforePartial = requests.length;
+      await button(panel, "F:\\").click();
+      const partial = panel.getByRole("button", { name: /部分/ });
+      await partial.waitFor();
+      assert.equal(requests.length, beforePartial);
+      await capture("03-partial");
+      await partial.click();
+      await button(panel, "规范.txt").waitFor();
+      await up("F:\\部分").waitFor();
+      await button(panel, "插入当前文件夹").click();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(await field.inputValue(), "@原型.txt @部分 ");
+      assert.deepEqual(
+        await p.locator(".reference-tags span").evaluateAll(spans => spans.map(span => span.title)),
+        ["E:\\设计\\原型.txt", "F:\\部分"],
+      );
+      const visits = requests.slice(start);
+      assert(visits.every(({ body }) => body.expectedRoot === deep));
+      assert(visits.every(({ url }) => url.startsWith((codex ? taskPath : chatPath) + "/")));
+      assert.deepEqual(visits.map(({ body }) => body.path || body.directory), [
+        deep, "D:\\开发", "D:\\", "E:\\", "E:\\设计", "E:\\设计\\原型.txt",
+        deep, "D:\\开发", "D:\\", "F:\\部分",
+      ]);
+      console.log(cli, "原会话逐级返回、切盘、部分授权、跨盘预览与引用通过");
+    }
+    withDrives = false;
     assert.deepEqual(errors, []);
     assert.deepEqual(outside, []);
     assert(!state.requests.some((u) => u.includes(viewToken)));
@@ -354,7 +470,7 @@ await run(
         status: "idle",
         activeTurnId: null,
         lastStoredTurnId: "turn",
-        cwd,
+        cwd: sessionCwd(),
         actions: ["send"],
         prompts: [],
         messages: [
@@ -371,10 +487,10 @@ await run(
         ],
       };
     if (url === "/api/providers/dedicated" && req.method === "GET")
-      return { sessions: [chat] };
+      return { sessions: [{ ...chat, cwd: sessionCwd() }] };
     if (url === chatPath + "/history")
       return {
-        session: chat,
+        session: { ...chat, cwd: sessionCwd() },
         messages: [
           { id: "body", role: "assistant", kind: "text", content: docText },
           {
@@ -419,7 +535,7 @@ await run(
           return;
         }
         requests.push({ url, body });
-        assert.equal(body.expectedRoot, cwd);
+        assert.equal(body.expectedRoot, sessionCwd());
         if (url.endsWith("/initial/files")) {
           assert.equal(body.rootId, "root");
           assert.equal(body.directoryId, "directory");
@@ -428,6 +544,7 @@ await run(
           assert.equal(body.attachment, viewToken);
           assert.equal(req.headers["x-jmux-view"], viewToken);
         } else assert.equal(url, chatPath + "/files");
+        if (withDrives) return driveResponse(url, body, res);
         const file = body.path || body.directory;
         assert(file === cwd || file.startsWith(cwd + "\\"));
         if (body.kind !== "file") {

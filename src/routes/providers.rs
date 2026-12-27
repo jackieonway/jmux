@@ -482,9 +482,9 @@ pub async fn dedicated_files(
             return stale();
         };
         let response = if parsed["kind"] == "file" {
-            crate::workspace::file_response(cwd, path, parsed["download"] == true)
+            crate::workspace::windows::browser_file(cwd, path, &parsed)
         } else {
-            crate::workspace::windows::listing(cwd, path, &parsed)
+            crate::workspace::windows::browser_listing(cwd, path, &parsed)
                 .await
                 .map(|v| json_response(StatusCode::OK, &v))
         };

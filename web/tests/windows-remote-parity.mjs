@@ -201,8 +201,22 @@ await run(async ({ browser, base, state }) => {
   assert(await send.isDisabled());
   assert(posts.some(c => c.id === first && c.body.action === "release"));
   next.revision = 1;
+  // 同一 Windows 客户端连接 Windows 主机时，只能列出远端授权盘。
+  workspace.platform = "windows";
+  workspace.host = "dev-windows";
+  next.cwd = "X:\\work";
   await p.reload();
   await live();
+  await button("文件").click();
+  await button("↑ " + next.cwd).click();
+  await button("↑ X:\\").click();
+  await button("Y:\\").waitFor();
+  assert.equal(await button("D:\\").count(), 0);
+  await button("Y:\\").click();
+  await button("readme.txt").click();
+  await p.getByText("remote drive preview", { exact: true }).waitFor();
+  await button("插入引用").click();
+  assert.equal(await chat.locator(".reference-tags span").getAttribute("title"), "Y:\\readme.txt");
   authenticated = false;
   await p.locator(".gate").waitFor();
   assert.equal(await editor.count(), 0);
@@ -275,8 +289,21 @@ await run(async ({ browser, base, state }) => {
       assert.equal(body.revision, current.revision);
       assert.equal(req.headers["x-jmux-view"], attachment);
       assert.equal(body.attachment, attachment);
-      assert.equal(body.expectedRoot, cwd);
+      assert.equal(body.expectedRoot, current.cwd);
       assert(!body.download && !body.ticket);
+      if (id === fresh) {
+        const x = "X:\\", y = "Y:\\";
+        if (suffix === "file") {
+          assert.equal(body.browseRootId, "remote-y");
+          assert.equal(body.path, y + "readme.txt");
+          return json({content:"remote drive preview"});
+        }
+        assert.equal(body.browse, true);
+        assert([next.cwd, x, y].includes(body.directory));
+        assert.equal(body.browseRootId, body.directory === next.cwd ? undefined : body.directory === x ? "remote-x" : "remote-y");
+        return json({fileRoots:[{id:"remote-x",path:x},{id:"remote-y",path:y}],
+          entries:body.directory === y ? [{name:"readme.txt",kind:"file"}] : [],hasMore:false});
+      }
       if (suffix === "files") {
         assert.equal(body.directory, cwd);
         return json({ entries: [{ kind: "file", name: "layout.css" }], hasMore: false });

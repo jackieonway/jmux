@@ -1,5 +1,6 @@
 import { ReferenceTags, useDraftReferences } from "./references";
 import {inWorkspace, childPath, leaf, parentPath, windowsPath} from "./workspacePath";
+import { drive, DrivePicker } from "./DrivePicker";
 import {HtmlPreview,PdfPreview} from "./RichPreview";
 import {DownloadEnabled, Download, FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import { inInstalledWindow } from "../app/displayMode";
@@ -25,6 +26,7 @@ export type ToolView = Pick<View, "id"|"remote"|"cwd"|"attachment"|"activeTurnId
 type Skill = { name: string; id: string; scope: string; description?: string };
 export type Model = { model: string; gatewayModel?: string; displayName?: string; efforts: string[]; default?: boolean; defaultEffort?: string; description?: string };
 export type ModelOptions = { loading?: boolean; models: Model[]; currentModel?: string; currentEffort?: string };
+type BrowseRoot = {id:string; path:string};
 type FileRow = { name: string; kind: string };
 function Thumbnail({ file }: { file: File }) {
   const [src, set] = useState("");
@@ -90,8 +92,8 @@ export async function resource(
 ) {
   const base = v.claudeBase ?? taskBase(v);
   if (v.claudeBase && (url === "files" || url === "file")) {
-    const params = body as {directory?:string;path?:string;page?:number};
-    body = {expectedRoot:v.cwd,path:params.path ?? params.directory,page:params.page,kind:url === "file" ? "file" : undefined};
+    const params = body as {directory?:string;path?:string;page?:number;browseRootId?:string;browse?:boolean};
+    body = {browse:params.browse,browseRootId:params.browseRootId,expectedRoot:v.cwd,path:params.path ?? params.directory,page:params.page,kind:url === "file" ? "file" : undefined};
     url = "files";
   }
   const res = await fetch(base + "/" + url,
@@ -129,31 +131,60 @@ function Files({
     [error, fail] = useState(false),
     [path, setPath] = useState("");
   const download = useContext(DownloadEnabled);
-  const above = parentPath(directory,view.cwd!);
-  const parent = !view.remote || inWorkspace(view.cwd,above) ? above : undefined;
-  const {image,content,failed,pdf,size,unavailable} = usePreview(view,path);
+  const [roots, setRoots] = useState<BrowseRoot[]>([]);
+  const [drives, setDrives] = useState<string[]>();
+  const [volume, setVolume] = useState("");
+  const windows = windowsPath(view.cwd);
+  const root = roots.find(r => inWorkspace(r.path,directory));
+  const boundary = root?.path ?? view.cwd!;
+  const outside = windows && !inWorkspace(view.cwd,directory);
+  const browseRootId = outside ? root?.id : undefined;
+  const above = parentPath(directory,boundary);
+  const parent = !view.remote || inWorkspace(boundary,above) ? above : undefined;
+  const {image,content,failed,pdf,size,unavailable} = usePreview({...view,browseRootId,browseRoot:root?.path},path);
   useEffect(() => {
     const c = new AbortController();
     fail(false);
     show(undefined);
-    if (view.remote && !inWorkspace(view.cwd,directory)) { fail(true); return; }
+    if (!directory) return;
+    if ((outside && !browseRootId) || (view.remote && !inWorkspace(boundary,directory))) { fail(true); return; }
     resource("files", view, c.signal, {
       attachment: view.attachment,
       expectedRoot: view.cwd,
+      browse: windows,
+      browseRootId,
       directory,
       page,
     })
-      .then(show)
+      .then(data => {
+        if (c.signal.aborted) return;
+        if (windows && Array.isArray(data.fileRoots)) {
+          // 重叠根选可达范围最大的一个，原工作目录仍随每次请求一起校验。
+          const next = data.fileRoots.filter((r:BrowseRoot) => r && typeof r.id==="string" && r.id &&
+            typeof r.path==="string" && windowsPath(r.path) && inWorkspace(r.path,r.path))
+            .sort((a:BrowseRoot,b:BrowseRoot)=>a.path.length-b.path.length);
+          setRoots(next);
+          setDrives(data.fileDrives);
+        }
+        show(data);
+      })
       .catch(() => {
         if (!c.signal.aborted) fail(true);
       });
     return () => c.abort();
-  }, [directory, page, view.attachment, view.cwd]);
+  }, [directory, page, view.attachment, view.cwd, browseRootId]);
   function move(path: string) {
     show(undefined);
+    setVolume("");
     dir(path);
     set(0);
   }
+  if (!directory) return volume ? <>
+    <button type="button" onClick={() => setVolume("")}>↑ {t("所有盘符","All drives")}</button>
+    <h3>{t("选择授权目录","Select an authorized folder")}</h3>
+    {roots.filter(r=>drive(r.path)===volume).map(r=>
+      <button type="button" className="file" key={r.id} onClick={()=>move(r.path)}>{r.path}</button>)}
+  </> : <DrivePicker roots={roots} drives={drives} t={t} select={r=>move(r.path)} partial={setVolume}/>;
   return (
     <>
       {path ? <section className="file-preview">
@@ -162,19 +193,19 @@ function Files({
           <button type="button" onClick={() => setPath("")}>{t("返回目录", "Back to files")}</button>
           <button type="button" onClick={() => insert("@" + path + " ",false)}>{t("插入引用", "Insert reference")}</button>
         </div>
-        <FileDownloads view={view} path={path} t={t} size={size}/>
+        {!outside && <FileDownloads view={view} path={path} t={t} size={size}/>}
         {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
           : unavailable ? <p>{/\.apk$/i.test(path) ? t("Android 安装包，不支持在线预览。", "Android package. Preview unavailable.") : t("无法预览，仅支持 5 MiB 以内的文本、图片和 PDF。", "Preview supports text, images and PDF up to 5 MiB.")}</p>
           : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} t={t} name={leaf(path)}/>
           : content !== undefined ? <pre>{content}</pre> : t("加载中…","Loading…")}
       </section> : <>
       <button
-        disabled={!parent}
-        onClick={() => parent && move(parent)}
+        type="button" disabled={!parent && !roots.length}
+        onClick={() => move(parent ?? "")}
       >
         ↑ {directory}
       </button>
-      <button type="button" onClick={() => insert("@" + directory + " ",true)}>{t("插入当前文件夹", "Insert current folder")}</button>
+      <button type="button" disabled={outside && !result} onClick={() => insert("@" + directory + " ",true)}>{t("插入当前文件夹", "Insert current folder")}</button>
       {error && (
         <p role="alert">
           {t(
@@ -193,7 +224,7 @@ function Files({
             ![".", ".."].includes(e.name),
         )
         .map((e) => {
-          const path = childPath(directory,e.name,view.cwd!,e.kind==="file");
+          const path = childPath(directory,e.name,boundary,e.kind==="file");
           if(!path)return null;
           return (
             <div className="file-row" key={e.name}>
@@ -205,7 +236,7 @@ function Files({
               {e.name}
               {e.kind === "directory" ? "/" : ""}
             </button>
-            {download && !view.remote && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
+            {download && !outside && !view.remote && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
             </div>
           );
         })}
@@ -461,7 +492,7 @@ export function Tools({
             <fieldset disabled={disabled}>
               {files ? (
                 view.cwd && (
-                  <Files key={view.cwd} view={view} t={t} insert={insert} />
+                  <Files key={JSON.stringify([view.id,view.attachment,view.cwd])} view={view} t={t} insert={insert} />
                 )
               ) : (
                 <Options t={t} view={view} extra={extra} change={change} server={server} initialCommand={menu.panel?.startsWith("commands:") ? menu.panel.slice(9) : undefined} />

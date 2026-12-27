@@ -360,27 +360,33 @@ async fn listing(rt: &Runtime, cwd: &str, dir: &str, body: &Value) -> Result<Val
     Ok(json!({"entries":entries,"hasMore":false,"truncated":truncated}))
 }
 
-pub(super) async fn files(rt: &Runtime, body: &Value, preview: bool) -> Result<Value, AppError> {
+pub(super) async fn files(
+    rt: &Runtime,
+    body: &Value,
+    preview: bool,
+    root: Option<&str>,
+) -> Result<Value, AppError> {
     let cwd = current(rt).await?;
     if body["expectedRoot"] != cwd {
         return Err(stale());
     }
+    let base = root.unwrap_or(&cwd);
     let path = body[if preview { "path" } else { "directory" }]
         .as_str()
         .ok_or_else(bad_request)?;
-    if !within(&cwd, path) || body["download"] == true || body["ticket"] == true {
+    if !within(base, path) || body["download"] == true || body["ticket"] == true {
         return Err(denied());
     }
     let value = if preview {
         if path.to_ascii_lowercase().ends_with(".apk") {
             return Ok(json!({"previewUnavailable":true}));
         }
-        match read(rt, &cwd, path, PREVIEW_LIMIT).await? {
+        match read(rt, base, path, PREVIEW_LIMIT).await? {
             Some(bytes) => format_preview(path, bytes),
             None => json!({"previewUnavailable":true}),
         }
     } else {
-        listing(rt, &cwd, path, body).await?
+        listing(rt, base, path, body).await?
     };
     if current(rt).await? != cwd {
         return Err(stale());

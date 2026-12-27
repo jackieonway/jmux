@@ -34,6 +34,8 @@ fn valid(name: &str) -> bool {
         })
 }
 
+mod browser;
+pub use browser::{browser_file, browser_listing};
 mod files;
 pub use files::*;
 

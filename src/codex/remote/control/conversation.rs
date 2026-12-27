@@ -64,9 +64,9 @@ async fn run(
         if !valid_id(&ws) || !valid_id(&key) || !can_read_tasks(&state, session.user.id) {
             return Err(denied());
         }
-        let target = catalog::authorized(&state)
-            .await?
-            .into_iter()
+        let projects = catalog::authorized(&state).await?;
+        let target = projects
+            .iter()
             .find(|p| p.id == ws && p.writable())
             .ok_or_else(denied)?;
         let slot = state
@@ -114,7 +114,37 @@ async fn run(
                 crate::routes::phone::secure_image_response(mime, data, "private, no-store")
             }
             "file" | "files" => {
-                let value = files::files(rt, &body, kind == "file").await?;
+                // 不向另一台同名或同盘符的主机发送请求。Linux 仍以会话 cwd 为界。
+                let permitted = |p: &catalog::Workspace| {
+                    target.windows() && p.windows() && p.host_key == target.host_key && p.writable()
+                };
+                let root = match body.get("browseRootId") {
+                    None => None,
+                    Some(id) => Some(
+                        projects
+                            .iter()
+                            .find(|p| id == &p.id && permitted(p))
+                            .ok_or_else(denied)?,
+                    ),
+                };
+                let mut value =
+                    files::files(rt, &body, kind == "file", root.map(|p| p.cwd.as_str())).await?;
+                if let Some(selected) = root {
+                    if !catalog::authorized(&state)
+                        .await?
+                        .iter()
+                        .any(|p| p.id == selected.id && permitted(p))
+                    {
+                        return Err(denied());
+                    }
+                }
+                if kind == "files" && target.windows() && body["browse"] == true {
+                    value["fileRoots"] = json!(projects
+                        .iter()
+                        .filter(|p| permitted(p))
+                        .map(|p| json!({"id":p.id,"path":p.cwd}))
+                        .collect::<Vec<_>>());
+                }
                 if kind == "file" {
                     files::preview_response(value)?
                 } else {
@@ -169,7 +199,7 @@ async fn run(
                                         }
                                         Ok(res)
                                     }
-                                    Some("clear") => fresh(rt, &target, &body, permit).await,
+                                    Some("clear") => fresh(rt, target, &body, permit).await,
                                     _ => Err(bad_request()),
                                 }
                             }

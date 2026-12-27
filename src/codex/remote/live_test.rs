@@ -325,11 +325,16 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         let root = crate::config::workspace_home();
         let sample = root.join("fixture.txt");
         fs::write(&sample, b"fixture preview").unwrap();
-        let mut files =
-            json!({"attachment":token,"expectedRoot":root,"directory":root,"path":sample,"page":0});
+        let mut files = json!({"attachment":token,"expectedRoot":root,"directory":root,"path":sample,"page":0,"browse":true});
         let list = phone
             .request(&format!("{base}/files"), files.clone(), &[200])
             .await;
+        assert_eq!(list["fileRoots"], json!([{"id":workspace,"path":root}]));
+        files["browseRootId"] = json!("unknown");
+        phone
+            .request(&format!("{base}/file"), files.clone(), &[404])
+            .await;
+        files["browseRootId"] = json!(workspace);
         assert!(list["entries"]
             .as_array()
             .unwrap()

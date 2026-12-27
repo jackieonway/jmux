@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
 import { Icon, Panel } from "../design/kit";
 import { read } from "../transport/read";
+import { drive, DrivePicker } from "../features/DrivePicker";
 import "./NewDirectory.css";
 
 type RemoteRoot = {
@@ -37,7 +38,6 @@ type Page = {
 
 const remoteBase = "/api/jmux/codex-remote";
 export const remoteUrl = (id: string) => remoteBase + "/" + encodeURIComponent(id);
-const drive = (path: string) => /^[a-z]:([\\/]|$)/i.test(path) ? path[0].toUpperCase() + ":\\" : "";
 const normalized = (path: string, windows: boolean) =>
   (windows ? path.replaceAll("\\", "/").toLowerCase() : path).replace(/\/+$/, "") || "/";
 function contains(root: string, path: string, windows: boolean) {
@@ -165,29 +165,11 @@ function Roots({ roots, windows, drives, t, choose }: {
   const probe = windows && first?.remote && !volume && !root;
   const diskPage = useQuery<{data: Page}>(probe ? directoryUrl(true, first, "~") : "", retry);
   const reported = drives ?? diskPage?.data?.data?.drives;
-  const letters = Array.from(new Set([...(Array.isArray(reported) ? reported : []), ...roots.map(r => r.path)]
-    .filter(p => typeof p === "string").map(drive).filter(Boolean))).sort();
   const list = windows ? roots.filter(r => drive(r.path) === volume) : roots;
   const back = () => { setRoot(undefined); setVolume(""); };
   if (root) return <Folders t={t} root={root} windows={windows} back={back} choose={choose}/>;
-  if (windows && !volume) return <>
-    <h3>{t("选择盘符", "Select a drive")}</h3>
-    {probe && !diskPage && <p role="status">{t("正在读取盘符…", "Loading drives…")}</p>}
-    {probe && diskPage && !diskPage.data && <ErrorRow remote t={t} retry={() => refresh(n=>n+1)}/>}
-    <div className="workspace-results directory-drives">
-      {letters.map(letter => {
-        const authorized = roots.filter(r => drive(r.path) === letter);
-        const full = authorized.find(r => normalized(r.path, true) === normalized(letter, true));
-        return <button type="button" key={letter} aria-label={letter} disabled={!authorized.length}
-          onClick={() => full ? setRoot(full) : setVolume(letter)}>
-          <Icon name="folder" size={19}/><span>{letter}</span>
-          <small>{full ? t("可访问", "Available") : authorized.length ? t("部分授权", "Limited") : t("未授权", "Not authorized")}</small>
-          {authorized.length > 0 && <Icon name="next" size={16}/>}
-        </button>;
-      })}
-    </div>
-    {!letters.length && !probe && <p role="alert">{t("没有可用的盘符。", "No available drives.")}</p>}
-  </>;
+  if (windows && !volume) return <DrivePicker roots={roots} drives={reported} t={t} select={setRoot} partial={setVolume}
+    loading={!!probe && !diskPage} error={probe && diskPage && !diskPage.data && <ErrorRow remote t={t} retry={() => refresh(n=>n+1)}/>}/>;
   return <>
     {windows && <button type="button" className="directory-back" onClick={back}>
       <Icon name="back" size={16}/>{t("所有盘符", "All drives")}
