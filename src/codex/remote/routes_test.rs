@@ -122,6 +122,40 @@ async fn remote_routes() {
     assert_eq!(root["workspaces"][0]["writable"], false);
     std::env::remove_var("JMUX_CODEX_REMOTE_ROOTS");
     assert_eq!(get(&app, &token, BASE).await.1["workspaces"], json!([]));
+    // 只在同一主机、当前项目和目标根均获授权时，才允许解析已记录图片的目录。
+    let mut other = host.clone();
+    other["hostId"] = json!("other");
+    other["hostname"] = json!("user@other.invalid");
+    let projects = json!({
+        "remote-projects":[{"hostId":"h","remotePath":"/project"},{"hostId":"other","remotePath":"/"}],
+        "codex-managed-remote-connections":[host,other]
+    });
+    std::fs::write(&path, projects.to_string()).unwrap();
+    let remote = catalog::load(&home).unwrap();
+    let scope = Scope::for_folder(&state.codex, &source, &source.cwd).unwrap();
+    let image = "/mnt/c/Temp/image.png";
+    std::env::set_var("JMUX_TASK_WRITE", "1");
+    std::env::set_var("JMUX_READ_ONLY", "0");
+    let pair = format!("{},{}", source.id, remote[1].id);
+    std::env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &pair);
+    std::env::set_var("JMUX_CODEX_REMOTE_CONTROL", &pair);
+    assert!(scope.image_root(image).is_none());
+    std::env::set_var(
+        "JMUX_CODEX_REMOTE_ROOTS",
+        json!([{"workspaceId":source.id,"path":"/"}]).to_string(),
+    );
+    let all = format!("{pair},{}", roots[1].id);
+    std::env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &all);
+    assert!(scope.image_root(image).is_none());
+    std::env::set_var("JMUX_CODEX_REMOTE_CONTROL", &all);
+    assert_eq!(
+        scope.image_root(image),
+        Some((roots[1].id.clone(), "/".into()))
+    );
+    assert!(scope.image_root("/mnt/c/../other.png").is_none());
+    assert!(scope.image_root("/home/user/.codex/other.png").is_none());
+    std::env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &pair);
+    assert!(scope.image_root(image).is_none());
     let link = home.join("link");
     std::fs::hard_link(&path, &link).unwrap();
     assert_eq!(get(&app, &token, BASE).await.0, 503);

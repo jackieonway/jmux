@@ -109,7 +109,10 @@ await run(async ({ browser, base, state }) => {
   await timeline.locator(".markdown strong").filter({ hasText: "搜索结果" }).waitFor();
   await twice(retry);
   await prior.waitFor();
-  await timeline.locator("img").waitFor();
+  await timeline.locator("img").nth(1).waitFor();
+  assert.equal(await timeline.locator("img").count(), 2);
+  await timeline.locator("img").evaluateAll(images => Promise.all(images.map(image => image.decode())));
+  assert.equal(await timeline.getByText("图片不可用").count(), 0);
   await more.waitFor();
   assert.deepEqual(historyPages, ["page-before", "page-before"]);
   assert.equal(await timeline.locator(".mine").count(), 1);
@@ -327,13 +330,14 @@ await run(async ({ browser, base, state }) => {
           messages: [
             { type: "agentMessage", turnId: "earlier", id: "result", text: "上一次的布局检查",
               images: [{ kind: "recorded", index: 0 }] },
+            { type: "imageView", turnId: "earlier", id: "second", images: [{kind: "recorded", index: 0}] },
             { ...view.messages[0], text: "过期的首条内容" },
           ],
           nextCursor: "page-oldest",
         };
       }
       case "item-image":
-        assert.equal(new URL(req.url, "http://localhost").searchParams.get("item"), "earlier/result");
+        assert.match(new URL(req.url, "http://localhost").searchParams.get("item"), /^earlier\/(result|second)$/);
         res.writeHead(200, { "content-type": "image/png" }).end(Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQt0AAAAASUVORK5CYII=", "base64",
         ));

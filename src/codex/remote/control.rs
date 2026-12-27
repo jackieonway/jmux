@@ -63,6 +63,24 @@ impl Scope {
         }
     }
 
+    // 仅供已记录的工具图片使用，浏览器不能指定来源主机或授权根。
+    pub(super) fn image_root(&self, path: &str) -> Option<(String, String)> {
+        let rows = catalog::load(&self.home)?;
+        let current = rows
+            .iter()
+            .find(|p| p.id == self.id && p.writable() && catalog::readable(&p.id))?;
+        let root = rows
+            .iter()
+            .filter(|p| {
+                p.host_key == current.host_key
+                    && p.writable()
+                    && catalog::readable(&p.id)
+                    && folders::within(&p.cwd, path)
+            })
+            .max_by_key(|p| p.cwd.len())?;
+        Some((root.id.clone(), root.cwd.clone()))
+    }
+
     pub(in crate::codex) async fn current(&self, rt: &Runtime) -> Result<Value, AppError> {
         let params = json!({"cwd":self.cwd,"currentAccountOnly":true,"archived":false,
             "includedThreadIds":[rt.thread],"limit":1,"modelProviders":[]});

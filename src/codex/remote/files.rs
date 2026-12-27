@@ -204,6 +204,14 @@ pub(in crate::codex) async fn image(rt: &Runtime, path: &str, recorded: bool) ->
             .is_some_and(|home| visualization(home, &rt.thread, path));
     let data = if private_image {
         read_checked(rt, path, FILE_LIMIT).await.ok()??
+    } else if recorded && !within(&cwd, path) {
+        let scope = rt.remote.as_ref()?;
+        let root = scope.image_root(path)?;
+        let bytes = read(rt, &root.1, path, FILE_LIMIT).await.ok()??;
+        if scope.image_root(path)? != root {
+            return None;
+        }
+        bytes
     } else {
         read(rt, &cwd, path, FILE_LIMIT).await.ok()??
     };
