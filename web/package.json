@@ -3,13 +3,16 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:desktop": "tsc --noEmit -p desktop && vite build --config desktop/vite.config.mjs",
     "build": "tsc --noEmit && vite build && node bundle.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "4.3.3",
+    "@tauri-apps/api": "2.13.0",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "fflate": "0.8.4",
+    "lucide-react": "0.468.0",
     "pdfjs-dist": "6.5.438",
     "playwright": "1.66.0-alpha-2026-11-18",
     "prettier": "3.10.1",

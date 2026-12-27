@@ -88,3 +88,7 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 ## D09
 
 Win11 原生 debug 下 tests/windows_tray.py 核对已有 HTTPS 模式、未勾选、空密码、默认端口、返回和单例。合成图保留在本地 target/windows-desktop/d09/{tray,network}.png。managed_credentials 随机测试项的创建、读回、删除及复查通过。tests/windows_tunnel.py 用隔离的 C# 进程切换冲突、离线退出、再次冲突及运行状态，检查参数和环境、拒绝无关文件、清理同实例遗留模板、任务取消释放 Job、同名外部进程仍运行。模板无明文，仅向本次子进程提供令牌。沿用 D06 每次配对前核验，未连接真实 frps，网络切换与外部兼容性留 D13。WSL2 fmt、严格 Clippy、67 项测试通过。
+
+## T01
+
+Win11 构建机已检测系统 WebView2。WSL2 在 web/ 使用 npm ci --offline --no-audit --no-fund、npm run build、npm run build:desktop 通过。手机资源修订仍为 a0b8879fc53c0505e8b8c90b1cd5317a694d35faafdb820fd77185462c3f8304。node tests/windows-desktop.mjs 以隔离桥接夹具跑六页、主题、暂停恢复、Escape 取消、失败配对、单设备撤销、授权确认、离线盘、跨盘粘贴、目录身份复核以及 1090×758、900×640、700×550 布局。node tests/windows-workspaces.mjs 回归通过。浅深首页、工作区、配对失败图保留于 target/windows-desktop/t01。对照批准稿，仅展示可证实的绑定时间、驱动器路径和运行中专用终端。未检查代理时不宣称公网可用。正式包不含夹具。Windows 真实窗口在 T03 验收。
