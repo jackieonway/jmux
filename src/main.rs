@@ -558,6 +558,10 @@ async fn session_slide(
     request: Request,
     next: Next,
 ) -> Response {
+    #[cfg(windows)]
+    if state.paused() && request.uri().path() != "/health" {
+        return errors::AppError::new(503, "PHONE_PAUSED", "本机已暂停手机访问。").into_response();
+    }
     let headers = request.headers().clone();
     let mut response = next.run(request).await;
     // Login and logout own their Set-Cookie. Never replace a deletion with a renewal.

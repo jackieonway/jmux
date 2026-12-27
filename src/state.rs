@@ -16,6 +16,8 @@ use crate::status::StatusSampler;
 
 pub struct AppState {
     #[cfg(windows)]
+    pub phone_paused: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
     pub terminals: crate::windows_sessions::Sessions,
     #[cfg(windows)]
     pub transfers: crate::uploads::windows::Transfers,
@@ -50,6 +52,10 @@ impl AppState {
         let (events, _) = broadcast::channel::<String>(64);
         Self {
             #[cfg(windows)]
+            phone_paused: std::sync::atomic::AtomicBool::new(
+                db.get_config("windows_phone_paused").as_deref() == Some("1"),
+            ),
+            #[cfg(windows)]
             terminals: Default::default(),
             #[cfg(windows)]
             transfers: Default::default(),
@@ -74,6 +80,42 @@ impl AppState {
             codex,
             boot_config,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn paused(&self) -> bool {
+        self.phone_paused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let _guard = self.connections.admission.write().unwrap();
+        if self.paused() == paused {
+            return Ok(());
+        }
+        self.db
+            .set_phone_pause(paused)
+            .map_err(|_| "无法保存访问状态")?;
+        self.phone_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+        if paused {
+            self.codex.release_device(None);
+            self.downloads.invalidate(None);
+            self.connections.invalidate();
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn revoke_phone(&self, id: &str) -> bool {
+        let _guard = self.connections.admission.write().unwrap();
+        if !self.db.revoke_exact(id) {
+            return false;
+        }
+        self.codex.release_device(Some(id));
+        self.downloads.invalidate(Some(id));
+        self.connections.invalidate();
+        true
     }
 
     pub fn broadcast_event(&self, payload: serde_json::Value) {

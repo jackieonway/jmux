@@ -442,6 +442,13 @@ fn encoded(name: &str) -> String {
     out
 }
 impl Downloads {
+    #[cfg(windows)]
+    pub fn invalidate(&self, device: Option<&str>) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|_, t| device.is_some() && t.device.as_deref() != device);
+    }
     pub fn prepare(
         &self,
         session: &Session,
@@ -589,4 +596,37 @@ impl Asset {
             .body(Body::from_stream(stream))
             .map_err(|_| unavailable())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn tray_download_revocation() {
+    let downloads = Downloads::default();
+    let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
+    for device in ["one", "two"] {
+        downloads.0.lock().unwrap().insert(
+            uuid::Uuid::new_v4(),
+            Ticket {
+                asset: Asset {
+                    file: file.clone(),
+                    name: "sample.txt".into(),
+                    len: 0,
+                },
+                owner: 1,
+                device: Some(device.into()),
+                version: 0,
+                expires: Instant::now() + Duration::from_secs(300),
+            },
+        );
+    }
+    downloads.invalidate(Some("one"));
+    assert_eq!(downloads.0.lock().unwrap().len(), 1);
+    assert!(downloads
+        .0
+        .lock()
+        .unwrap()
+        .values()
+        .all(|v| v.device.as_deref() == Some("two")));
+    downloads.invalidate(None);
+    assert!(downloads.0.lock().unwrap().is_empty());
 }

@@ -130,6 +130,15 @@ def check_tray(binary,tmp):
         invoke(h,111)
         wait(lambda:port in text(h,105))
         assert "JMUX_CODEX_REMOTE" not in (Path(tmp)/"JMux/data/jmux.env").read_text(encoding="utf8")
+        invoke(h,501)
+        wait(lambda:user.GetDlgItem(h,504))
+        invoke(h,504)
+        wait(lambda:"diagnostics-" in text(h,112))
+        report=next((Path(tmp)/"JMux/data").glob("diagnostics-*.json"))
+        assert set(json.loads(report.read_text(encoding="utf8")))=={"version","webRevision","protocol","time","platform","paused","devices"}
+        capture(h,"devices")
+        invoke(h,111)
+        wait(lambda:port in text(h,105))
         assert user.PostMessageW(h,0x10,0,0)
         wait(lambda:not user.IsWindowVisible(h))
         assert proc.poll() is None

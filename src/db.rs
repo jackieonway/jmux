@@ -668,6 +668,40 @@ impl Db {
         Ok(Some(target))
     }
 
+    #[cfg(windows)]
+    pub fn set_phone_pause(&self, paused: bool) -> rusqlite::Result<()> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        if paused {
+            // 无独立版本的设备继承用户版本；已登出过的设备单独推进。
+            tx.execute_batch(
+                "DELETE FROM auth_challenges;
+                DELETE FROM pairing_tokens WHERE used=0;
+                UPDATE app_config SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+                 WHERE key GLOB 'device_version:*';
+                INSERT INTO app_config(key,value)
+                 SELECT 'auth_token_version:'||id,'1' FROM users WHERE true
+                 ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT);",
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO app_config(key,value) VALUES('windows_phone_paused',?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [if paused { "1" } else { "0" }],
+        )?;
+        tx.commit()
+    }
+
+    #[cfg(windows)]
+    pub fn revoke_exact(&self, id: &str) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM passkey_credentials WHERE id=?", [id])
+            .ok()
+            == Some(1)
+    }
+
     // ---- pairing and challenges ----------------------------------------
 
     pub fn create_pairing_token(&self, ttl_ms: i64) -> (String, String, i64) {

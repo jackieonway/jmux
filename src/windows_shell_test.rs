@@ -251,6 +251,32 @@ async fn exercise() {
     }
     let mut second = attach(&tx, &b, origin, &init).await.unwrap();
     wait_for(&mut second, "TTY-READY").await;
+    let (server_side, client_side) = tokio::io::duplex(65536);
+    tx.send(server_side).await.unwrap();
+    let mut req = "ws://127.0.0.1/ws".into_client_request().unwrap();
+    req.headers_mut().insert("origin", origin.parse().unwrap());
+    req.headers_mut().insert("cookie", format!("jmux_auth={b}").parse().unwrap());
+    let (mut events, _) = client_async(req, client_side).await.unwrap();
+    assert!(events.next().await.unwrap().unwrap().is_text());
+    state.set_paused(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = events.next().await {
+            if frame.is_close(){break}
+        }
+    }).await.expect("暂停后事件连接未关闭");
+    assert_eq!(call(&router, signed("GET", "/health", &b)).await.0, 200);
+    for path in ["/api/jmux/capabilities", "/api/auth/status", "/shell", "/ws"] {
+        assert_eq!(call(&router, signed("GET", path, &b)).await.0, 503);
+    }
+    while let Some(Ok(m)) = second.next().await {
+        assert!(!m.is_text() && !m.is_binary());
+    }
+    assert_eq!(state.terminals.list(user.id).len(), 1);
+    state.set_paused(false).unwrap();
+    assert_eq!(call(&router, signed("GET", "/api/jmux/capabilities", &b)).await.0, 401);
+    let renewed = auth::generate_token(&state, &user, Some("device-two".into()));
+    let mut second = attach(&tx, &renewed, origin, &init).await.unwrap();
+    wait_for(&mut second, "TTY-READY").await;
     send(&mut second, json!({"type":"input","data":"q"})).await;
     wait_for(&mut second, "ECHO=q;").await;
     send(&mut second, json!({"type":"close","sessionId":id})).await;

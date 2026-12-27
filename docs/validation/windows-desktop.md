@@ -74,3 +74,13 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 | 原生端点 | PASS。`tests/windows_desktop.py` 通过内置 CLI、重复启动、非桌面管道拒绝，`desktop_` 过滤组退出 0。未接管当前用户桌面或在途轮次 |
 | 远端和授权 | PASS。`tests/windows_remote_control.py` 用官方本机控制服务和隔离代理通过追加、中断、审批、提问和历史续写四组，含撤权及过期拒绝。`project_permissions_are_explicit` 和 `codex::remote` 过滤组退出 0。`tests/windows_tray.py` 区分同名目录，取消后配置未变 |
 | Web | PASS。windows-projects、windows-remote-control、windows-remote-parity 和 windows-remote 均通过。合成窗口见 `target/windows-desktop/d07/`。未连接真实 SSH，实测留 D14 |
+
+## D08
+
+2026-12-27。
+
+| 条件 | 结果及证据 |
+| --- | --- |
+| 暂停及恢复 | PASS。独立控制台 `shell_contract` 建立实际事件与 Shell 两种 Upgrade 连接。暂停后均关闭，业务请求 503、健康 200；恢复后旧凭据 401，重新认证接回原终端并回显。`tests/windows_remote_control.py` 四组含远程视图暂停和过期拒绝通过 |
+| 撤销与导出 | PASS。`tray_pause_and_revoke`、`tray_download_revocation` 验证双设备、独立版本、未用配对、票据及撤销范围。`tests/windows_tray.py` 解析导出 JSON 并核对字段白名单。按钮截图在 `target/windows-desktop/d08/` |
+| 回归 | PASS。WSL2 格式、严格 Clippy 和 67 项测试通过。未对真实设备和服务执行暂停或撤销 |

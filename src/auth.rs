@@ -44,6 +44,10 @@ pub fn get_request_token(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn get_authenticated_session(state: &AppState, token: &str) -> Option<Session> {
+    #[cfg(windows)]
+    if state.paused() {
+        return None;
+    }
     let claims = jwt::decode_verify(token, &state.jwt_secret).ok()?;
     let user = state.db.get_user_by_id(claims.user_id)?;
     let current_version = state

@@ -67,6 +67,13 @@ struct ProjectBinding {
 
 #[cfg(windows)]
 impl Registry {
+    pub(crate) fn release_device(&self, device: Option<&str>) {
+        for slot in self.0.lock().unwrap().values() {
+            if let Some(rt) = slot.get() {
+                rt.release_device(device);
+            }
+        }
+    }
     // app_config 属于当前实例，查询与登记只接受该实例所有者。
     pub(crate) fn restore_projects(&self, db: &crate::db::Db) {
         if !crate::workspace::windows::account_mode() {
@@ -592,6 +599,15 @@ impl Runtime {
             Err(stale())
         }
     }
+    #[cfg(windows)]
+    pub(in crate::codex) fn release_device(&self, device: Option<&str>) {
+        self.snapshot
+            .lock()
+            .unwrap()
+            .views
+            .retain(|_, (id, _, _)| device.is_some() && id.as_deref() != device);
+    }
+
     pub fn release(&self, view: &str) {
         self.snapshot.lock().unwrap().views.remove(view);
     }

@@ -48,6 +48,11 @@ pub struct CodexTasks {
 }
 
 impl CodexTasks {
+    #[cfg(windows)]
+    pub fn release_device(&self, device: Option<&str>) {
+        self.registry.release_device(device);
+        self.remote.release_device(device);
+    }
     pub async fn initial_skills(&self, cwd: &str) -> Result<Value, AppError> {
         let page = self
             .rpc("skills/list", json!({"cwds":[cwd],"forceReload":false}))

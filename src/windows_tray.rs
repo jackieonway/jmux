@@ -1,4 +1,5 @@
 //! 同一服务进程内的 Win32 桌面入口。窗口线程只接收本机事件，网络服务仍由 Tokio 驱动。
+mod access;
 mod autostart;
 mod pairing;
 mod projects;
@@ -284,6 +285,15 @@ fn button(hwnd: HWND, id: usize, label: &str, rect: [i32; 4]) -> HWND {
     control(hwnd, id, w!("BUTTON"), label, rect, WS_TABSTOP)
 }
 fn refresh(hwnd: HWND) {
+    text(
+        hwnd,
+        access::PAUSE,
+        if state().is_some_and(|s| s.paused()) {
+            "恢复手机访问"
+        } else {
+            "暂停手机访问"
+        },
+    );
     text(hwnd, STATUS, &host().status.lock().unwrap());
     let total = state()
         .and_then(|s| {
@@ -401,7 +411,7 @@ fn page(hwnd: HWND, height: i32) {
     }
 }
 fn home(hwnd: HWND) {
-    page(hwnd, 422);
+    page(hwnd, 460);
     button(hwnd, projects::PROJECTS, "管理项目授权", [24, 172, 190, 36]);
     button(hwnd, projects::DESKTOP, "打开共享桌面", [226, 172, 210, 36]);
     button(hwnd, SETTINGS, "访问设置", [24, 220, 190, 36]);
@@ -424,9 +434,11 @@ fn home(hwnd: HWND) {
         [24, 138, 420, 26],
         0,
     );
-    button(hwnd, STARTUP, "登录后自动启动", [24, 304, 152, 36]);
-    button(hwnd, MINIMIZE, "收起到托盘", [190, 304, 132, 36]);
-    button(hwnd, EXIT, "退出", [336, 304, 100, 36]);
+    button(hwnd, access::DEVICES, "设备与诊断", [24, 266, 190, 36]);
+    button(hwnd, access::PAUSE, "暂停手机访问", [226, 266, 210, 36]);
+    button(hwnd, STARTUP, "登录后自动启动", [24, 352, 152, 36]);
+    button(hwnd, MINIMIZE, "收起到托盘", [190, 352, 132, 36]);
+    button(hwnd, EXIT, "退出", [336, 352, 100, 36]);
     refresh(hwnd);
 }
 fn dispatch(hwnd: HWND) {
@@ -520,6 +532,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             _ => {}
         },
         WM_COMMAND => match wparam & 0xffff {
+            access::DEVICES => access::open(hwnd),
+            access::PAUSE => access::toggle(hwnd),
+            access::REVOKE => access::revoke(hwnd),
+            access::EXPORT => access::export(hwnd),
             projects::PROJECTS => projects::open(hwnd),
             projects::DESKTOP => projects::desktop(hwnd),
             projects::SAVE => projects::save(hwnd),

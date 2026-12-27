@@ -122,6 +122,13 @@ type Slot = Arc<OnceCell<Arc<Runtime>>>;
 pub(in crate::codex) struct Registry(Mutex<HashMap<Key, Slot>>);
 
 impl Registry {
+    pub(in crate::codex) fn release_device(&self, device: Option<&str>) {
+        for slot in self.0.lock().unwrap().values() {
+            if let Some(rt) = slot.get() {
+                rt.release_device(device);
+            }
+        }
+    }
     pub(super) fn register(
         &self,
         user: i64,

@@ -42,6 +42,10 @@ pub(super) fn open(hwnd: HWND) {
         settings::open(hwnd);
         return;
     };
+    if s.paused() {
+        text(hwnd, VERSION, "请先恢复手机访问。");
+        return;
+    }
     page(hwnd, 532);
     VISIBLE.set(true);
     let seq = PENDING.get();
@@ -57,7 +61,7 @@ pub(super) fn open(hwnd: HWND) {
     host().runtime.spawn(async move {
         let valid = windows_data::check_proxy(&s.boot_config).await;
         post(move |h| {
-            if seq != PENDING.get() || !VISIBLE.get() {
+            if s.paused() || seq != PENDING.get() || !VISIBLE.get() {
                 return;
             }
             if !valid {

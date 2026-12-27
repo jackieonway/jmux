@@ -527,7 +527,18 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             .await;
         assert!(detail["attachment"].is_string());
     }
-    state.db.revoke_credential("mobile").unwrap().unwrap();
+    let attached = phone
+        .post(
+            json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
+            &[200],
+        )
+        .await;
+    let refresh = json!({"action":"refresh","attachment":attached["attachment"]});
+    state.set_paused(true).unwrap();
+    phone.post(refresh.clone(), &[503]).await;
+    state.set_paused(false).unwrap();
+    phone.post(refresh, &[401]).await;
+    assert!(state.revoke_phone("mobile"));
     phone.post(json!({"action":"attach"}), &[401]).await;
     assert_eq!(state.terminals.occupied(owner.id), 0);
     println!("远程路由 {mode} 通过，原线程末轮为 {end}，旧请求与撤销设备均被拒绝");
