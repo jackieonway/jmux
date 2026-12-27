@@ -188,6 +188,8 @@ async fn run(args: Vec<String>) {
     });
     #[cfg(windows)]
     println!("按 Ctrl+C 查看受影响的终端并退出。关闭窗口会结束本机终端。");
+    #[cfg(windows)]
+    let desktop = codex::desktop::on_start(&state.codex, &args).await;
     let background = tokio::spawn(background_tasks(state.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(push::watch_claude(state.clone()));
@@ -202,6 +204,10 @@ async fn run(args: Vec<String>) {
     .with_graceful_shutdown(shutdown);
     let result = server.await;
     background.abort();
+    #[cfg(windows)]
+    if let Some(desktop) = desktop {
+        desktop.on_exit(&state.codex).await;
+    }
     if let Err(error) = result {
         eprintln!("Server error: {error}");
         std::process::exit(1);

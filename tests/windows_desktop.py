@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -31,7 +33,7 @@ function Select-TestButton($items,$label) {
     @($items | Where-Object { $_.Current.ControlType.ProgrammaticName -eq "ControlType.Button" -and $_.Current.Name -eq $label })
 }
 $invoke = [System.Windows.Automation.InvokePattern]::Pattern
-for ($i=0;$i -lt 75;$i++) {
+for ($i=0;$i -lt 120;$i++) {
     Start-Sleep -Milliseconds 500
     $wins=$element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$condition)
     foreach($win in $wins){
@@ -67,6 +69,33 @@ class Model(windows_control.Responses):
             return
         self.rfile = io.BytesIO(body)
         super().do_POST()
+
+
+def start_auto(root, launcher, env, work, sock):
+    # 与普通启动相同，只在临时私有目录初始化配置。端口由系统分配，不使用现有配对设备。
+    with socket.socket() as local:
+        local.bind(("127.0.0.1", 0))
+        port = str(local.getsockname()[1])
+        subprocess.run([launcher, "setup", "--no-service", "--origin", "https://jmux.test",
+                        "--rp-id", "jmux.test", "--host", "127.0.0.1", "--port", port,
+                        "--workspace", work, "--terminal-write", "0"],
+                       cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                       check=True, timeout=20)
+    log_path = root/"launch.log"
+    with log_path.open("wb") as log:
+        app = subprocess.Popen([launcher, "start"], cwd=work,
+                               env=dict(env, JMUX_TASK_WRITE="1", JMUX_TERMINAL_WRITE="0", JMUX_CODEX_DESKTOP="1"),
+                               stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        assert app.poll() is None, "jmux start 提前退出"
+        output = log_path.read_text(encoding="utf-8", errors="replace")
+        pid = re.search(r"桌面启动进程 PID=([1-9][0-9]*)\n", output)
+        if pid and sock.exists() and f"listening on http://127.0.0.1:{port}\n" in output:
+            return app, int(pid.group(1))
+        time.sleep(.1)
+    raise AssertionError("jmux start 未同时确认本机监听、隔离控制端点及桌面启动进程")
 
 
 def run(root, binary, launcher, mode):
@@ -111,33 +140,39 @@ wire_api = "responses"
                CODEX_ELECTRON_USER_DATA_PATH=str(data), CODEX_HOME=str(home), HTTP_PROXY="http://127.0.0.1:1",
                HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost",
                JMUX_DATA_DIR=str(root/"private"), JMUX_WORKSPACE_HOME=str(work), JMUX_TEST_DESKTOP_PROFILE=str(data))
-    app = subprocess.Popen([launcher,"codex-desktop","serve"], env=env, cwd=work,
-                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-    for _ in range(120):
-        if sock.exists() or app.poll() is not None:
-            break
-        time.sleep(.1)
-    assert sock.exists() and app.poll() is None
-    duplicate = subprocess.run([launcher, "codex-desktop", "serve"], cwd=work, env=env,
-                               capture_output=True, timeout=8)
-    assert duplicate.returncode != 0 and app.poll() is None and sock.exists()
-    fake = subprocess.run([launcher, "app-server"], cwd=work, input=b"{}\n", capture_output=True, timeout=8,
-                          env=dict(env, JMUX_DESKTOP_LINK="[0,0,0,0,0]"))
-    assert fake.returncode != 0 and not fake.stdout
-    print("内置 CLI 独立启动、重复服务和非桌面管道拒绝通过", flush=True)
-    if mode == "server":
-        return
+    if mode in ("auto", "auto-gui"):
+        app, pid = start_auto(root, launcher, env, work, sock)
+        print("jmux start 已监听回环端口并创建隔离控制端点和桌面启动进程", flush=True)
+        if mode == "auto":
+            return
+    else:
+        app = subprocess.Popen([launcher,"codex-desktop","serve"], env=env, cwd=work,
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+        for _ in range(120):
+            if sock.exists() or app.poll() is not None:
+                break
+            time.sleep(.1)
+        assert sock.exists() and app.poll() is None
+        duplicate = subprocess.run([launcher, "codex-desktop", "serve"], cwd=work, env=env,
+                                   capture_output=True, timeout=8)
+        assert duplicate.returncode != 0 and app.poll() is None and sock.exists()
+        fake = subprocess.run([launcher, "app-server"], cwd=work, input=b"{}\n", capture_output=True, timeout=8,
+                              env=dict(env, JMUX_DESKTOP_LINK="[0,0,0,0,0]"))
+        assert fake.returncode != 0 and not fake.stdout
+        print("内置 CLI 独立启动、重复服务和非桌面管道拒绝通过", flush=True)
+        if mode == "server":
+            return
+        with (root/"launch.log").open("wb") as log:
+            subprocess.run([launcher, "codex-desktop"], env=env, cwd=work, stdout=log,
+                           stderr=subprocess.STDOUT, check=True, timeout=20)
+        lines = (root/"launch.log").read_text(encoding="utf-8").splitlines()
+        assert any("已就绪" in line for line in lines)
+        pid = next(int(line.split("PID=")[1]) for line in lines if "PID=" in line)
     cmd = [binary, "--ignored", "--exact", "--nocapture"]
-    with (root/"launch.log").open("wb") as log:
-        subprocess.run([launcher, "codex-desktop"], env=env, cwd=work, stdout=log,
-                       stderr=subprocess.STDOUT, check=True, timeout=20)
-    lines = (root/"launch.log").read_text(encoding="utf-8").splitlines()
-    assert any("已就绪" in line for line in lines)
-    pid = next(int(line.split("PID=")[1]) for line in lines if "PID=" in line)
     print("已创建隔离的官方桌面窗口",pid,flush=True)
     powershell = Path(env["SYSTEMROOT"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
-    subprocess.run([powershell,"-NoProfile","-NonInteractive","-Command",UI],check=True,timeout=65,cwd=work,
+    subprocess.run([powershell,"-NoProfile","-NonInteractive","-Command",UI],check=True,timeout=100,cwd=work,
                    env=dict(env, TEST_GUI_PID=str(pid)))
     assert server.pending.wait(35), "桌面发起的测试请求未到达本地模型桩"
     files = list(home.glob("sessions/*/*/*/*.jsonl"))
@@ -158,11 +193,12 @@ wire_api = "responses"
 
 if __name__ == "__main__":
     assert os.name=="nt" and ctypes.sizeof(ctypes.c_void_p)==8
-    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui"):
+    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui"):
         run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         import argparse
         parser = argparse.ArgumentParser()
+        parser.add_argument("--auto", action="store_true", help="使用原命令 jmux start 在隔离环境启动服务和桌面，可配合 --gui 验证同轮接续")
         parser.add_argument("--gui", action="store_true", help="在独立测试账号打开英文桌面窗口，提交一条合成请求")
         parser.add_argument("--launcher", type=Path, help="测试指定候选 jmux.exe")
         args = parser.parse_args()
@@ -173,8 +209,11 @@ if __name__ == "__main__":
         try:
             sid = next(csv.reader(subprocess.check_output(["whoami","/user","/fo","csv","/nh"],text=True).splitlines()))[-1]
             subprocess.run(["icacls",root,"/inheritance:r","/grant:r",f"*{sid}:(OI)(CI)F"],check=True,stdout=subprocess.DEVNULL)
-            subprocess.run([sys.executable,"-X","utf8",__file__,root,binary,launcher,
-                            "gui" if args.gui else "server"],timeout=200,check=True)
+            mode = "gui" if args.gui else "server"
+            if args.auto:
+                mode = "auto-gui" if args.gui else "auto"
+            subprocess.run([sys.executable,"-X","utf8",__file__,root,binary,launcher,mode],
+                           timeout=240,check=True)
         finally:
             for attempt in range(40):
                 try:

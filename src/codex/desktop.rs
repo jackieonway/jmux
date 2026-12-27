@@ -212,10 +212,14 @@ pub(crate) async fn serve() -> io::Result<()> {
 }
 
 pub(crate) async fn launch() -> io::Result<()> {
-    let app = package_dir()?;
-    let mut cmd = program(app.join("ChatGPT.exe"));
     let client = CodexTasks::new();
-    let generation = preferred(&client).await;
+    open(package_dir()?, preferred(&client).await)
+        .await
+        .map(|_| ())
+}
+
+async fn open(app: PathBuf, generation: Option<[u32; 5]>) -> io::Result<tokio::process::Child> {
+    let mut cmd = program(app.join("ChatGPT.exe"));
     if let Some(generation) = generation {
         cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
             .env(LINK, serde_json::to_string(&generation)?);
@@ -244,12 +248,137 @@ pub(crate) async fn launch() -> io::Result<()> {
         }
         eprintln!("桌面进程已退出或已有窗口。若要切换共享，请在保存工作并完全退出后重新打开。");
     }
-    Ok(())
+    Ok(child)
+}
+
+// 默认只在交互式启动中拉起图形窗口。无工作区、无人值守或显式关闭时保持原服务模式。
+fn enabled(setting: Option<&std::ffi::OsStr>, interactive: bool) -> bool {
+    match setting {
+        None => interactive,
+        Some(value) => value == "1",
+    }
+}
+
+pub(crate) struct OwnedServer {
+    process: tokio::process::Child,
+    generation: [u32; 5],
+    desktop: Option<tokio::process::Child>,
+}
+
+impl OwnedServer {
+    // 不结束现有守护进程，也不在退出手机服务时中断仍在使用的桌面和会话。
+    pub(crate) async fn on_exit(mut self, client: &CodexTasks) {
+        if !matches!(self.process.try_wait(), Ok(None)) {
+            return;
+        }
+        let gui_alive = self
+            .desktop
+            .as_mut()
+            .is_some_and(|gui| !matches!(gui.try_wait(), Ok(Some(_))));
+        if !gui_alive && preferred(client).await == Some(self.generation) {
+            let idle = client
+                .rpc("thread/loaded/list", serde_json::json!({"limit":1}))
+                .await
+                .is_ok_and(|value| {
+                    value["data"].as_array().is_some_and(Vec::is_empty)
+                        && value["nextCursor"].is_null()
+                });
+            if idle {
+                let _ = self.process.kill().await;
+                return;
+            }
+        }
+        eprintln!("保留正在使用或状态未确认的 Codex 本地服务，下次启动将优先复用。");
+    }
+}
+
+async fn start_local(app: &Path, client: &CodexTasks) -> io::Result<OwnedServer> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    // 已有或无法检查的端点一律禁止替换。上游自己持有启动锁。
+    if client.socket_path.try_exists()? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut cmd = program(app.join("resources/codex.exe"));
+    cmd.args(["app-server", "--listen", "unix://"])
+        .current_dir(app)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut process = tokio::process::Command::from(cmd)
+        .kill_on_drop(false)
+        .spawn()?;
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(12) {
+        if process.try_wait()?.is_some() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if let Some(generation) = preferred(client).await {
+            if process.try_wait()?.is_some() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            return Ok(OwnedServer {
+                process,
+                generation,
+                desktop: None,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    // 仅回收尚未向桌面或手机提供服务的启动失败子进程。
+    let _ = process.kill().await;
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<OwnedServer> {
+    use std::io::IsTerminal;
+    if !enabled(
+        std::env::var_os("JMUX_CODEX_DESKTOP").as_deref(),
+        io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive"),
+    ) || crate::workspace::windows::workspaces().is_none()
+    {
+        return None;
+    }
+    let app = package_dir().ok()?;
+    let mut owned = None;
+    let generation = if let Some(existing) = preferred(client).await {
+        println!("复用已就绪的本机 Codex 共享端点。");
+        Some(existing)
+    } else {
+        match start_local(&app, client).await {
+            Ok(server) => {
+                let generation = server.generation;
+                println!("已通过桌面包启动 Codex 本地共享服务。");
+                owned = Some(server);
+                Some(generation)
+            }
+            Err(_) => preferred(client).await,
+        }
+    };
+    match open(app, generation).await {
+        Ok(child) => {
+            if let Some(server) = &mut owned {
+                server.desktop = Some(child)
+            }
+        }
+        Err(_) => eprintln!("未能启动桌面应用，JMux 继续使用原有任务控制方式。"),
+    }
+    owned
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_auto_policy() {
+        assert!(enabled(None, true));
+        assert!(!enabled(None, false));
+        assert!(enabled(Some("1".as_ref()), false));
+        assert!(!enabled(Some("0".as_ref()), true));
+        assert!(!enabled(Some("invalid".as_ref()), true));
+    }
+
     #[tokio::test]
     async fn desktop_fallback() {
         let mut client = CodexTasks::new();
