@@ -107,9 +107,24 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 
 ### Windows 托盘验证
 
+Windows 版本需要在 web 目录先构建手机资源，再执行 `npm run build:desktop`。在原生 Windows MSVC 工具链运行 `cargo build --locked -j 1`。默认管理窗口需要 WebView2，使用 `python.exe -X utf8 tests/windows_tauri.py target/debug/jmux.exe` 验证，详见[桌面构建说明](../web/desktop/README.md)。后续 Win32 兼容测试专门指定 `--native`。
+
 原生运行 `python -X utf8 tests/windows_tray.py target/debug/jmux.exe`。用独立用户目录和临时端口检查托盘与控制台互斥、重复打开、关闭收起和托盘重建消息。可选 `JMUX_CAPTURE_DIR` 仅保存合成管理窗口，需安装 Pillow。运行 `tray_startup_owns_only_its_value` 测试时只创建测试专用空键，结束即移除。
 
 在隔离 Windows 测试环境运行 `python -X utf8 tests/windows_wizard.py target/debug/jmux.exe 临时证书目录`。该目录需包含临时 CA 的 `ca.pem`、为 localhost 签发的 `server.pem` 和对应 `server.key`。需本机 Chrome、Node 和 Playwright（可用 `JMUX_TEST_PLAYWRIGHT` 指定包位置）。额外传入由 `cargo test --no-run` 生成的测试 exe 可分别验证向导和隔离协议。此模式下临时代理经标准流将 HTTP 请求送入 Axum 内存监听器，正式程序不编入夹具。报告中应区别真实监听与隔离协议。严禁保存配对页截图、测试密钥及浏览器凭据。
+
+### Windows Tauri 资源采样
+
+在 Windows 11 x64 的独立测试环境执行以下命令，使用默认保留断言的 Python 3。先用 `--smoke` 验证计数器和当前用户的窗口交互。请保持测试会话解锁，避免手动操作测试窗口。
+
+```powershell
+python.exe -X utf8 tests/windows_resources.py <旧版程序路径> --baseline
+python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
+```
+
+每轮重新建立临时目录，绑定空闲回环端口，使用相同的只读单根配置，不连接真实项目和外部代理。旧版控制台取一次 5 分钟对照。托盘版测三轮，每轮预热 60 秒，在隐藏托盘和打开偏好设置两种状态下分别每秒取样 5 分钟。每 10 次收起重开、取消配对检查、暂停与恢复后冷却 20 秒，记录 3 组资源。测试过程会自动确认自身的暂停对话框。
+
+用进程句柄、PID 和创建时间核对身份。取 PROCESS_MEMORY_COUNTERS_EX2 的 PrivateWorkingSetSize，P95 取升序第 285 项。CPU 为用户态和内核态时间增量除以实际秒数和逻辑处理器数。字节数为文件逻辑长度。用系统进程快照找出归属该实例的 WebView2 子树，用 PID 和创建时间核对每个子进程。主进程、WebView2 和同秒私有工作集合计分别计算。CPU 采样不含两次快照间已退出子进程的尾部消耗。控制台宿主及测试驱动不计入合计。最初静默托盘和已使用窗口后的冷却状态分别列出。专用终端和真实手机配对另测。脚本仅输出统计，按台账另行检查趋势并记录偏差。缺失计数器、错过采样和场景切换失败都须重测，可用 `--round 1` 等补测完整的一轮。
 
 ### Windows 当前用户候选包
 

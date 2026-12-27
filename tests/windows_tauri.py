@@ -1,5 +1,6 @@
 """仅使用隔离进程的 UI Automation 元素。不向桌面全局发送按键，不打开调试端口。"""
 from windows_tray import capture, env_for, free_port, invoke, start, user, wait, windows
+from contextlib import contextmanager
 import base64
 import json
 import os
@@ -26,7 +27,7 @@ while($null -ne ($line=[Console]::ReadLine())){
   for($attempt=0;$attempt -lt 60;$attempt++){
     try {
       $win=$element::FromHandle([IntPtr][long]$r.hwnd)
-      if($win.Current.ProcessId -ne $r.pid -or $win.Current.ClassName -ne "Tauri Window"){break}
+      if($win.Current.ProcessId -ne $r.pid -or $win.Current.ClassName -ne "Tauri Window"){Start-Sleep -Milliseconds 100;continue}
       $items=$win.FindAll($scope,$all)
       $target=$null
       foreach($item in $items){
@@ -46,9 +47,29 @@ while($null -ne ($line=[Console]::ReadLine())){
 }
 """
 
+@contextmanager
+def profile(prefix):
+    """WebView2 异步关闭用户资料文件，只对本次创建的目录等待解锁。"""
+    folder = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield folder.name
+    finally:
+        for attempt in range(61):
+            try:
+                folder.cleanup()
+                break
+            except PermissionError:
+                if attempt == 60:
+                    raise
+                time.sleep(.5)
+
+
 class Screen:
     def __init__(self, proc):
         self.proc = proc
+        self.connect()
+
+    def connect(self):
         self.driver = subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand",
              base64.b64encode(AUTOMATION.encode("utf-16le")).decode("ascii")],
@@ -68,9 +89,17 @@ class Screen:
 
     def find(self, name, click=False):
         payload = dict(pid=self.proc.pid, hwnd=self.handle(), name=name, click=click)
-        self.driver.stdin.write(json.dumps(payload)+"\n")
-        self.driver.stdin.flush()
-        assert self.driver.stdout.readline().strip()=="ok", name
+        # 快速重建时 UIA 会缓存已释放的 WebView 树。只允许重连后重读，绝不重试点击。
+        for attempt in range(1 if click else 2):
+            if attempt:
+                self.close()
+                self.connect()
+                payload["hwnd"] = self.handle()
+            self.driver.stdin.write(json.dumps(payload)+"\n")
+            self.driver.stdin.flush()
+            if self.driver.stdout.readline().strip()=="ok":
+                return
+        raise AssertionError(name)
 
     def click(self, name):
         self.find(name, True)
@@ -163,5 +192,5 @@ def verify(binary,tmp,configured):
 
 if __name__=="__main__":
     for configured in [False,True]:
-        with tempfile.TemporaryDirectory(prefix="jmux-tauri-") as tmp:
+        with profile("jmux-tauri-") as tmp:
             verify(str(Path(sys.argv[1]).resolve()),tmp,configured)

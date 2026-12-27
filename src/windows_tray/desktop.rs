@@ -64,6 +64,8 @@ fn display(app: AppHandle) {
                     .decorations(false)
                     .data_directory(directory)
                     .use_https_scheme(true)
+                    // 管理页主要是表单，使用软件渲染避免额外的图形进程工作集。
+                    .additional_browser_args("--disable-gpu")
                     .disable_drag_drop_handler()
                     .on_navigation(trusted)
                     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
