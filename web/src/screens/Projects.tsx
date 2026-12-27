@@ -49,8 +49,8 @@ type ProjectTask = ReturnType<typeof mergeTasks>[number] & { remote?: Workspace 
 function ProjectList({ go, openTerminals, t, catalog, isActive, server }: ProjectProps) {
   const [detail, openDetail] = useState<RemoteSelection>();
   const [archiveMode, setArchiveMode] = useState(false);
-  const remoteEnabled = server.capabilities.remoteCodex === true && !archiveMode && isActive;
-  const remote = useRemoteProjects(remoteEnabled, !detail);
+  const remoteEnabled = server.capabilities.remoteCodex === true && isActive;
+  const remote = useRemoteProjects(remoteEnabled, !detail, archiveMode);
   const compact = !catalog && (remote.loading || remote.projects.length > 0);
   const online = !!server.capabilities.codexControl;
   const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
@@ -114,7 +114,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     : undefined;
   const rows = archiveMode ? mergeTasks([], library.rows)
     : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id));
-  const { controls, visible, includeProject } = useFilter<ProjectTask>(
+  const { controls, visible } = useFilter<ProjectTask>(
     [...rows, ...remote.tasks], t, true, archiveMode,
   );
   useEffect(() => {
@@ -137,7 +137,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
-    if (rows.length || includeProject({ id: workspace.id, title: workspace.label, alias: workspace.host }))
+    if (rows.length)
       groups.push({ key: workspace.id, name: workspace.label, rows, workspace });
   }
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
@@ -207,7 +207,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
           {t("查看独立终端", "View standalone terminals")}
         </button>}
       </div>}
-      <ArchiveScope t={t} archived={archiveMode} disabled={!online || !!archiving}
+      <ArchiveScope t={t} archived={archiveMode} disabled={(!online && !remote.supportsArchive) || !!archiving}
         select={value => { setLocalOpen(new Map()); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
@@ -215,7 +215,12 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       {remote.failed && <button className="notice" onClick={remote.refresh}>
         {t("远程项目加载失败 · 重试", "Remote projects unavailable · Retry")}
       </button>}
-      {!busy && !remote.loading && !groups.length && !failed && !remote.failed && (
+      {remote.disconnected && <p className="notice" role="status">{t("此主机未连接，请在连接恢复后刷新。", "Host disconnected. Refresh after reconnecting.")}</p>}
+      {remote.incomplete && <div className="notice" role="alert">
+        {t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}
+        <button type="button" onClick={remote.refresh}>{t("重试", "Retry")}</button>
+      </div>}
+      {!busy && !remote.loading && !groups.length && !failed && !remote.failed && !remote.incomplete && !remote.disconnected && (
         <p className="sub text-center">{t("没有匹配的任务", "No matches")}</p>
       )}
       {groups.map(({ key, name, rows, workspace }) => {
@@ -223,9 +228,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         const expanded = workspace ? page?.open === true : localOpen.get(key) ?? !compact;
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
-        const count = workspace && !page?.data
-          ? page?.failed ? t("未知", "Unknown") : workspace.hostKey ? "…" : null
-          : page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const count = page?.data?.hasMore ? rows.length + "+" : rows.length;
         return (
         <section className={workspace ? "project remote-project" : "project"} key={(workspace ? "remote:" : "local:") + key}>
           <h3><button type="button" className="project-toggle"
@@ -237,21 +240,12 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
             }}>
             <ProjectName name={name} host={workspace?.host} t={t} />
             <span className="project-summary">
-              {signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
-              {workspace && !workspace.available ? t("未连接", "Disconnected") : count}
+              {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
+              {count}
               <Icon name="next" size={15} />
             </span>
           </button></h3>
-          {expanded && workspace && (
-            !workspace.available ? <p className="sub" role="status">{t("此主机未连接，请在连接恢复后刷新。", "Host disconnected. Refresh after reconnecting.")}</p>
-            : page?.failed ? <div role="alert">
-              {t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}
-              <button type="button" onClick={() => remote.load(workspace)}>{t("重试", "Retry")}</button>
-            </div>
-            : !page?.data ? <p className="sub" role="status">{t("正在读取…", "Loading…")}</p>
-            : !rows.length ? <p className="sub">{t("暂无会话", "No sessions yet")}</p>
-            : page.data.hasMore ? <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p> : null
-          )}
+          {expanded && page?.data?.hasMore && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
           {expanded && rows.map((row) => {
             const state = status(row.status);
             const goal = goalLabel(row.goalStatus, t);
@@ -267,9 +261,9 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                 onClick={() => {
                   if (suppressClick.current) return;
                   if (workspace) {
-                    if (workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
+                    if (!archiveMode && workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
                       go("codex-remote/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(row.id));
-                    else openDetail({ workspace, thread: row });
+                    else openDetail({ workspace, thread: row, archived: archiveMode });
                   } else if (archiveMode) reveal(row.id);
                   else go("codex-task/" + encodeURIComponent(row.id));
                 }}

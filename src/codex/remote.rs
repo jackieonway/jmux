@@ -13,7 +13,7 @@ mod transport;
 use crate::{auth::require_auth, capabilities::can_read_tasks, errors::AppError, state::AppState};
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
     Json,
 };
@@ -39,21 +39,34 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub async fn workspaces(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    serve(state, headers, None, None).await
+    serve(state, headers, None, None, false).await
 }
 pub async fn threads(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(ws): Path<String>,
 ) -> Response {
-    serve(state, headers, Some(ws), None).await
+    serve(state, headers, Some(ws), None, false).await
 }
 pub async fn history(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((ws, id)): Path<(String, String)>,
+    uri: Uri,
 ) -> Response {
-    serve(state, headers, Some(ws), Some(id)).await
+    let archived = match archive_scope(&uri) {
+        Ok(value) => value,
+        Err(e) => return e.into_response(),
+    };
+    serve(state, headers, Some(ws), Some(id), archived).await
+}
+
+fn archive_scope(uri: &Uri) -> Result<bool, AppError> {
+    match uri.query() {
+        None | Some("archived=false") => Ok(false),
+        Some("archived=true") => Ok(true),
+        _ => Err(denied()),
+    }
 }
 
 async fn serve(
@@ -61,6 +74,7 @@ async fn serve(
     headers: HeaderMap,
     workspace: Option<String>,
     thread: Option<String>,
+    archived: bool,
 ) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let check = || {
@@ -88,7 +102,7 @@ async fn serve(
         if thread.as_deref().is_some_and(|s| !valid_id(s)) {
             return Err(denied());
         }
-        let data = query(project, thread.as_deref()).await?;
+        let data = query(project, thread.as_deref(), archived).await?;
         // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
         if !catalog::authorized(&state)
             .await?
@@ -130,7 +144,12 @@ pub(crate) async fn summary(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(ws): Path<String>,
+    uri: Uri,
 ) -> Response {
+    let archived = match archive_scope(&uri) {
+        Ok(value) => value,
+        Err(e) => return e.into_response(),
+    };
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let session = match require_auth(&state, &headers) {
         Ok(s) => s,
@@ -154,18 +173,23 @@ pub(crate) async fn summary(
         let mut group_paths: Vec<_> = projects.iter().map(|p| p.paths.clone()).collect();
         summary_paths(&mut group_paths);
         let mut params = list_params(&group_paths.concat());
+        params["archived"] = json!(archived);
         let mut groups = vec![Vec::new(); projects.len()];
         let mut more = false;
         for _ in 0..32 {
             let page = client.request("thread/list", params.clone()).await?;
             for ((p, paths), entries) in projects.iter().zip(&group_paths).zip(&mut groups) {
-                if entries.len() > 100 {
+                if !archived && entries.len() > 100 {
                     continue;
                 }
-                entries.extend(rows(&page, &p.id, paths)?.into_iter().map(|r| r.public));
+                entries.extend(
+                    scoped_rows(&page, &p.id, paths, archived)?
+                        .into_iter()
+                        .map(|r| r.public),
+                );
             }
             more = page["nextCursor"].is_string();
-            if !more || groups.iter().all(|g| g.len() > 100) {
+            if !more || (!archived && groups.iter().all(|g| g.len() > 100)) {
                 break;
             }
             if page["nextCursor"] == params["cursor"] {
@@ -179,11 +203,15 @@ pub(crate) async fn summary(
             if !allowed.iter().any(|p| p.id == project.id) {
                 return Err(denied());
             }
-            let truncated = more || threads.len() > 100;
-            threads.truncate(100);
+            let mut seen = HashSet::new();
+            threads.retain(|row| seen.insert(row["id"].clone()));
+            let truncated = more || (!archived && threads.len() > 100);
+            if !archived {
+                threads.truncate(100);
+            }
             result.push(json!({"id":project.id,"threads":threads,"hasMore":truncated}));
         }
-        Ok(json!({"projects":result}))
+        Ok(json!({"archived":archived,"projects":result}))
     };
     let result = tokio::time::timeout(Duration::from_secs(20), fetch).await;
     if let Err(r) = require_auth(&state, &headers) {
@@ -213,6 +241,15 @@ fn remote_status(status: &Value) -> &'static str {
 }
 
 fn rows<'a>(page: &'a Value, workspace: &str, paths: &[String]) -> Result<Vec<Row<'a>>, AppError> {
+    scoped_rows(page, workspace, paths, false)
+}
+
+fn scoped_rows<'a>(
+    page: &'a Value,
+    workspace: &str,
+    paths: &[String],
+    archived: bool,
+) -> Result<Vec<Row<'a>>, AppError> {
     let mut seen = HashSet::new();
     let data = page["data"].as_array().ok_or_else(invalid)?;
     let project = |t: &'a Value| {
@@ -230,8 +267,10 @@ fn rows<'a>(page: &'a Value, workspace: &str, paths: &[String]) -> Result<Vec<Ro
             .chars()
             .take(200)
             .collect::<String>();
+        // 归档标识不能用于接入控制，即使原端刚刚恢复了该会话。
+        let scope = if archived { "archive" } else { "thread" };
         let public = json!({
-            "id":digest(json!(["thread",workspace,id])),
+            "id":digest(json!([scope,workspace,id])),
             "title":title,
             "status":remote_status(&t["status"]),
             "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
@@ -245,28 +284,42 @@ fn list_params(cwd: &[String]) -> Value {
     json!({"cwd":cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"})
 }
 
-async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Value, AppError> {
+async fn query(
+    project: &catalog::Workspace,
+    thread: Option<&str>,
+    archived: bool,
+) -> Result<Value, AppError> {
     let mut client = project.connect().await?;
-    let params = list_params(&project.paths);
-    let page = client.request("thread/list", params.clone()).await?;
-    let entries = rows(&page, &project.id, &project.paths)?;
-    let Some(key) = thread else {
-        return Ok(
-            json!({"threads":entries.into_iter().map(|e|e.public).collect::<Vec<_>>(),"hasMore":page["nextCursor"].is_string()}),
-        );
-    };
-    // 必须在同一 SSH 连接上重新列举当前账号、确切目录下的未归档会话。
-    let id = entries
-        .iter()
-        .find(|e| e.public["id"] == key)
-        .ok_or_else(denied)?
-        .id;
+    let mut params = list_params(&project.paths);
+    params["archived"] = json!(archived);
+    let mut found = None;
+    // 归档汇总可能跨页。只在同一连接、当前账号和相同归档状态中解析标识。
+    for _ in 0..if archived { 32 } else { 1 } {
+        let page = client.request("thread/list", params.clone()).await?;
+        let entries = scoped_rows(&page, &project.id, &project.paths, archived)?;
+        let Some(key) = thread else {
+            return Ok(
+                json!({"threads":entries.into_iter().map(|e|e.public).collect::<Vec<_>>(),"hasMore":page["nextCursor"].is_string()}),
+            );
+        };
+        if let Some(row) = entries.iter().find(|e| e.public["id"] == key) {
+            found = Some(row.id.to_owned());
+            break;
+        }
+        if !page["nextCursor"].is_string() || page["nextCursor"] == params["cursor"] {
+            break;
+        }
+        params["cursor"] = page["nextCursor"].clone();
+    }
+    let id = found.ok_or_else(denied)?;
     let turns = client
         .request(
             "thread/turns/list",
-            json!({"threadId":id,"limit":20,"sortDirection":"desc"}),
+            json!({"threadId":id,"limit":20,"sortDirection":"desc","itemsView":"full"}),
         )
         .await?;
+    params["cursor"] = Value::Null;
+    params["includedThreadIds"] = json!([id]);
     let after = client.request("thread/list", params).await?;
     if !rows(&after, &project.id, &project.paths)?
         .iter()
@@ -274,7 +327,9 @@ async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Val
     {
         return Err(denied());
     }
-    messages(&turns)
+    let mut result = messages(&turns)?;
+    result["archived"] = json!(archived);
+    Ok(result)
 }
 
 fn messages(page: &Value) -> Result<Value, AppError> {
@@ -349,6 +404,12 @@ mod tests {
             {"cwd":"/repo","id":id},{"cwd":"/repo","id":"invalid"}]});
         assert_eq!(remote_status(&json!({"type":"notLoaded"})), "notLoaded");
         let a = rows(&page, "a", &["/repo".into()]).unwrap();
+        let archived = scoped_rows(&page, "a", &["/repo".into()], true).unwrap();
+        assert_ne!(archived[0].public["id"], a[0].public["id"]);
+        assert!(archive_scope(&"/summary/a?archived=true".parse().unwrap()).unwrap());
+        assert!(
+            archive_scope(&"/summary/a?archived=true&archived=false".parse().unwrap()).is_err()
+        );
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].public["status"], "waiting");
         assert!(!a[0].public.to_string().contains("private"));

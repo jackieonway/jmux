@@ -222,6 +222,7 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(workspaces["workspaces"][0]["id"], workspace);
     assert_eq!(workspaces["workspaces"][0]["available"], true);
     assert_eq!(workspaces["workspaces"][0]["writable"], true);
+    assert_eq!(workspaces["workspaces"][0]["archiveRead"], true);
     let summary = phone
         .request(&format!("{BASE}/summary/{workspace}"), Value::Null, &[200])
         .await;
@@ -531,6 +532,41 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             )
             .await;
         assert!(detail["attachment"].is_string());
+        // 仅归档该隔离用例的首个临时线程，手机端始终使用只读接口。
+        let list_path = format!("{BASE}/summary/{workspace}?archived=true");
+        let empty = phone.request(&list_path, Value::Null, &[200]).await;
+        assert_eq!(empty["archived"], true);
+        assert_eq!(empty["projects"][0]["threads"], json!([]));
+        client
+            .rpc("thread/archive", json!({"threadId":id}))
+            .await
+            .unwrap();
+        let archived = phone.request(&list_path, Value::Null, &[200]).await;
+        let rows = archived["projects"][0]["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let archived_key = rows[0]["id"].as_str().unwrap();
+        assert_ne!(archived_key, key);
+        let url = format!("{project}/{archived_key}");
+        phone.request(&url, Value::Null, &[404]).await;
+        phone
+            .request(
+                &format!("{url}/control"),
+                json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
+                &[404],
+            )
+            .await;
+        let archive_page = phone
+            .request(&format!("{url}?archived=true"), Value::Null, &[200])
+            .await;
+        assert_eq!(archive_page["archived"], true);
+        assert!(!archive_page["messages"].as_array().unwrap().is_empty());
+        client
+            .rpc("thread/unarchive", json!({"threadId":id}))
+            .await
+            .unwrap();
+        phone
+            .request(&format!("{url}?archived=true"), Value::Null, &[404])
+            .await;
     }
     state.db.revoke_credential("mobile").unwrap().unwrap();
     phone.post(json!({"action":"attach"}), &[401]).await;
