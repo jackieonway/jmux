@@ -12,7 +12,7 @@ pub(super) const ORIGIN: usize = 202;
 const RP: usize = 203;
 const PORT: usize = 204;
 const TOOLS: usize = 205;
-const FLAGS: [(&str, &str); 6] = [
+pub(super) const FLAGS: [(&str, &str); 6] = [
     ("JMUX_WORKSPACE_MODE", "浏览本机所有盘符"),
     ("JMUX_TERMINAL_WRITE", "允许终端控制"),
     ("JMUX_TASK_WRITE", "允许任务写入"),
@@ -21,7 +21,7 @@ const FLAGS: [(&str, &str); 6] = [
     ("JMUX_READ_ONLY", "全局只读（优先）"),
 ];
 pub(super) type Updates = HashMap<String, Option<String>>;
-static INHERITED: OnceLock<HashSet<String>> = OnceLock::new();
+pub(super) static INHERITED: OnceLock<HashSet<String>> = OnceLock::new();
 static LOADED: OnceLock<Vec<String>> = OnceLock::new();
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -298,12 +298,7 @@ pub(super) fn apply_with(
             match result {
                 Err(e) => text(h, NOTE, &e),
                 Ok(()) => {
-                    RESTART.store(true, Ordering::Release);
-                    exit(h);
-                    if host().hwnd.load(Ordering::Acquire) != 0 {
-                        RESTART.store(false, Ordering::Release);
-                        text(h, NOTE, "配置已保存，已取消重启。下次启动生效。");
-                    }
+                    restart(h);
                 }
             }
         });
@@ -334,4 +329,13 @@ pub(super) fn save(hwnd: HWND) {
         values.insert(key.to_string(), Some(value.into()));
     }
     apply(hwnd, SAVE, values);
+}
+
+pub(super) fn restart(h: HWND) {
+    RESTART.store(true, Ordering::Release);
+    exit(h);
+    if host().hwnd.load(Ordering::Acquire) != 0 {
+        RESTART.store(false, Ordering::Release);
+        text(h, NOTE, "配置已保存，已取消重启。下次启动生效。");
+    }
 }

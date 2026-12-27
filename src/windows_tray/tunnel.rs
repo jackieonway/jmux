@@ -13,7 +13,7 @@ pub(super) const SAVE: usize = 602;
 pub(super) const STATUS: usize = 603;
 const ENABLE: usize = 604;
 const SECRET: usize = 605;
-const KEYS: [&str; 4] = [
+pub(super) const KEYS: [&str; 4] = [
     "JMUX_FRPC_PATH",
     "JMUX_FRPC_SERVER",
     "JMUX_FRPC_PORT",
@@ -231,45 +231,50 @@ pub(super) fn save(hwnd: HWND) {
     let values = std::array::from_fn(|i| input(hwnd, 610 + i));
     let secret = input(hwnd, SECRET);
     text(hwnd, SECRET, "");
-    apply_with(hwnd, SAVE, move || {
-        let mut changes = Updates::new();
-        changes.insert(
-            "JMUX_FRPC_ENABLED".into(),
-            Some(if enabled { "1" } else { "0" }.into()),
-        );
-        let previous = Config::parse(KEYS.map(value), &value("PUBLIC_ORIGIN"))
-            .ok()
-            .and_then(|s| s.target().ok());
-        let failure = || "无法访问当前用户凭据存储。".to_string();
-        if !enabled {
-            validate_save(&changes)?;
-            if let Some(name) = previous {
-                let _ = store_secret(&name, None);
-            }
-            return Ok(());
+    apply_with(hwnd, SAVE, move || save_config(enabled, values, secret));
+}
+pub(super) fn save_config(
+    enabled: bool,
+    values: [String; 4],
+    secret: String,
+) -> Result<(), String> {
+    let mut changes = Updates::new();
+    changes.insert(
+        "JMUX_FRPC_ENABLED".into(),
+        Some(if enabled { "1" } else { "0" }.into()),
+    );
+    let previous = Config::parse(KEYS.map(value), &value("PUBLIC_ORIGIN"))
+        .ok()
+        .and_then(|s| s.target().ok());
+    let failure = || "无法访问当前用户凭据存储。".to_string();
+    if !enabled {
+        validate_save(&changes)?;
+        if let Some(name) = previous {
+            let _ = store_secret(&name, None);
         }
-        let config = Config::parse(values.clone(), &value("PUBLIC_ORIGIN"))?;
-        let target = config.target().map_err(|_| failure())?;
-        let old = read_secret(&target).map_err(|_| failure())?;
-        for (key, val) in KEYS.into_iter().zip(values) {
-            changes.insert(key.into(), Some(val));
-        }
+        return Ok(());
+    }
+    let config = Config::parse(values.clone(), &value("PUBLIC_ORIGIN"))?;
+    let target = config.target().map_err(|_| failure())?;
+    let old = read_secret(&target).map_err(|_| failure())?;
+    for (key, val) in KEYS.into_iter().zip(values) {
+        changes.insert(key.into(), Some(val));
+    }
+    if !secret.is_empty() {
+        store_secret(&target, Some(secret.as_bytes())).map_err(|_| failure())?;
+    } else if old.is_none() {
+        return Err("首次启用或变更目标时请填写令牌。".into());
+    }
+    if let Err(e) = validate_save(&changes) {
         if !secret.is_empty() {
-            store_secret(&target, Some(secret.as_bytes())).map_err(|_| failure())?;
-        } else if old.is_none() {
-            return Err("首次启用或变更目标时请填写令牌。".into());
+            store_secret(&target, old.as_deref()).map_err(|_| failure())?
         }
-        if let Err(e) = validate_save(&changes) {
-            if !secret.is_empty() {
-                store_secret(&target, old.as_deref()).map_err(|_| failure())?
-            }
-            return Err(e);
-        }
-        if let Some(previous) = previous.filter(|n| n != &target) {
-            let _ = store_secret(&previous, None);
-        }
-        Ok(())
-    });
+        return Err(e);
+    }
+    if let Some(previous) = previous.filter(|n| n != &target) {
+        let _ = store_secret(&previous, None);
+    }
+    Ok(())
 }
 
 struct RuntimeFile(PathBuf);

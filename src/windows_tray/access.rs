@@ -132,22 +132,23 @@ fn diagnostic(s: &AppState) -> serde_json::Value {
         "protocol":config::PROTOCOL_VERSION,"time":crate::util::now_ms(),"platform":"windows",
         "paused":s.paused(),"devices":s.db.list_credentials().len()})
 }
+pub(super) fn report(s: &AppState) -> io::Result<String> {
+    use std::io::Write;
+
+    windows_data::prepare(false)?;
+    let name = format!("diagnostics-{}.json", crate::util::now_ms());
+    let mut out = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(config::data_dir().join(&name))?;
+    out.write_all(diagnostic(s).to_string().as_bytes())?;
+    Ok(format!("已保存到数据目录  {name}"))
+}
 pub(super) fn export(hwnd: HWND) {
     let Some(s) = state() else { return };
     text(hwnd, NOTE, "正在导出…");
     host().runtime.spawn_blocking(move || {
-        use std::io::Write;
-        let save = || -> io::Result<String> {
-            windows_data::prepare(false)?;
-            let name = format!("diagnostics-{}.json", crate::util::now_ms());
-            let mut out = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(config::data_dir().join(&name))?;
-            out.write_all(diagnostic(&s).to_string().as_bytes())?;
-            Ok(format!("已保存到数据目录  {name}"))
-        };
-        let message = save().unwrap_or_else(|_| "导出失败，请检查数据目录权限。".into());
+        let message = report(&s).unwrap_or_else(|_| "导出失败，请检查数据目录权限。".into());
         post(move |h| text(h, NOTE, &message));
     });
 }

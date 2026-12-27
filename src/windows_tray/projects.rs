@@ -30,7 +30,7 @@ pub(super) fn desktop(hwnd: HWND) {
         post(move |h| text(h, VERSION, status));
     });
 }
-fn local_roots() -> Vec<String> {
+pub(super) fn local_roots() -> Vec<String> {
     let mut all: Vec<_> = std::env::var("JMUX_WORKSPACE_HOME")
         .ok()
         .into_iter()
@@ -173,7 +173,7 @@ pub(super) fn open(hwnd: HWND) {
     });
 }
 
-fn remote_updates(rows: &[Choice], changes: &mut Updates) -> bool {
+pub(super) fn remote_updates(rows: &[Choice], changes: &mut Updates) -> bool {
     for (key, threshold) in [(READ, 1), (CONTROL, 2)] {
         let ids: Vec<_> = rows
             .iter()
@@ -187,14 +187,7 @@ fn remote_updates(rows: &[Choice], changes: &mut Updates) -> bool {
     }
     true
 }
-pub(super) fn save(hwnd: HWND) {
-    let mut changes = Updates::new();
-    let local = input(hwnd, LOCAL);
-    let paths: Vec<_> = local
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+pub(super) fn update_roots(changes: &mut Updates, paths: &[&str]) {
     changes.insert(
         "JMUX_WORKSPACE_HOME".into(),
         paths.first().map(|s| s.to_string()),
@@ -203,6 +196,16 @@ pub(super) fn save(hwnd: HWND) {
         "JMUX_WORKSPACE_ROOTS".into(),
         (paths.len() > 1).then(|| serde_json::json!(paths[1..]).to_string()),
     );
+}
+pub(super) fn save(hwnd: HWND) {
+    let mut changes = Updates::new();
+    let local = input(hwnd, LOCAL);
+    let paths: Vec<_> = local
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    update_roots(&mut changes, &paths);
     if checked(hwnd, AUTO) {
         changes.insert("JMUX_CODEX_DESKTOP".into(), Some("1".into()));
     } else if std::env::var("JMUX_CODEX_DESKTOP").as_deref() == Ok("1") {

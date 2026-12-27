@@ -92,3 +92,7 @@ Win11 原生 debug 下 tests/windows_tray.py 核对已有 HTTPS 模式、未勾�
 ## T01
 
 Win11 构建机已检测系统 WebView2。WSL2 在 web/ 使用 npm ci --offline --no-audit --no-fund、npm run build、npm run build:desktop 通过。手机资源修订仍为 a0b8879fc53c0505e8b8c90b1cd5317a694d35faafdb820fd77185462c3f8304。node tests/windows-desktop.mjs 以隔离桥接夹具跑六页、主题、暂停恢复、Escape 取消、失败配对、单设备撤销、授权确认、离线盘、跨盘粘贴、目录身份复核以及 1090×758、900×640、700×550 布局。node tests/windows-workspaces.mjs 回归通过。浅深首页、工作区、配对失败图保留于 target/windows-desktop/t01。对照批准稿，仅展示可证实的绑定时间、驱动器路径和运行中专用终端。未检查代理时不宣称公网可用。正式包不含夹具。Windows 真实窗口在 T03 验收。
+
+## T02
+
+在 Windows 11 x64 26300 用 MSVC Rust 1.97、系统 WebView2、Tauri 2.13.1、独立 Cargo 缓存离线构建。Windows 测试程序按 windows_tray:: 筛选并在独立控制台运行成功，含本机来源白名单与非法操作拒绝。使用独立用户目录和临时端口，原生 Tauri 窗口实际显示概览与空终端列表，空配置进入首次向导，辅助功能接口读回，正常退出。调试端口探测未连通，改用系统 UI Automation 和仅测试窗口的 PrintWindow。WSL2 格式、严格 Clippy 与 67 项测试通过。手机路由无管理命令，网络访问仍由原服务鉴权，不提供远程 Tauri 调用权限。

@@ -1,6 +1,7 @@
 //! 同一服务进程内的 Win32 桌面入口。窗口线程只接收本机事件，网络服务仍由 Tokio 驱动。
 mod access;
 mod autostart;
+mod desktop;
 mod pairing;
 mod projects;
 mod settings;
@@ -47,6 +48,8 @@ const NOTE: usize = 112;
 type Action = Box<dyn FnOnce(HWND) + Send>;
 
 struct Host {
+    silent: bool,
+    native: bool,
     tunnel: Mutex<Option<tokio::task::JoinHandle<()>>>,
     runtime: tokio::runtime::Handle,
     queue: Mutex<Vec<Action>>,
@@ -128,6 +131,8 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
     if tray {
         let silent = args.iter().any(|v| v == "--autostart");
         HOST.set(Host {
+            silent,
+            native: args.iter().any(|arg| arg == "--native"),
             tunnel: Mutex::new(None),
             runtime: tokio::runtime::Handle::current(),
             queue: Mutex::new(Vec::new()),
@@ -179,6 +184,9 @@ pub fn ready(state: &Arc<AppState>, bind: &str) {
         let _ = ui.state.set(Arc::downgrade(state));
         *ui.status.lock().unwrap() = format!("本机服务正在运行    {bind}");
         notify(REFRESH);
+        if !ui.silent && !ui.native {
+            notify(ACTIVATE);
+        }
         let config = state.boot_config.clone();
         let boot = state.boot_id.clone();
         *ui.tunnel.lock().unwrap() = Some(ui.runtime.spawn(tunnel::manage(config, boot)));
@@ -394,7 +402,7 @@ fn window(class: &str, silent: bool) -> io::Result<HWND> {
         );
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         home(hwnd);
-        if !icon(hwnd, NIM_ADD) || !silent {
+        if !icon(hwnd, NIM_ADD) || (!silent && host().native) {
             ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         Ok(hwnd)
@@ -467,6 +475,12 @@ fn dispatch(hwnd: HWND) {
     }
 }
 fn show(hwnd: HWND) {
+    if !host().native && desktop::open() {
+        return;
+    }
+    show_native(hwnd)
+}
+fn show_native(hwnd: HWND) {
     refresh(hwnd);
     unsafe {
         ShowWindow(hwnd, SW_RESTORE);
@@ -529,10 +543,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         SETUP => {
-            show(hwnd);
-            settings::open(hwnd);
+            if host().native || !desktop::open() {
+                show_native(hwnd);
+                settings::open(hwnd);
+            }
         }
         WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK as usize => {
+            desktop::lock_screen();
             pairing::hide(hwnd);
         }
         WM_PAINT if pairing::paint(hwnd) => {}
@@ -608,6 +625,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             ShowWindow(hwnd, SW_HIDE);
         }
         WM_DESTROY => {
+            desktop::shutdown();
             pairing::cancel(hwnd);
             WTSUnRegisterSessionNotification(hwnd);
             icon(hwnd, NIM_DELETE);

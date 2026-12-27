@@ -1,0 +1,15 @@
+{
+  "productName": "JMux",
+  "identifier": "com.github.jackieonway.jmux",
+  "build": { "frontendDist": "web/desktop-dist" },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [
+        { "identifier": "management", "windows": ["management"], "permissions": ["allow-desktop"] }
+      ],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
+    }
+  },
+  "bundle": { "active": false }
+}
