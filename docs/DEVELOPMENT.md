@@ -105,6 +105,10 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 
 把数组作为 `JMUX_CODEX_REMOTE_ROOTS` 的单行值。重新运行列表命令，将新增根的独立标识加入浏览和控制两个授权列表。只配置额外根不会自动放开权限。新建需要当前设备、任务写入授权、所选目录及首条消息。远程操作通过既有 App Server 完成，未配置的文件、技能和本机终端功能不会发往远端。子目录与项目标识的关联保存在原有 app_config，移除授权后不再查询。回退旧版本无需迁移数据库。详见[工作区验证记录](validation/windows-remote-workspaces.md)。
 
+### Windows 托盘验证
+
+原生运行 `python -X utf8 tests/windows_tray.py target/debug/jmux.exe`。用独立用户目录和临时端口检查托盘与控制台互斥、重复打开、关闭收起和托盘重建消息。可选 `JMUX_CAPTURE_DIR` 仅保存合成管理窗口，需安装 Pillow。运行 `tray_startup_owns_only_its_value` 测试时只创建测试专用空键，结束即移除。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

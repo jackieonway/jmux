@@ -2,6 +2,10 @@ use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    if env::var("TARGET").is_ok_and(|target| target.ends_with("windows-msvc")) {
+        println!("cargo:rustc-link-arg-bin=jmux=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=jmux=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=web/dist");
     let root = PathBuf::from("web/dist")

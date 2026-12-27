@@ -335,7 +335,8 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
     use std::io::IsTerminal;
     if !enabled(
         std::env::var_os("JMUX_CODEX_DESKTOP").as_deref(),
-        io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive"),
+        !args.iter().any(|arg| arg == "--autostart")
+            && (io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive")),
     ) || crate::workspace::windows::workspaces().is_none()
     {
         return None;

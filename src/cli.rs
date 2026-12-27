@@ -135,6 +135,8 @@ fn show_help() {
         "  start                      Start the JMux server (default when no command is given)"
     );
     #[cfg(windows)]
+    println!("  tray [--autostart]         打开托盘管理窗口或登录后静默启动");
+    #[cfg(windows)]
     println!("  setup --no-service --origin https://域名 --rp-id 域名 [--workspace-mode account|configured] [--workspace 本地目录] [--workspace-roots JSON数组] [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
     #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");

@@ -43,3 +43,13 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 | 平台兼容 | PASS。旧静态根、同名主机、远程必填首条消息、不可越权与 Linux 回归通过。长项目名原受 truncate 影响，限定项目列表恢复正常换行，320、390、768 宽度均通过 |
 
 本地合成截图在 `target/windows-desktop/d04/`，使用 `JMUX_CAPTURE_DIR` 与 `JMUX_PROJECT_PREVIEW` 可重建。触屏真机与实际软键盘留 D13。
+
+## D05
+
+2026-12-27，Windows 11 x64 原生调试版。
+
+| 条件 | 结果与证据 |
+| --- | --- |
+| 窗口与互斥 | PASS。`python -X utf8 tests/windows_tray.py target/debug/jmux.exe` 验证静默启动、重复启动只唤回原窗口、关闭隐藏、模拟 TaskbarCreated 后恢复、Tab 顺序、同数据库手动控制台排斥。`target/windows-desktop/d05/tray.png` 为合成窗口客户区截图，816×496，无文字截断 |
+| 终端与自启 | PASS。原生独立控制台执行 `native_sessions tray_startup_owns_only_its_value desktop_auto_policy windows_account_contract --test-threads=1` 退出 0，覆盖 16 个终端、取消后原 PID 与输入、退出回收、启动项归属与静默策略。实际注销、双系统登录及设备键盘另验 |
+| 回归 | PASS。WSL2 格式、严格 Clippy、67 项测试通过。Windows 原有未使用代码提示仍在。 |

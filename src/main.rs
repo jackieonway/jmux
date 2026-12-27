@@ -42,6 +42,8 @@ mod windows_mirror;
 mod windows_quota;
 #[cfg(windows)]
 mod windows_sessions;
+#[cfg(windows)]
+mod windows_tray;
 mod workspace;
 mod ws;
 
@@ -111,7 +113,11 @@ async fn run(args: Vec<String>) {
     config::load_env_file();
     config::configure_cli_path();
 
-    if cli::is_cli_command(&args) {
+    #[cfg(windows)]
+    let tray = args.first().is_some_and(|v| v == "tray");
+    #[cfg(not(windows))]
+    let tray = false;
+    if !tray && cli::is_cli_command(&args) {
         let code = cli::run(&args).await;
         if code != 0 {
             std::process::exit(code);
@@ -119,42 +125,47 @@ async fn run(args: Vec<String>) {
         return;
     }
 
-    if let Err(problems) = config::require_production_config() {
-        config::print_config_problems(&problems);
+    #[cfg(windows)]
+    let _instance = match windows_tray::claim(tray, &args) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = serve(&args).await {
+        #[cfg(windows)]
+        if tray {
+            windows_tray::unavailable(error).await;
+            return;
+        }
+        eprintln!("{error}");
         #[cfg(windows)]
         if args.iter().any(|a| a == "--interactive") {
-            eprintln!("首次使用请打开 PowerShell，运行 jmux.exe setup --no-service --origin https://域名 --rp-id 域名 --workspace-mode account。也可改用 --workspace 本地目录 限定范围。按回车关闭。");
+            eprintln!(
+                "首次使用请通过开始菜单打开 JMux 或使用 setup --no-service 配置。按回车关闭。"
+            );
             let _ = std::io::stdin().read_line(&mut String::new());
         }
         std::process::exit(1);
     }
-    let boot_config = match config::read_deployment_config_env() {
-        result if result.errors.is_empty() => result.config,
-        result => {
-            config::print_config_problems(&result.errors);
-            std::process::exit(1);
-        }
-    };
+}
 
+async fn serve(_args: &[String]) -> Result<(), String> {
+    let boot_config = config::require_production_config().map_err(|errors| {
+        config::print_config_problems(&errors);
+        "配置缺失或无效，请核对访问地址和工作区。".to_owned()
+    })?;
     #[cfg(windows)]
-    if let Err(e) = windows_data::prepare(true) {
-        eprintln!("JMux 数据目录校验失败，{e}");
-        std::process::exit(1);
-    }
+    windows_data::prepare(true).map_err(|e| format!("JMux 数据目录校验失败，{e}"))?;
     let db_path = config::database_path();
     if let Some(parent) = db_path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            eprintln!("Cannot create data directory {}: {error}", parent.display());
-            std::process::exit(1);
-        }
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create data directory {}: {e}", parent.display()))?;
     }
-    let db = match db::Db::open(&db_path) {
-        Ok(db) => db,
-        Err(error) => {
-            eprintln!("Cannot open database {}: {error}", db_path.display());
-            std::process::exit(1);
-        }
-    };
+    let db = db::Db::open(&db_path)
+        .map_err(|e| format!("Cannot open database {}: {e}", db_path.display()))?;
     db.purge_expired(util::now_ms());
     let state = Arc::new(AppState::new(db, boot_config.clone()));
 
@@ -167,13 +178,9 @@ async fn run(args: Vec<String>) {
     let app = build_router(state.clone());
 
     let bind = format!("{}:{}", boot_config.bind_host, boot_config.port);
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("Cannot bind {bind}: {error}");
-            std::process::exit(1);
-        }
-    };
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .map_err(|e| format!("Cannot bind {bind}: {e}"))?;
     println!(
         "{} {} listening on http://{}",
         config::PRODUCT_NAME,
@@ -182,14 +189,9 @@ async fn run(args: Vec<String>) {
     );
 
     #[cfg(windows)]
-    let _running = crate::windows_data::running_marker().unwrap_or_else(|_| {
-        eprintln!("无法登记运行状态，启动已取消。");
-        std::process::exit(1)
-    });
+    windows_tray::ready(&state, &bind);
     #[cfg(windows)]
-    println!("按 Ctrl+C 查看受影响的终端并退出。关闭窗口会结束本机终端。");
-    #[cfg(windows)]
-    let desktop = codex::desktop::on_start(&state.codex, &args).await;
+    let desktop = codex::desktop::on_start(&state.codex, _args).await;
     let background = tokio::spawn(background_tasks(state.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(push::watch_claude(state.clone()));
@@ -208,15 +210,15 @@ async fn run(args: Vec<String>) {
     if let Some(desktop) = desktop {
         desktop.on_exit(&state.codex).await;
     }
-    if let Err(error) = result {
-        eprintln!("Server error: {error}");
-        std::process::exit(1);
-    }
+    result.map_err(|e| format!("Server error: {e}"))
 }
 
 #[cfg(windows)]
 async fn windows_shutdown(terminals: windows_sessions::Sessions) {
     loop {
+        if windows_tray::wait_for_exit().await {
+            break;
+        }
         if signal::ctrl_c().await.is_err() {
             return;
         }

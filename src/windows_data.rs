@@ -457,3 +457,7 @@ pub(crate) fn verify_private_path(path: &Path, create_dir: bool) -> io::Result<(
     }
     user.verify(path)
 }
+
+pub(crate) fn current_sid() -> io::Result<String> {
+    User::current()?.sid_text()
+}
