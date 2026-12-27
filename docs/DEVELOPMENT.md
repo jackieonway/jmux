@@ -91,7 +91,9 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 #### 新建任务时选择目录
 
-Windows 先选择盘符，再进入已授权的目录。选择盘根时直接使用该目录。所有已挂载盘符会出现在本机盘符页。未开放的盘符不可进入。若要额外开放本地固定盘根，在启动环境设置 `JMUX_WORKSPACE_DRIVES=C:,D:` 或 `JMUX_WORKSPACE_DRIVES=*`，保留原本的默认工作区配置。此操作会同时扩大本地会话和文件的授权范围。移除开关并重启即可撤销。
+账号模式运行 Windows 原生 `cargo test --locked --bin jmux -j 1 -- workspace::windows windows_account_contract --test-threads=1`，包含 30 秒慢盘模拟。移动存储和网络盘另需真实设备验收。
+
+原静态模式下 Windows 先选择盘符，再进入已授权的目录。选择盘根时直接使用该目录。所有已挂载盘符会出现在本机盘符页。未开放的盘符不可进入。若要额外开放本地固定盘根，在启动环境设置 `JMUX_WORKSPACE_DRIVES=C:,D:` 或 `JMUX_WORKSPACE_DRIVES=*`，保留原本的默认工作区配置。此操作会同时扩大本地会话和文件的授权范围。移除开关并重启即可撤销。
 
 Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 主机，再选工作区。Windows 按已授权盘符展开，Linux 保留主目录、上级、隐藏目录与分页。需要开放 Linux 的 `/` 或远程 Windows 的盘根时，用以下格式在主机上配置额外根。将示例中的标识换成 `jmux codex-remote list` 中该主机的已有项目标识。
 

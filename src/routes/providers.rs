@@ -1001,6 +1001,16 @@ pub async fn dir_suggestions(
     let hidden = params.get("hidden").is_some_and(|v| v == "1");
     let query = params.get("q").map(String::as_str).unwrap_or("");
     #[cfg(windows)]
+    if params.contains_key("drive") || params.contains_key("view") {
+        return match roots.account_page(params).await {
+            Ok(data) => match require_auth(&state, &headers) {
+                Ok(_) => json_response(StatusCode::OK, &json!({"success":true,"data":data})),
+                Err(resp) => resp,
+            },
+            Err(e) => e.into_response(),
+        };
+    }
+    #[cfg(windows)]
     if roots.len() == 0 {
         return AppError::new(
             409,

@@ -52,6 +52,8 @@ Windows 附件写入私有数据目录下的 uploads，按线程或会话标识�
 
 Windows 的 `capabilities.workspaceMode` 返回 `configured` 或 `account`。CLI、启动校验、共享桌面和能力判断复用同一份策略。账号模式允许显式根集合为空，历史仍只使用已授权根，不能用账号模式绕过所有者和写权限检查。旧部署没有显式模式和工作区时保持无工作区能力。
 
+账号模式中的 `GET /api/providers/fs/dir-suggestions?view=drives` 只枚举当前登录会话的盘符和用户主目录，不查询卷容量或打开各盘。用 `drive=D:` 读取盘根，后续浏览携带同一 `drive`、返回的 `rootId` 和完整 `prefix`。可携带原 `directoryId` 核对原目录。每盘最多两个并发探测，请求等待上限五秒，系统调用实际结束时释放名额。失效身份返回 409，慢盘返回 503。盘根标识不加入显式授权列表。网络映射按当前用户的映射目标和目录句柄身份核对，不接受手输 UNC。
+
 `GET /api/providers/fs/dir-suggestions` 的 Windows 静态目录选择使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
 
 ```json

@@ -34,6 +34,7 @@ fn valid(name: &str) -> bool {
         })
 }
 
+mod drives;
 mod files;
 pub use files::*;
 
@@ -99,10 +100,7 @@ fn identify(file: &File, path: &Path, identity: &mut Sha256, directory: bool) ->
         return None;
     }
     let final_name = String::from_utf16(&buffer[..n]).ok()?;
-    if !final_name
-        .strip_prefix(r"\\?\")?
-        .eq_ignore_ascii_case(path.to_str()?)
-    {
+    if !drives::matches_handle(path, &final_name) {
         return None;
     }
     // 同一对象被改名后，旧选择也应失效。使用句柄返回的名称，拒绝短路径别名。
@@ -126,7 +124,13 @@ pub(crate) fn quota_path(dir: &Path) -> Option<PathBuf> {
 }
 pub(crate) fn quota_folder(dir: &Path) -> Option<Directory> {
     let dir = quota_path(dir)?;
-    open_shared(&dir, dir.clone(), None, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    open_shared(
+        &dir,
+        dir.clone(),
+        None,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        false,
+    )
 }
 
 pub(crate) fn quota_file(file: &File, path: &Path) -> bool {
@@ -181,23 +185,20 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
 }
 
 fn open_checked(root: &Path, path: PathBuf, expected_root: Option<&str>) -> Option<Directory> {
-    open_shared(root, path, expected_root, FILE_SHARE_READ)
+    open_shared(root, path, expected_root, FILE_SHARE_READ, false)
 }
 fn open_shared(
     root: &Path,
     path: PathBuf,
     expected_root: Option<&str>,
     share: u32,
+    account: bool,
 ) -> Option<Directory> {
     let mut pins = vec![];
     let mut id = Sha256::new();
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if pins.is_empty() {
-            let drive: Vec<_> = part.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: 已验证的盘符根，以 NUL 结束。仅接受本地固定磁盘。
-            if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
-                return None;
-            }
+            drives::check_volume(part, account, &mut id)?;
         }
         // 替换配置文件需要父目录共享写入，所有祖先和目标目录都禁止共享删除。
         pins.push(pin_shared(
@@ -382,6 +383,16 @@ pub fn recheck(root: &Path, input: &str, expected: &str) -> Option<Directory> {
 
 pub fn page(root: &Path, input: &str, page: usize, hidden: bool, query: &str) -> Option<Value> {
     let dir = open(root, input)?;
+    list_page(root, &dir, page, hidden, query)
+}
+
+fn list_page(
+    root: &Path,
+    dir: &Directory,
+    page: usize,
+    hidden: bool,
+    query: &str,
+) -> Option<Value> {
     let parent = if dir.path == root {
         None
     } else {
@@ -401,7 +412,7 @@ pub fn page(root: &Path, input: &str, page: usize, hidden: bool, query: &str) ->
             continue;
         }
         let path = dir.path.join(&name);
-        if pin(&path, &mut Sha256::new()).is_some() {
+        if !files::protected(&path) && pin(&path, &mut Sha256::new()).is_some() {
             entries.push((name, path))
         }
     }

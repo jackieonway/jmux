@@ -938,6 +938,15 @@ mod tests {
         .await;
         assert_eq!(status, 409, "{body}");
         assert!(body.contains("WORKSPACE_CLIENT_UPDATE"));
+        let (status, body) = call(
+            &app,
+            authenticated("/api/providers/fs/dir-suggestions?view=drives"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let drives: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(!drives["data"]["drives"].as_array().unwrap().is_empty());
+        assert_eq!(drives["data"]["roots"], serde_json::json!([]));
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

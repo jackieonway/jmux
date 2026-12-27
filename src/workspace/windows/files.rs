@@ -4,7 +4,7 @@ use crate::errors::AppError;
 use crate::workspace::unavailable;
 
 // 配置目录可能移到工作区内，即使名称不是点目录也不能从文件接口访问。
-fn protected(path: &Path) -> bool {
+pub(super) fn protected(path: &Path) -> bool {
     static PRIVATE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let normalize = |p: &Path| {
         p.to_string_lossy()
