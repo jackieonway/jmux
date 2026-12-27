@@ -18,6 +18,7 @@ pub(in crate::codex) struct Scope {
     id: String,
     cwd: String,
     home: PathBuf,
+    pub(super) remote_codex_home: Option<String>,
     options: Mutex<(Value, Value)>,
     // 只有本连接刚新建的空白会话可能暂未进入账号目录，首次索引后立即丢弃凭据。
     unindexed: Mutex<Option<(i64, String)>>,
@@ -34,6 +35,7 @@ impl Scope {
         }
         Ok(Self {
             id: p.id.clone(),
+            remote_codex_home: None,
             options: Mutex::default(),
             unindexed: Mutex::default(),
             cwd: cwd.to_owned(),

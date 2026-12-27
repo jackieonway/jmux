@@ -30,6 +30,7 @@ pub(super) struct Connection {
     socket: Socket,
     pub platform: String,
     pub home: Option<String>,
+    codex_home: Option<String>,
     next_id: i64,
     // 超时、握手失败和调用方取消都会释放管道并终止本次 ssh.exe。
     _ssh: Child,
@@ -197,6 +198,7 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
         socket,
         platform,
         home,
+        codex_home: hello["codexHome"].as_str().map(str::to_owned),
         next_id: 2,
         _ssh: ssh,
     })
@@ -231,8 +233,9 @@ impl Connection {
         self,
         id: &str,
         user: i64,
-        scope: super::Scope,
+        mut scope: super::Scope,
     ) -> std::sync::Arc<crate::codex::runtime::Runtime> {
+        scope.remote_codex_home = self.codex_home;
         crate::codex::runtime::Runtime::attach_stream(
             self.socket,
             id,

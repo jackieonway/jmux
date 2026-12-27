@@ -370,7 +370,12 @@ impl Runtime {
                 if path.is_empty() {
                     return None;
                 }
-                super::remote::files::image(self, path).await?
+                super::remote::files::image(
+                    self,
+                    path,
+                    kind == "recorded" && item["type"] == "imageView",
+                )
+                .await?
             };
             if data.len() as u64 > MAX || !uploads::decodable(&data) {
                 return None;
