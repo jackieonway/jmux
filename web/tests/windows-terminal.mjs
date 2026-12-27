@@ -33,6 +33,8 @@ await run(async ({browser,base}) => {
       assert.equal(await page.getByLabel("思考强度").count(),0);
     }
     await button("选择目录").click();
+    await button("C:\\").click();
+    await button(root).click();
     await button("项目 甲").click();
     await button("使用此目录").click();
     await page.getByLabel("权限").selectOption("full");
@@ -82,6 +84,10 @@ await run(async ({browser,base}) => {
   unknown=true;
   await page.goto(base+"/#/new");
   await page.getByLabel("名称").fill("unknown");
+  await button("选择目录").click();
+  await button("C:\\").click();
+  await button(root).click();
+  await button("使用此目录").click();
   await button("创建专用会话").click();
   await button("确认创建").click();
   await button("查看终端列表").click();

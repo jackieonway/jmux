@@ -307,3 +307,18 @@ export function RemoteDetail({ selection, server, t, back }: {
     </section>
   );
 }
+
+// 新建完成后直接进入远端会话。即使目录索引暂时未更新，也不转到本机。
+export function CreatedRemote({ server, t, ws, id, back }: {
+  server: Server; t: Translate; ws: string; id: string; back: () => void;
+}) {
+  const [version, retry] = useState(0);
+  const directory = useRemote(base, version, workspaces);
+  const workspace = directory?.data?.find(p => p.id === ws && p.available);
+  if (!workspace) return <section className="detail">
+    <header className="top compact"><button type="button" onClick={back}><Icon name="back" /></button>Codex</header>
+    {directory ? <button onClick={() => retry(n=>n+1)}>{t("远程工作区不可用，重试","Remote workspace unavailable. Retry")}</button>
+      : <p role="status">{t("正在读取…","Loading…")}</p>}
+  </section>;
+  return <RemoteDetail selection={{workspace, thread:{id,title:workspace.label}}} server={server} t={t} back={back}/>;
+}

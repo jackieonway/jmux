@@ -185,7 +185,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
               : archiveMode ? t("按项目 · 已归档", "By project · Archived") : t("按项目 · 未归档", "By project · Unarchived")}
           </div>
         </div>
-        {server.capabilities.terminalWrite && canStartTask(server) &&
+        {((server.capabilities.terminalWrite && canStartTask(server)) || remote.projects.some(p=>p.writable && p.available)) &&
           <button type="button" aria-label={t("新建 Codex 任务", "New Codex task")} onClick={() => go("new")}>
             <Icon name="plus" />
           </button>}

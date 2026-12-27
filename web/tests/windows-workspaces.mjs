@@ -10,13 +10,18 @@ await run(async ({browser,base}) => {
   const button = name => page.getByRole("button",{name,exact:true});
   await page.goto(base+"/#/new");
   await page.getByLabel("名称").fill("fixture");
+  assert(await button("创建专用会话").isDisabled());
   await button("选择目录").click();
+  await button("C:\\").waitFor();
+  assert(await button("D:\\").isDisabled());
+  await button("C:\\").click();
+  await button(roots[0].path).click();
   await button(name).click();
   await button("使用此目录").click();
   assert.equal(await button("选择目录").innerText(),project(roots[0]));
   await button("选择目录").click();
-  const selector = page.getByRole("combobox",{name:"工作区",exact:true});
-  await selector.selectOption("two");
+  await button("C:\\").click();
+  await button(roots[1].path).click();
   assert(await button("使用此目录").isDisabled());
   await button("下一页").click();
   await button(name).waitFor();
@@ -56,7 +61,7 @@ await run(async ({browser,base}) => {
     names = top ? names.filter(n=>n.includes(args.get("q"))) : [];
     const start = Number(args.get("page")) * 50;
     const entries = names.slice(start,start+50).map(name=>({name,path:root.path+"\\"+name}));
-    return {data:{roots,rootId:root.id,home:root.path,current:top?root.path:project(root),
+    return {data:{roots,drives:["C:\\","D:\\"],rootId:root.id,home:root.path,current:top?root.path:project(root),
       parent:top?null:root.path,directoryId:root.id+(top?"-root":"-project"),
       hasMore:names.length>start+50,entries,suggestions:entries.map(e=>e.path)}};
   }

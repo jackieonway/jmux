@@ -10,6 +10,9 @@ function read() {
     const cwd = history.state?.terminalCwd;
     return { name, id, panel, terminalCwd: typeof cwd === "string" ? cwd : "~" };
   }
+  if (name === "codex-remote" && id && mode && [id,mode].every(v=>/^[a-zA-Z0-9_-]+$/.test(v))) {
+    return {name,id,thread:mode,panel};
+  }
   if (isTab(name) || name === "new") return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
     try {
@@ -47,7 +50,7 @@ export function useNavigation() {
   }
   function back() {
     if (route.panel || history.state?.from) history.back();
-    else go(route.name === "codex-task" ? "codex" : "list", true);
+    else go(route.name === "codex-task" || route.name === "codex-remote" ? "codex" : "list", true);
   }
   return { route, go, back, panel };
 }

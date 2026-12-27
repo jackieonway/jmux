@@ -218,6 +218,10 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(workspaces["workspaces"][0]["id"], workspace);
     assert_eq!(workspaces["workspaces"][0]["available"], true);
     assert_eq!(workspaces["workspaces"][0]["writable"], true);
+    let summary = phone
+        .request(&format!("{BASE}/summary/{workspace}"), Value::Null, &[200])
+        .await;
+    assert_eq!(summary["projects"][0]["threads"][0]["id"], key);
     let page = phone.request(&project, Value::Null, &[200]).await;
     assert_eq!(page["threads"].as_array().unwrap().len(), 1);
     assert_eq!(page["threads"][0]["id"], key);
@@ -343,6 +347,62 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             &[404, 409],
         )
         .await;
+    if stored {
+        let cwd = crate::config::workspace_home();
+        let nested = cwd.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let dir = phone
+            .request(
+                &format!("{project}/directories?prefix=~"),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        assert_eq!(dir["data"]["platform"], "windows");
+        assert_eq!(dir["data"]["entries"][0]["path"], json!(nested));
+        let selected = phone
+            .request(
+                &format!(
+                    "{project}/directories?prefix={}",
+                    nested
+                        .to_str()
+                        .unwrap()
+                        .as_bytes()
+                        .iter()
+                        .map(|b| format!("%{b:02X}"))
+                        .collect::<String>()
+                ),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        let target = format!("{project}/start");
+        let mut create = json!({"cwd":nested,"directoryId":"stale","permission":"restricted","fullAccess":false,"name":"remote-new","model":"","effort":"","prompt":"fixture-new","operationId":Uuid::new_v4().to_string()});
+        phone.request(&target, create.clone(), &[409]).await;
+        create["operationId"] = json!(Uuid::new_v4().to_string());
+        create["directoryId"] = selected["data"]["directoryId"].clone();
+        let created = phone.request(&target, create.clone(), &[201]).await;
+        assert_eq!(created, phone.request(&target, create, &[201]).await);
+        assert_eq!(created["data"]["workspaceId"], workspace);
+        let new = created["data"]["id"].as_str().unwrap();
+        assert_ne!(new, key);
+        let latest = phone
+            .request(&format!("{BASE}/summary/{workspace}"), Value::Null, &[200])
+            .await;
+        assert!(latest["projects"][0]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == new));
+        let detail = phone
+            .request(
+                &format!("{project}/{new}/control"),
+                json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
+                &[200],
+            )
+            .await;
+        assert!(detail["attachment"].is_string());
+    }
     state.db.revoke_credential("mobile").unwrap().unwrap();
     phone.post(json!({"action":"attach"}), &[401]).await;
     assert_eq!(state.terminals.occupied(owner.id), 0);

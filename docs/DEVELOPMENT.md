@@ -81,6 +81,18 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 在 Windows 上运行 `python -X utf8 tests/windows_remote_control.py --cli <codex.exe绝对路径>`，使用临时用户目录、官方本机代理和本地模型桩测试控制协议。在仓库根目录执行 `node web/tests/windows-remote-control.mjs` 测试手机界面。详见[远程控制验证记录](validation/windows-remote-control.md)。
 
+#### 新建任务时选择目录
+
+Windows 先选择盘符，再进入已授权的目录。选择盘根时直接使用该目录。所有已挂载盘符会出现在本机盘符页。未开放的盘符不可进入。若要额外开放本地固定盘根，在启动环境设置 `JMUX_WORKSPACE_DRIVES=C:,D:` 或 `JMUX_WORKSPACE_DRIVES=*`，保留原本的默认工作区配置。此操作会同时扩大本地会话和文件的授权范围。移除开关并重启即可撤销。
+
+Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 主机，再选工作区。Windows 按已授权盘符展开，Linux 保留主目录、上级、隐藏目录与分页。需要开放 Linux 的 `/` 或远程 Windows 的盘根时，用以下格式在主机上配置额外根。将示例中的标识换成 `jmux codex-remote list` 中该主机的已有项目标识。
+
+```json
+[{"workspaceId":"Linux 主机的项目标识","path":"/"},{"workspaceId":"Windows 主机的项目标识","path":"D:\\"}]
+```
+
+把数组作为 `JMUX_CODEX_REMOTE_ROOTS` 的单行值。重新运行列表命令，将新增根的独立标识加入浏览和控制两个授权列表。只配置额外根不会自动放开权限。新建需要当前设备、任务写入授权、所选目录及首条消息。远程操作通过既有 App Server 完成，未配置的文件、技能和本机终端功能不会发往远端。子目录与项目标识的关联保存在原有 app_config，移除授权后不再查询。回退旧版本无需迁移数据库。详见[工作区验证记录](validation/windows-remote-workspaces.md)。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

@@ -94,6 +94,34 @@ async fn remote_routes() {
     ] {
         assert_eq!(get(&app, &token, &format!("{BASE}/{suffix}")).await.0, 404);
     }
+    // 仅此隔离子进程更改授权，不连接测试主机。
+    let host = json!({"hostId":"h","source":"codex-managed","hostname":"user@fixture.invalid","sshPort":22,"identity":r"C:\fixture\key"});
+    std::fs::write(
+        &path,
+        json!({"remote-projects":[{"hostId":"h","remotePath":"/project"}],
+               "codex-managed-remote-connections":[host]})
+        .to_string(),
+    )
+    .unwrap();
+    let source = catalog::load(&home).unwrap().remove(0);
+    std::env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &source.id);
+    std::env::set_var(
+        "JMUX_CODEX_REMOTE_ROOTS",
+        json!([{"workspaceId":source.id,"path":"/"}]).to_string(),
+    );
+    let roots = catalog::load(&home).unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[1].cwd, "/");
+    assert_ne!(roots[1].id, source.id);
+    let view = get(&app, &token, BASE).await.1;
+    assert_eq!(view["workspaces"].as_array().unwrap().len(), 1);
+    assert!(view["workspaces"][0]["path"].is_null());
+    std::env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &roots[1].id);
+    let root = get(&app, &token, BASE).await.1;
+    assert_eq!(root["workspaces"][0]["id"], roots[1].id);
+    assert_eq!(root["workspaces"][0]["writable"], false);
+    std::env::remove_var("JMUX_CODEX_REMOTE_ROOTS");
+    assert_eq!(get(&app, &token, BASE).await.1["workspaces"], json!([]));
     let link = home.join("link");
     std::fs::hard_link(&path, &link).unwrap();
     assert_eq!(get(&app, &token, BASE).await.0, 503);

@@ -21,6 +21,25 @@ pub(in crate::codex) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn for_folder(
+        client: &CodexTasks,
+        p: &catalog::Workspace,
+        cwd: &str,
+    ) -> Result<Self, AppError> {
+        if !folders::within(&p.cwd, cwd) {
+            return Err(denied());
+        }
+        Ok(Self {
+            id: p.id.clone(),
+            cwd: cwd.to_owned(),
+            home: client
+                .socket_path
+                .parent()
+                .and_then(|p| p.parent())
+                .ok_or_else(denied)?
+                .to_owned(),
+        })
+    }
     // 绑定视图与真正写入连接前复核最新桌面项目映射。
     pub(in crate::codex) fn verify(&self) -> Result<(), AppError> {
         if catalog::readable(&self.id)
@@ -64,6 +83,16 @@ type Slot = Arc<OnceCell<Arc<Runtime>>>;
 pub(in crate::codex) struct Registry(Mutex<HashMap<Key, Slot>>);
 
 impl Registry {
+    pub(super) fn register(
+        &self,
+        user: i64,
+        project: &str,
+        key: &str,
+        rt: Arc<Runtime>,
+    ) -> Result<(), AppError> {
+        let slot = self.slot((user, project.into(), key.into()), true)?;
+        slot.set(rt).map_err(|_| stale())
+    }
     fn slot(&self, key: Key, open: bool) -> Result<Slot, AppError> {
         let mut map = self.0.lock().unwrap();
         map.retain(|_, slot| {
@@ -89,27 +118,16 @@ async fn connect(
     p: &catalog::Workspace,
     key: &str,
 ) -> Result<Arc<Runtime>, AppError> {
-    let host = p.host.as_ref().ok_or_else(denied)?;
-    let mut connection = transport::connect(&host.hostname, host.port, &host.identity).await?;
+    let mut connection = p.connect().await?;
     let page = connection
-        .request("thread/list", super::list_params(&p.cwd))
+        .request("thread/list", super::list_params(&p.paths))
         .await?;
-    let id = rows(&page, &p.id, &p.cwd)?
+    let row = rows(&page, &p.id, &p.paths)?
         .into_iter()
         .find(|r| r.public["id"] == key)
-        .ok_or_else(denied)?
-        .id;
-    let scope = Scope {
-        id: p.id.clone(),
-        cwd: p.cwd.clone(),
-        home: client
-            .socket_path
-            .parent()
-            .and_then(|path| path.parent())
-            .ok_or_else(denied)?
-            .to_owned(),
-    };
-    Ok(connection.attach(id, user, scope))
+        .ok_or_else(denied)?;
+    let scope = Scope::for_folder(client, p, row.cwd)?;
+    Ok(connection.attach(row.id, user, scope))
 }
 
 async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {
@@ -254,7 +272,7 @@ async fn handle(
         return Err(denied());
     }
     let client = &state.codex;
-    let project = catalog::authorized(client)
+    let project = catalog::authorized(state)
         .await?
         .into_iter()
         .find(|p| p.id == ws && p.writable())

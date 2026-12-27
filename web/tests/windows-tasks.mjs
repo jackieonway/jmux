@@ -15,6 +15,12 @@ await run(async({browser,base,state})=>{
   const page=await browser.newPage({locale:"zh-CN",viewport:{width:390,height:844}});
   page.setDefaultTimeout(6000);
   const button=name=>page.getByRole("button",{name,exact:true});
+  const choose=async()=>{
+    await button("选择目录").click();
+    await button("D:\\").click();
+    await button(cwd).click();
+    await button("使用此目录").click();
+  };
   const task=button("创建 Codex 任务");
   const terminal=button("创建专用会话");
   const prompt=page.getByLabel("初始提示");
@@ -42,6 +48,7 @@ await run(async({browser,base,state})=>{
   // 显式空白任务不发送消息，也不建立独立终端。
   await page.goto(base+"/#/codex");
   await button("新建 Codex 任务").click();
+  await choose();
   await confirm(task);
   await live();
   assert.equal(posts.length,1);
@@ -54,6 +61,7 @@ await run(async({browser,base,state})=>{
   assert.equal(frames.filter(f=>f.type==="init").length,0);
 
   await page.goto(base+"/#/new");
+  await choose();
   await prompt.fill("/review");
   assert(await task.isDisabled());
   assert.equal(await page.getByRole("option",{name:"/review"}).count(),0);
@@ -95,6 +103,7 @@ await run(async({browser,base,state})=>{
   await page.goto(base+"/#/new");
   await page.reload();
   await button("新建独立 Codex 终端").click();
+  await choose();
   await prompt.fill("/goal 仅作 CLI 初始提示");
   await confirm(terminal);
   await page.locator(".terminal-pane").getByText(/已连接/).waitFor();

@@ -248,6 +248,30 @@ impl Roots {
         Some(Self(roots))
     }
 
+    fn with_drives(mut self, setting: Option<&str>) -> Option<Self> {
+        let Some(setting) = setting else {
+            return Some(self);
+        };
+        let all = setting.trim() == "*";
+        for drive in drives() {
+            if !all
+                && !setting
+                    .split(',')
+                    .any(|d| d.trim().eq_ignore_ascii_case(&drive[..2]))
+            {
+                continue;
+            }
+            let path = PathBuf::from(drive);
+            if self.0.iter().any(|r| r.path == path) {
+                continue;
+            }
+            if let Some(dir) = open(&path, "") {
+                self.0.push(Root { path, id: dir.id });
+            }
+        }
+        Some(self)
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -273,11 +297,21 @@ impl Roots {
         let mut data = page(&root.path, input, index, hidden, query)?;
         data["rootId"] = json!(root.id);
         data["roots"] = json!(self.0);
+        data["drives"] = json!(drives());
         Some(data)
     }
 }
 
 // 进程启动时记录根身份，不持有长期目录锁。每次浏览及启动均重新核对。
+fn drives() -> Vec<String> {
+    // SAFETY: 无输入指针。列出系统盘符，能否进入仍由固定盘与授权根校验决定。
+    let bits = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|i| bits & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .collect()
+}
+
 pub fn workspaces() -> Option<&'static Roots> {
     static ROOTS: std::sync::OnceLock<Option<Roots>> = std::sync::OnceLock::new();
     ROOTS
@@ -290,7 +324,8 @@ pub fn workspaces() -> Option<&'static Roots> {
                     Some(raw) => Some(raw.to_str()?),
                     None => None,
                 },
-            )
+            )?
+            .with_drives(std::env::var("JMUX_WORKSPACE_DRIVES").ok().as_deref())
         })
         .as_ref()
 }
@@ -405,7 +440,20 @@ mod tests {
             assert!(Roots::parse(home, Some(&invalid.to_string())).is_none());
         }
         let roots = Roots::parse(home, Some(&extra)).unwrap();
+        let drive = &home.unwrap()[..2];
+        let all = Roots::parse(home, None)
+            .unwrap()
+            .with_drives(Some(drive))
+            .unwrap();
+        let volume = all.0.iter().find(|r| r.path.parent().is_none()).unwrap();
+        assert!(all.select(Some(&volume.id)).is_some());
+        assert_eq!(roots.len(), 2);
         let first = roots.browse(None, "~", 0, false, "").unwrap();
+        assert!(first["drives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &format!("{drive}\\")));
         assert_eq!(first["home"], json!(a));
         assert_eq!(first["roots"].as_array().unwrap().len(), 2);
         assert_ne!(first["rootId"], first["roots"][1]["id"]);

@@ -101,6 +101,9 @@ fn task_route(path: &str) -> bool {
         path,
         "/api/jmux/codex-tasks"
             | "/api/jmux/codex-remote"
+            | "/api/jmux/codex-remote/{workspace}/directories"
+            | "/api/jmux/codex-remote/{workspace}/models"
+            | "/api/jmux/codex-remote/{workspace}/start"
             | "/api/jmux/codex-remote/summary/{workspace}"
             | "/api/jmux/codex-remote/{workspace}"
             | "/api/jmux/codex-remote/{workspace}/{thread}"
@@ -208,7 +211,9 @@ fn required(path: &str) -> Option<Capability> {
     {
         return Some(Terminal);
     }
-    if path == "/codex-remote/{workspace}/{thread}/control" {
+    if path == "/codex-remote/{workspace}/{thread}/control"
+        || path == "/codex-remote/{workspace}/start"
+    {
         return Some(Task);
     }
     if path.starts_with("/codex-tasks/") {

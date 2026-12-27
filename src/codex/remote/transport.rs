@@ -28,6 +28,8 @@ const PROXY: &str = "if command -v codex >/dev/null 2>&1; then exec codex app-se
 type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
 pub(super) struct Connection {
     socket: Socket,
+    pub platform: String,
+    pub home: Option<String>,
     next_id: i64,
     // 超时、握手失败和调用方取消都会释放管道并终止本次 ssh.exe。
     _ssh: Child,
@@ -47,17 +49,22 @@ fn system_directory() -> Result<PathBuf, AppError> {
     Ok(PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
-fn ssh_command(hostname: &str, port: u16, identity: &Path) -> Result<Command, AppError> {
+fn ssh_command(
+    hostname: &str,
+    port: u16,
+    identity: &Path,
+    windows: bool,
+) -> Result<Command, AppError> {
     let system = system_directory()?;
-    let windows = system.parent().ok_or_else(offline)?;
+    let system_root = system.parent().ok_or_else(offline)?;
     if !system.is_absolute() || !identity.is_absolute() || port == 0 {
         return Err(offline());
     }
     let mut cmd = Command::new(system.join("OpenSSH").join("ssh.exe"));
     cmd.current_dir(&system)
         .env_clear()
-        .env("SystemRoot", windows)
-        .env("WINDIR", windows)
+        .env("SystemRoot", system_root)
+        .env("WINDIR", system_root)
         .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -88,7 +95,15 @@ fn ssh_command(hostname: &str, port: u16, identity: &Path) -> Result<Command, Ap
         .arg(identity)
         .arg("-p")
         .arg(port.to_string())
-        .args(["--", hostname, PROXY]);
+        .args([
+            "--",
+            hostname,
+            if windows {
+                "codex app-server proxy"
+            } else {
+                PROXY
+            },
+        ]);
     Ok(cmd)
 }
 
@@ -111,6 +126,7 @@ pub(super) async fn connect(
     hostname: &str,
     port: u16,
     identity: &Path,
+    windows: bool,
 ) -> Result<Connection, AppError> {
     #[cfg(test)]
     if hostname == "user@fixture.invalid" {
@@ -142,7 +158,11 @@ pub(super) async fn connect(
     if !crate::workspace::windows::quota_file(&pin, identity) {
         return Err(offline());
     }
-    handshake(ssh_command(hostname, port, identity)?).await
+    let conn = handshake(ssh_command(hostname, port, identity, windows)?).await?;
+    if conn.platform != if windows { "windows" } else { "linux" } {
+        return Err(offline());
+    }
+    Ok(conn)
 }
 
 async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
@@ -162,7 +182,12 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
         "params":{"capabilities":{"experimentalApi":true},"clientInfo":{"name":"jmux","title":"JMux","version":RUNNING_VERSION}}}),
     )
     .await?;
-    crate::codex::read_response(&mut socket, 1).await?;
+    let hello = crate::codex::read_response(&mut socket, 1).await?;
+    let platform = hello["platformOs"].as_str().unwrap_or_default().to_owned();
+    let home = hello["codexHome"]
+        .as_str()
+        .and_then(|path| path.strip_suffix("/.codex"))
+        .map(str::to_owned);
     send(
         &mut socket,
         json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -170,16 +195,33 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
     .await?;
     Ok(Connection {
         socket,
+        platform,
+        home,
         next_id: 2,
         _ssh: ssh,
     })
 }
 
 fn allowed(method: &str) -> bool {
-    matches!(method, "thread/list" | "thread/turns/list")
+    matches!(
+        method,
+        "thread/list" | "thread/turns/list" | "fs/readDirectory" | "fs/getMetadata" | "model/list"
+    )
 }
 
 impl Connection {
+    pub(super) async fn create(
+        &mut self,
+        params: Value,
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Value, AppError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":"thread/start","params":params});
+        verify()?;
+        send(&mut self.socket, frame).await?;
+        crate::codex::read_response(&mut self.socket, id).await
+    }
     pub(super) fn attach(
         self,
         id: &str,
@@ -235,7 +277,7 @@ mod tests {
             assert!(!allowed(method));
         }
         let identity = Path::new(r"C:\fixture user\key");
-        let command = ssh_command("fixture@host", 2222, identity).unwrap();
+        let command = ssh_command("fixture@host", 2222, identity, false).unwrap();
         let cmd = command.as_std();
         assert_eq!(
             Path::new(cmd.get_program()),

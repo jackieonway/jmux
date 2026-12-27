@@ -141,6 +141,10 @@ await run(
         await p.locator(".providers button").first().click();
       await p.getByLabel("名称", { exact: true }).fill("demo");
       const prompt = p.locator(".initial-prompt textarea");
+      await button(p, "选择目录").click();
+      await button(p, "D:\\").click();
+      await button(p, cwd).click();
+      await button(p, "使用此目录").click();
       await choose(prompt, "甲");
       assert.equal(
         await p.locator(".reference-tags span").getAttribute("title"),

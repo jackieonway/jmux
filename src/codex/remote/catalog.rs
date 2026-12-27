@@ -9,6 +9,7 @@ use std::{
 const ENV: &str = "JMUX_CODEX_REMOTE_WORKSPACES";
 const LIMIT: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Host {
     pub hostname: String,
     pub port: u16,
@@ -22,9 +23,17 @@ pub(super) struct Workspace {
     label: String,
     alias: String,
     pub host_key: String,
+    pub paths: Vec<String>,
 }
 
 impl Workspace {
+    pub fn windows(&self) -> bool {
+        !self.cwd.starts_with('/')
+    }
+    pub async fn connect(&self) -> Result<transport::Connection, AppError> {
+        let h = self.host.as_ref().ok_or_else(denied)?;
+        transport::connect(&h.hostname, h.port, &h.identity, self.windows()).await
+    }
     pub fn writable(&self) -> bool {
         self.host.is_some()
             && crate::capabilities::Capability::Task.enabled()
@@ -32,7 +41,8 @@ impl Workspace {
                 .is_ok_and(|raw| allowlist(&raw).is_some_and(|ids| ids.contains(self.id.as_str())))
     }
     pub fn public(&self) -> Value {
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"label":self.label,"available":self.host.is_some(),"writable":self.writable()})
+        let writable = self.writable();
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"platform":if self.windows(){"windows"}else{"linux"},"path":writable.then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"writable":writable})
     }
 }
 
@@ -117,14 +127,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
             .filter_map(|p| {
                 let id = name(p, "hostId")?;
                 let cwd = p["remotePath"].as_str()?;
-                if !cwd.starts_with('/')
-                    || cwd.len() > 4096
-                    || cwd.chars().any(char::is_control)
-                    || cwd[1..]
-                        .split('/')
-                        .any(|part| matches!(part, "" | "." | ".."))
-                    || !seen.insert((id, cwd))
-                {
+                if !folders::valid_path(cwd) || !seen.insert((id, cwd)) {
                     return None;
                 }
                 let mut matches = hosts.iter().filter(|h| h["hostId"] == id);
@@ -135,7 +138,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                 let target = host
                     .as_ref()
                     .map(|h| json!([h.hostname, h.port, h.identity]));
-                let label = name(p, "label").unwrap_or(cwd.rsplit('/').next()?);
+                let label = name(p, "label").unwrap_or(cwd.rsplit(['/', '\\']).next()?);
                 #[cfg(test)]
                 let test_workspace = std::env::var("JMUX_WORKSPACE_HOME").ok().filter(|_| {
                     cwd == "/fixture" && std::env::var_os("JMUX_REMOTE_TEST_PROXY").is_some()
@@ -147,6 +150,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     alias: host_label(hosts, id),
                     host_key: digest(json!(["host", id, target])),
                     cwd: cwd.into(),
+                    paths: vec![cwd.into()],
                     label: label.chars().take(120).collect(),
                     host,
                 })
@@ -192,6 +196,42 @@ fn sqlite_projects(home: &Path, path: &Path) -> Option<Vec<Workspace>> {
 }
 
 pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
+    let mut found = desktop(home)?;
+    // 额外根必须由主机指定来源，再按独立标识授权。桌面已有授权不向上扩展。
+    if let Ok(raw) = std::env::var("JMUX_CODEX_REMOTE_ROOTS") {
+        let roots: Vec<Value> = serde_json::from_str(&raw).ok()?;
+        for entry in roots {
+            let path = entry["path"].as_str()?;
+            let Some(source) = found
+                .iter()
+                .find(|p| entry["workspaceId"] == p.id && p.host.is_some())
+            else {
+                continue;
+            };
+            if !folders::valid_path(path) || source.windows() == path.starts_with('/') {
+                return None;
+            }
+            if found
+                .iter()
+                .any(|p| p.host_key == source.host_key && p.cwd == path)
+            {
+                continue;
+            }
+            found.push(Workspace {
+                id: digest(json!(["extra", source.id, path])),
+                cwd: path.into(),
+                paths: vec![path.into()],
+                host: source.host.clone(),
+                label: path.into(),
+                alias: source.alias.clone(),
+                host_key: source.host_key.clone(),
+            });
+        }
+    }
+    Some(found)
+}
+
+fn desktop(home: &Path) -> Option<Vec<Workspace>> {
     let sqlite = home.join(".codex-global-state.sqlite");
     if sqlite.try_exists().ok()? {
         return sqlite_projects(home, &sqlite);
@@ -222,10 +262,10 @@ pub(crate) fn enabled() -> bool {
     std::env::var(ENV).is_ok_and(|s| allowlist(&s).is_some())
 }
 
-pub(super) async fn authorized(
-    client: &super::super::CodexTasks,
-) -> Result<Vec<Workspace>, AppError> {
-    let home = client
+pub(super) async fn authorized(state: &Arc<AppState>) -> Result<Vec<Workspace>, AppError> {
+    let state = state.clone();
+    let home = state
+        .codex
         .socket_path
         .parent()
         .and_then(Path::parent)
@@ -237,6 +277,17 @@ pub(super) async fn authorized(
         let mut list = load(&home)
             .ok_or_else(|| AppError::new(503, "CODEX_REMOTE_CONFIG", "无法读取桌面远程项目。"))?;
         list.retain(|p| ids.contains(p.id.as_str()));
+        for p in &mut list {
+            let extra = state
+                .db
+                .config_values_with_prefix(&format!("remote-dir:{}:", p.id))
+                .map_err(|_| denied())?;
+            p.paths.extend(
+                extra
+                    .into_iter()
+                    .filter(|path| folders::within(&p.cwd, path)),
+            );
+        }
         Ok(list)
     })
     .await

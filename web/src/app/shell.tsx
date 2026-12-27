@@ -5,6 +5,7 @@ import { NewSession } from "../screens/New";
 import { DedicatedSession, type ClaudeDraft } from "../screens/DedicatedSession";
 import { Session } from "../screens/Session";
 import { Conversation, type Draft } from "../screens/Conversation";
+import { CreatedRemote } from "../screens/RemoteProjects";
 import { Projects } from "../screens/Projects";
 import { Terminals } from "../screens/Terminals";
 import { TerminalChoices } from "../features/TerminalChoices";
@@ -48,6 +49,7 @@ export function Shell({ server }: { server: Server }) {
   };
   const { taskRead, mirrorRead, claudeHistory, quota } = server.capabilities;
   const supported = (tab: string) => {
+    if (tab === "codex-remote") return server.capabilities.remoteCodex === true;
     if (tab === "codex-task") return taskRead;
     if (tab === "terminal" || tab === "session") return mirrorRead;
     return true;
@@ -159,6 +161,8 @@ export function Shell({ server }: { server: Server }) {
           back={back}
           terminal={route.name === "terminal"}
         />
+      ) : route.name === "codex-remote" && route.thread ? (
+        <CreatedRemote key={server.bootId+route.id+route.thread} server={server} t={t} ws={route.id} id={route.thread} back={()=>go("codex",true)} />
       ) : route.name === "codex-task" ? (
         <Conversation
           drafts={drafts}

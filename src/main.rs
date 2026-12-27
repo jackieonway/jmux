@@ -381,6 +381,18 @@ fn build_router(state: Arc<AppState>) -> Router {
     let jmux_api = jmux_api
         .route("/codex-remote", get(codex::remote::workspaces))
         .route(
+            "/codex-remote/{workspace}/directories",
+            get(codex::remote::directories),
+        )
+        .route(
+            "/codex-remote/{workspace}/models",
+            get(codex::remote::models),
+        )
+        .route(
+            "/codex-remote/{workspace}/start",
+            post(codex::remote::start).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
             "/codex-remote/summary/{workspace}",
             get(codex::remote::summary),
         )

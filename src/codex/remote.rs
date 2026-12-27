@@ -1,7 +1,9 @@
 //! Windows 桌面远程项目。浏览和控制分开授权，不复用本地任务与终端标识。
 mod control;
+mod folders;
 pub(crate) use control::control;
 pub(super) use control::{Registry, Scope};
+pub(crate) use folders::{directories, models, start};
 mod catalog;
 #[cfg(test)]
 mod live_test;
@@ -74,7 +76,7 @@ async fn serve(
         return AppError::new(429, "CODEX_REMOTE_BUSY", "请稍后重试。").into_response();
     };
     let fetch = async {
-        let list = catalog::authorized(&state.codex).await?;
+        let list = catalog::authorized(&state).await?;
         let Some(ws) = workspace else {
             return Ok(
                 json!({"workspaces":list.iter().map(catalog::Workspace::public).collect::<Vec<_>>() }),
@@ -86,7 +88,7 @@ async fn serve(
         }
         let data = query(project, thread.as_deref()).await?;
         // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
-        if !catalog::authorized(&state.codex)
+        if !catalog::authorized(&state)
             .await?
             .iter()
             .any(|p| p.id == ws)
@@ -109,6 +111,16 @@ async fn serve(
 struct Row<'a> {
     id: &'a str,
     public: Value,
+    cwd: &'a str,
+}
+
+// 从盘根或 / 进入已有项目后，同一目录也会登记在根下。统计优先归到桌面项目。
+fn summary_paths(paths: &mut [Vec<String>]) {
+    let mut seen: HashSet<String> = paths.iter().filter_map(|v| v.first().cloned()).collect();
+    for group in paths {
+        let mut first = true;
+        group.retain(|path| std::mem::take(&mut first) || seen.insert(path.clone()));
+    }
 }
 
 // 单台主机一次握手，按精确 cwd 分组，防止跨项目串入同名会话。
@@ -129,25 +141,26 @@ pub(crate) async fn summary(
         return super::runtime::busy().into_response();
     };
     let fetch = async {
-        let list = catalog::authorized(&state.codex).await?;
+        let list = catalog::authorized(&state).await?;
         let first = list.iter().find(|p| p.id == ws).ok_or_else(denied)?;
-        let host = first.host.as_ref().ok_or_else(denied)?;
+        let mut client = first.connect().await?;
+
         let projects: Vec<_> = list
             .iter()
             .filter(|p| p.host_key == first.host_key)
             .collect();
-        let mut client = transport::connect(&host.hostname, host.port, &host.identity).await?;
-        let mut params = list_params(&first.cwd);
-        params["cwd"] = json!(projects.iter().map(|p| &p.cwd).collect::<Vec<_>>());
+        let mut group_paths: Vec<_> = projects.iter().map(|p| p.paths.clone()).collect();
+        summary_paths(&mut group_paths);
+        let mut params = list_params(&group_paths.concat());
         let mut groups = vec![Vec::new(); projects.len()];
         let mut more = false;
         for _ in 0..32 {
             let page = client.request("thread/list", params.clone()).await?;
-            for (p, entries) in projects.iter().zip(&mut groups) {
+            for ((p, paths), entries) in projects.iter().zip(&group_paths).zip(&mut groups) {
                 if entries.len() > 100 {
                     continue;
                 }
-                entries.extend(rows(&page, &p.id, &p.cwd)?.into_iter().map(|r| r.public));
+                entries.extend(rows(&page, &p.id, paths)?.into_iter().map(|r| r.public));
             }
             more = page["nextCursor"].is_string();
             if !more || groups.iter().all(|g| g.len() > 100) {
@@ -158,7 +171,7 @@ pub(crate) async fn summary(
             }
             params["cursor"] = page["nextCursor"].clone();
         }
-        let allowed = catalog::authorized(&state.codex).await?;
+        let allowed = catalog::authorized(&state).await?;
         let mut result = Vec::new();
         for (project, mut threads) in projects.iter().zip(groups) {
             if !allowed.iter().any(|p| p.id == project.id) {
@@ -197,13 +210,14 @@ fn remote_status(status: &Value) -> &'static str {
     }
 }
 
-fn rows<'a>(page: &'a Value, workspace: &str, cwd: &str) -> Result<Vec<Row<'a>>, AppError> {
+fn rows<'a>(page: &'a Value, workspace: &str, paths: &[String]) -> Result<Vec<Row<'a>>, AppError> {
     let mut seen = HashSet::new();
     let data = page["data"].as_array().ok_or_else(invalid)?;
     let project = |t: &'a Value| {
         let id = t["id"].as_str()?;
         super::validate_thread_id(id).ok()?;
-        if t["cwd"] != cwd || !seen.insert(id) {
+        let cwd = t["cwd"].as_str()?;
+        if !paths.iter().any(|allowed| allowed == cwd) || !seen.insert(id) {
             return None;
         }
         let title = t["name"]
@@ -220,21 +234,20 @@ fn rows<'a>(page: &'a Value, workspace: &str, cwd: &str) -> Result<Vec<Row<'a>>,
             "status":remote_status(&t["status"]),
             "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
         });
-        Some(Row { id, public })
+        Some(Row { id, public, cwd })
     };
     Ok(data.iter().take(100).filter_map(project).collect())
 }
 
-fn list_params(cwd: &str) -> Value {
+fn list_params(cwd: &[String]) -> Value {
     json!({"cwd":cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"})
 }
 
 async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Value, AppError> {
-    let host = project.host.as_ref().ok_or_else(denied)?;
-    let mut client = transport::connect(&host.hostname, host.port, &host.identity).await?;
-    let params = list_params(&project.cwd);
+    let mut client = project.connect().await?;
+    let params = list_params(&project.paths);
     let page = client.request("thread/list", params.clone()).await?;
-    let entries = rows(&page, &project.id, &project.cwd)?;
+    let entries = rows(&page, &project.id, &project.paths)?;
     let Some(key) = thread else {
         return Ok(
             json!({"threads":entries.into_iter().map(|e|e.public).collect::<Vec<_>>(),"hasMore":page["nextCursor"].is_string()}),
@@ -253,7 +266,7 @@ async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Val
         )
         .await?;
     let after = client.request("thread/list", params).await?;
-    if !rows(&after, &project.id, &project.cwd)?
+    if !rows(&after, &project.id, &project.paths)?
         .iter()
         .any(|r| r.id == id)
     {
@@ -316,19 +329,30 @@ fn messages(page: &Value) -> Result<Value, AppError> {
 mod tests {
     use super::*;
     #[test]
+    fn overlapping_roots_count_each_directory_once() {
+        let mut paths = [
+            vec!["/".into(), "/work".into(), "/work/app".into()],
+            vec!["/work".into(), "/work/app".into()],
+        ];
+        summary_paths(&mut paths);
+        assert_eq!(paths[0], ["/", "/work/app"]);
+        assert_eq!(paths[1], ["/work"]);
+    }
+
+    #[test]
     fn remote_projection_is_workspace_scoped() {
         let id = uuid::Uuid::new_v4().to_string();
         let page = json!({"data":[{"cwd":"/repo/other","id":id,"preview":"private"},
             {"cwd":"/repo","id":id,"name":"A","status":{"type":"active","activeFlags":["waitingOnApproval"]},"other":"private"},
             {"cwd":"/repo","id":id},{"cwd":"/repo","id":"invalid"}]});
         assert_eq!(remote_status(&json!({"type":"notLoaded"})), "notLoaded");
-        let a = rows(&page, "a", "/repo").unwrap();
+        let a = rows(&page, "a", &["/repo".into()]).unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].public["status"], "waiting");
         assert!(!a[0].public.to_string().contains("private"));
         assert_ne!(
             a[0].public["id"],
-            rows(&page, "b", "/repo").unwrap()[0].public["id"]
+            rows(&page, "b", &["/repo".into()]).unwrap()[0].public["id"]
         );
         assert!(super::super::validate_thread_id(a[0].public["id"].as_str().unwrap()).is_err());
         let page = json!({"data":[{"items":[{"type":"agentMessage","text":"2"}]},{"items":[
