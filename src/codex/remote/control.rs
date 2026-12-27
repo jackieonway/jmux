@@ -103,7 +103,10 @@ impl Scope {
         {
             return Err(stale());
         }
-        let mut t = t;
+        Ok(self.with_options(t))
+    }
+
+    pub(in crate::codex) fn with_options(&self, mut t: Value) -> Value {
         let (model, effort) = self.options.lock().unwrap().clone();
         if t["model"].is_null() {
             t["model"] = model;
@@ -114,7 +117,7 @@ impl Scope {
         if t["historyMode"].is_null() {
             t["historyMode"] = json!("legacy");
         }
-        Ok(t)
+        t
     }
 }
 
@@ -160,6 +163,15 @@ async fn connect(
     key: &str,
 ) -> Result<Arc<Runtime>, AppError> {
     let mut connection = p.connect().await?;
+    if let Some(binding) = client.agents.lookup(user, key) {
+        if digest(json!(["thread", p.id, binding.id])) != key || !p.paths.contains(&binding.cwd) {
+            return Err(denied());
+        }
+        let scope = Scope::for_folder(client, p, &binding.cwd)?;
+        let next = connection.attach(&binding.id, user, scope);
+        binding.bind(&next)?;
+        return Ok(next);
+    }
     let page = connection
         .request("thread/list", super::list_params(&p.paths))
         .await?;

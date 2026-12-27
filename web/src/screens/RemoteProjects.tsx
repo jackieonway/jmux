@@ -244,6 +244,7 @@ export function ProjectName({ name, host, t }: { name: string; host?: string; t:
 }
 
 type ConversationProps = {
+  fromAgent?: boolean;
   drafts: Map<string, Draft>;
   menu: Overlay;
   go: (path: string, replace?: boolean) => void;
@@ -277,6 +278,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
     return <DownloadEnabled.Provider value={false}>
       <Conversation key={detail} id={thread.id} server={server} t={t} back={back} {...controls}
         remote={{workspace:workspace.id, platform:workspace.platform, label:workspace.label, host:workspace.host,
+          fromAgent:controls.fromAgent,
           scope:<ProjectName name={workspace.label} host={workspace.host} t={t}/>}} />
     </DownloadEnabled.Provider>;
   }

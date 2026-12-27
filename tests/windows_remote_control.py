@@ -7,7 +7,7 @@ import subprocess
 import windows_control
 
 CASE = "codex::remote::live_test::write_contract"
-MODES = ("steer", "questions", "approval", "stored")
+MODES = ("steer", "questions", "approval", "stored", "agent")
 
 
 if __name__ == "__main__":

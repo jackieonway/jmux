@@ -9,7 +9,7 @@ use std::collections::HashSet;
 #[path = "windows_activity.rs"]
 mod activity;
 
-fn scope(cursor: Option<&str>) -> Value {
+pub(super) fn scope(cursor: Option<&str>) -> Value {
     json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
 }
@@ -154,6 +154,9 @@ pub(super) fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError
 }
 impl Runtime {
     pub async fn current(&self) -> Result<Value, AppError> {
+        if let Some(agent) = self.agent.get() {
+            return agent.current(self).await;
+        }
         #[cfg(windows)]
         if let Some(scope) = &self.remote {
             return scope.current(self).await;
@@ -477,6 +480,11 @@ impl CodexTasks {
             Some(view) => self.registry.bound(session, id, view)?,
             None => self.registry.open(&self.socket_path, session, id).await?,
         };
+        if existing.is_none() {
+            if let Some(binding) = self.agents.lookup(session.user.id, id) {
+                binding.bind(&rt)?;
+            }
+        }
         // 在读取状态之前记录基准，避免轮次在读取中结束却把旧状态标为最新。
         let revisions = || {
             let s = rt.snapshot.lock().unwrap();
@@ -674,6 +682,7 @@ async fn saved_history_never_resumes() {
     });
     let tasks = CodexTasks {
         registry: Default::default(),
+        agents: Default::default(),
         socket_path: socket_path.clone(),
     };
     let session = Session {

@@ -164,7 +164,8 @@ export function Shell({ server }: { server: Server }) {
         />
       ) : route.name === "codex-remote" && route.thread ? (
         <CreatedRemote key={JSON.stringify([server.bootId,route.id,route.thread])}
-          server={server} t={t} ws={route.id} id={route.thread} back={()=>go("codex",true)}
+          server={server} t={t} ws={route.id} id={route.thread} fromAgent={route.fromAgent}
+          back={route.fromAgent ? back : () => go("codex", true)}
           menu={{ open: panel, back, panel: route.panel }} drafts={remoteDrafts} go={go} />
       ) : route.name === "codex-task" ? (
         <Conversation

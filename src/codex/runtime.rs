@@ -90,6 +90,7 @@ pub struct Runtime {
     pub(super) remote: Option<remote::Scope>,
     #[cfg(windows)]
     pub(super) created: std::sync::OnceLock<Arc<Created>>,
+    pub(super) agent: std::sync::OnceLock<agent::Binding>,
     pub thread: String,
     pub events: tokio::sync::broadcast::Sender<Value>,
     pub subscribed: OnceCell<()>,
@@ -629,6 +630,7 @@ impl Runtime {
             remote,
             #[cfg(windows)]
             created: Default::default(),
+            agent: Default::default(),
             thread: id.to_owned(),
             events: tokio::sync::broadcast::channel(64).0,
             tx,
@@ -987,7 +989,16 @@ mod isolation {
         assert!(Subscription::open(&state, b.clone(), &request(&view_a)).is_err());
         assert!(Subscription::open(&state, a.clone(), &request(&view_b)).is_err());
         let (mut sub_a, _) = Subscription::open(&state, a.clone(), &request(&view_a)).unwrap();
-        let (mut sub_b, _) = Subscription::open(&state, b.clone(), &request(&view_b)).unwrap();
+        let second_view = Subscription::open(&state, b.clone(), &request(&view_b));
+        #[cfg(not(windows))]
+        let (mut sub_b, _) = second_view.unwrap();
+        // Windows 只允许首位用户订阅。另一个用户连自己的视图也应被拒绝，
+        // 仍通过独立事件流核对相同线程标识不会串消息。
+        #[cfg(windows)]
+        let mut other_events = {
+            assert!(second_view.is_err());
+            second.events.subscribe()
+        };
         let delta = |thread: &str, text: &str| {
             Message::text(json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"delta":text}}).to_string())
         };
@@ -997,7 +1008,11 @@ mod isolation {
         peer_a.send(delta(&id, "first")).await.unwrap();
         peer_b.send(delta(&id, "second")).await.unwrap();
         let (fa, fb) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(sub_a.next(), sub_b.next())
+            #[cfg(not(windows))]
+            let next_b = sub_b.next();
+            #[cfg(windows)]
+            let next_b = async { other_events.recv().await.unwrap() };
+            tokio::join!(sub_a.next(), next_b)
         })
         .await
         .unwrap();
@@ -1016,7 +1031,9 @@ mod isolation {
         );
         first.release(&view_a);
         assert!(!sub_a.valid());
+        #[cfg(not(windows))]
         assert!(sub_b.valid());
+        assert!(second.verify(&b, &view_b).is_ok());
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }

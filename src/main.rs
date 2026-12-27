@@ -308,6 +308,10 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(routes::codex_tasks::task_history),
         )
         .route(
+            "/codex-tasks/{id}/agent",
+            get(routes::codex_tasks::task_agent),
+        )
+        .route(
             "/codex-tasks/{id}/skills",
             get(routes::codex_tasks::task_skills),
         )

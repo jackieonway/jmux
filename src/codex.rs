@@ -30,6 +30,7 @@ async fn connect_control(path: &std::path::Path) -> Result<ControlStream, AppErr
 }
 
 pub mod actions;
+mod agent;
 pub mod events;
 mod history;
 mod images;
@@ -42,6 +43,7 @@ use crate::auth::Session;
 
 pub struct CodexTasks {
     pub registry: runtime::Registry,
+    agents: agent::Links,
     #[cfg(windows)]
     remote: remote::Registry,
     pub(crate) socket_path: PathBuf,
@@ -64,6 +66,7 @@ impl CodexTasks {
             .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
         Self {
             registry: Default::default(),
+            agents: Default::default(),
             #[cfg(windows)]
             remote: Default::default(),
             socket_path: home

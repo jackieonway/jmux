@@ -113,6 +113,7 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/catalog"
             | "/api/jmux/codex-tasks/{id}"
             | "/api/jmux/codex-tasks/{id}/history"
+            | "/api/jmux/codex-tasks/{id}/agent"
             | "/api/jmux/codex-tasks/{id}/files"
             | "/api/jmux/codex-tasks/{id}/file"
             | "/api/jmux/codex-tasks/{id}/item-image"

@@ -1,8 +1,10 @@
 import {HtmlPreview,PdfPreview} from "./RichPreview";
 import {FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import {
+  createContext,
   Fragment,
   isValidElement,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -31,6 +33,13 @@ export type Turn = {
   truncated?: boolean;
 };
 type ImageRef = { index: number; kind?: string };
+type Agent = { id: string; name: string; status?: string };
+const AgentContext = createContext<{
+  open: (child: string) => void;
+  busy: boolean;
+  failed?: string;
+} | null>(null);
+const agentId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export type Entry = {
   key: string;
   body: string;
@@ -41,7 +50,7 @@ export type Entry = {
   error?: boolean;
   pictures?: string[];
   truncated?: boolean;
-  agents?: {id: string; name: string; status?: string}[];
+  agents?: Agent[];
 };
 function clip(s: string) {
   return s.length > 256 ? s.slice(0, 256) + "…" : s;
@@ -150,7 +159,9 @@ export function taskRows(rows: Message[], base: string): Entry[] {
         key,
         user: m.type === "userMessage",
         tool: tool ? (m.type === "fileChange" ? "文件变更" : m.type === "collabAgentToolCall" || m.type === "subAgentActivity" ? "子智能体" : clip(m.name || m.type)) : undefined,
-        agents: [...new Set([...(m.receiverThreadIds || []), ...(m.agentThreadId ? [m.agentThreadId] : [])])].filter(id => /^[0-9a-f-]{36}$/i.test(id)).map(id => ({ id, name: m.agentPath || id, status: m.agentsStates?.[id]?.status })),
+        agents: [...new Set([...(Array.isArray(m.receiverThreadIds) ? m.receiverThreadIds : []), m.agentThreadId])]
+          .filter((id): id is string => typeof id === "string" && agentId.test(id))
+          .map(id => ({ id, name: m.agentPath || id, status: m.agentsStates?.[id]?.status })),
         body: tool
           ? (m.type === "fileChange" ? (m.changes || []).map(c => `${c.path} · ${typeof c.kind === "string" ? c.kind : JSON.stringify(c.kind)}\n${c.diff || ""}`).join("\n\n") : m.type === "collabAgentToolCall" ? (m.agentTool || "") : m.type === "subAgentActivity" ? (m.agentKind || "") : "")
           : (m.type === "userMessage" ? displayUserText : displayReply)(m.text ?? m.content?.map((p) => p.text).filter(Boolean).join("\n") ?? ""),
@@ -372,6 +383,7 @@ function Body({
   cwd?: string;
 }) {
   const [copied, note] = useState<boolean>();
+  const agents = useContext(AgentContext);
   const row = block.rows[0];
   if (row.command) return (
     <article data-entry={block.key} className="activity">
@@ -402,9 +414,16 @@ function Body({
         <details>
           <summary><span>{row.tool}</span></summary>
           {row.body && <pre className="tool-output">{row.body}</pre>}
-          {row.agents?.map(agent => remote
-            ? <span className="agent-link" key={agent.id}>{agent.name}{agent.status ? ` · ${agent.status}` : ""}</span>
-            : <a className="agent-link" key={agent.id} href={"/#/codex-task/" + encodeURIComponent(agent.id)}>{agent.name}{agent.status ? ` · ${agent.status}` : ""} →</a>)}
+          {row.agents?.map(agent => {
+            const name = agent.name + (agent.status ? " · " + agent.status : "");
+            return agents ? <Fragment key={agent.id}>
+              <button type="button" className="agent-link" disabled={agents.busy}
+                onClick={() => agents.open(agent.id)}>{name} <Icon name="next" size={15} /></button>
+              {agents.failed === agent.id && <small role="alert">
+                {t("无法打开子会话，请点击重试。", "Could not open the subagent. Tap to retry.")}
+              </small>}
+            </Fragment> : <span key={agent.id} className="agent-name">{name}</span>;
+          })}
           {pictures}
         </details>
       ) : (
@@ -641,6 +660,7 @@ type HistoryProps = Pick<View, "remote"> & {
   t: Translate;
   cwd?: string;
   readPage?: (cursor: string, signal: AbortSignal) => Promise<HistoryPage>;
+  openAgent?: (id: string) => void;
 };
 const keyOf = (m: Message) => JSON.stringify([m.turnId, m.id]);
 
@@ -705,9 +725,52 @@ function RemoteHistory({ remote, fileRead, messages, attachment, id, next, t, cw
 }
 
 export function TaskHistory(props: HistoryProps) {
-  return props.remote || props.readPage
-    ? <RemoteHistory key={props.remote?.base ?? props.id} {...props}/>
-    : <LocalHistory {...props}/>;
+  const base = taskBase(props);
+  const enabled = !!props.openAgent && !!props.attachment && !props.readPage;
+  const request = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, fail] = useState<string>();
+  useEffect(() => {
+    setBusy(false);
+    fail(undefined);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [base, props.attachment, enabled]);
+
+  // 只接受当前父视图确认的目标。远端子会话使用服务端映射的键，不把 UUID 当作本机线程打开。
+  async function open(child: string) {
+    if (!enabled || !props.openAgent || request.current || document.hidden) return;
+    const source = location.hash;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    fail(undefined);
+    try {
+      const result = await read<{ id: string }>(
+        base + "/agent?" + new URLSearchParams({ child }),
+        AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
+        { "X-JMux-View": props.attachment },
+      );
+      if (controller.signal.aborted || document.hidden || location.hash !== source) return;
+      if (typeof result.id !== "string" || result.id === props.id ||
+          (props.remote ? !/^[a-f0-9]{64}$/.test(result.id) : result.id !== child)) throw Error();
+      props.openAgent(result.id);
+    } catch {
+      if (!controller.signal.aborted) fail(child);
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
+  return <AgentContext.Provider value={enabled ? { open, busy, failed } : null}>
+    {props.remote || props.readPage
+      ? <RemoteHistory key={props.remote?.base ?? props.id} {...props}/>
+      : <LocalHistory {...props}/>}
+  </AgentContext.Provider>;
 }
 
 function LocalHistory({

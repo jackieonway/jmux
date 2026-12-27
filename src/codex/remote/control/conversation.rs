@@ -12,11 +12,11 @@ pub(crate) async fn resource(
     raw: Bytes,
 ) -> Response {
     let body = match (method, resource.as_str()) {
-        (Method::GET, "models" | "skills" | "goal" | "history" | "item-image") => {
+        (Method::GET, "models" | "skills" | "goal" | "history" | "agent" | "item-image") => {
             let mut body =
                 json!({"attachment":headers.get("x-jmux-view").and_then(|s|s.to_str().ok())});
             for (k, v) in query_params(&uri) {
-                if matches!(k.as_str(), "cursor" | "item" | "index" | "kind") {
+                if matches!(k.as_str(), "cursor" | "child" | "item" | "index" | "kind") {
                     body[k] = json!(v);
                 }
             }
@@ -83,6 +83,17 @@ async fn run(
         let response = match kind {
             "models" | "skills" => Json(rt.options(kind).await?).into_response(),
             "goal" => Json(public_goal(rt.goal().await?, &key)).into_response(),
+            "agent" => {
+                let child = body["child"].as_str().ok_or_else(bad_request)?;
+                let binding = crate::codex::agent::Binding::child(rt, child).await?;
+                verify()?;
+                let child_key = digest(json!(["thread", ws, child]));
+                state
+                    .codex
+                    .agents
+                    .remember(session.user.id, &child_key, binding);
+                Json(json!({"id":child_key})).into_response()
+            }
             "history" => {
                 let cursor = body["cursor"]
                     .as_str()

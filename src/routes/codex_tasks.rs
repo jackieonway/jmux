@@ -331,6 +331,32 @@ pub async fn task_history(
     }
 }
 
+pub async fn task_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = require_thread_id(&id) {
+        return err.into_response();
+    }
+    let params = query_params(&uri);
+    let Some(child) = params.get("child") else {
+        return bare_bad_request();
+    };
+    let Some(view) = headers.get("x-jmux-view").and_then(|v| v.to_str().ok()) else {
+        return bare_bad_request();
+    };
+    match state.codex.resolve_agent(&session, &id, view, child).await {
+        Ok(page) => read_response(&state, &headers, &page),
+        Err(err) => err.into_response(),
+    }
+}
+
 pub async fn task_skills(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
