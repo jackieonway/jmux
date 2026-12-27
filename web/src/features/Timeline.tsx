@@ -1,6 +1,7 @@
 import {HtmlPreview,PdfPreview} from "./RichPreview";
 import {FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import {
+  Fragment,
   isValidElement,
   useEffect,
   useLayoutEffect,
@@ -299,11 +300,11 @@ function DocumentViewer({ id, attachment, cwd, claudeBase, remote, path, open, c
   </Panel>;
 }
 type TimelineBlock = { key: string; rows: Entry[] };
-function timelineBlocks(rows: Entry[], pageEdges: Set<string>) {
+function timelineBlocks(rows: Entry[], pageEdges: Set<string>, boundary?: string) {
   const blocks: TimelineBlock[] = [];
   for (const row of rows) {
     const last = blocks.at(-1);
-    if (row.command && last?.rows[0].command && last.rows[0].command.turn === row.command.turn) {
+    if (row.key !== boundary && row.command && last?.rows[0].command && last.rows[0].command.turn === row.command.turn) {
       last.rows.push(row);
       // 翻页补入同组的早期命令时，保留原组的展开状态和滚动锚点。
       if (pageEdges.has(row.key)) last.key = row.key;
@@ -471,6 +472,7 @@ export function Timeline({
   provider,
   attachment,
   earlier,
+  moreAt,
   hidden = false,
   documentContext,
   remote,
@@ -480,6 +482,7 @@ export function Timeline({
   provider: string;
   attachment?: string;
   earlier?: () => Promise<void>;
+  moreAt?: string;
   hidden?: boolean;
   documentContext?: {id:string; attachment:string; cwd:string; claudeBase?:string};
 }) {
@@ -494,12 +497,12 @@ export function Timeline({
   const [pageEdges, setPageEdges] = useState(() => new Set<string>());
   const opening = useRef<HTMLElement | null>(null);
   const restored = useRef(-1);
-  function remember() {
+  function remember(force = false) {
     const el = main.current;
     if (!el?.clientHeight) return;
-    if (el.scrollTop === restored.current) return;
+    if (!force && el.scrollTop === restored.current) return;
     restored.current = -1;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 24) {
+    if (!force && el.scrollHeight - el.scrollTop - el.clientHeight < 24) {
       anchor.current = null;
       notify(false);
       return;
@@ -557,50 +560,58 @@ export function Timeline({
     obs.observe(el.firstElementChild!);
     return () => obs.disconnect();
   }, []);
+  const load = earlier && (
+    <button
+      disabled={busy}
+      className="older"
+      onClick={async () => {
+        if (working.current) return;
+        remember(moreAt !== undefined);
+        const edge = moreAt ? rows.find(row => row.key === moreAt) : rows[0];
+        if (edge?.command) setPageEdges(old => new Set(old).add(edge.key));
+        working.current = true;
+        setBusy(true);
+        fail(false);
+        try {
+          await earlier();
+        } catch {
+          fail(true);
+        } finally {
+          setBusy(false);
+          working.current = false;
+        }
+      }}
+    >
+      {failed ? t("加载失败，重试", "Retry")
+        : t("更早消息", "Earlier")}
+    </button>
+  );
   return (
     <>
-      <main hidden={hidden} ref={main} className="timeline" onScroll={remember}
+      <main hidden={hidden} ref={main} className="timeline" onScroll={() => remember()}
         onClick={event => {
           if (event.target instanceof Element) {
             opening.current = event.target.closest(".activity details:not([open]) > summary");
           }
         }}>
         <div>
-          {earlier && (
-            <button
-              disabled={busy}
-              className="older"
-              onClick={async () => {
-                if (working.current) return;
-                remember();
-                if (rows[0]?.command) setPageEdges(old => new Set(old).add(rows[0].key));
-                working.current = true;
-                setBusy(true);
-                fail(false);
-                try {
-                  await earlier();
-                } catch {
-                  fail(true);
-                } finally {
-                  setBusy(false);
-                  working.current = false;
-                }
-              }}
-            >
-              {failed ? t("加载失败，重试", "Retry") : t("更早消息", "Earlier")}
-            </button>
+          {!moreAt && load}
+          {moreAt !== undefined && !earlier && !rows.length && (
+            <p className="remote-empty">{t("暂无消息", "No messages yet")}</p>
           )}
-          {timelineBlocks(rows, pageEdges).map((block) => (
-            <Body
-              key={block.key}
-              block={block}
-              t={t}
-              provider={provider}
-              attachment={attachment}
-              remote={!!remote}
-              cwd={documentContext?.cwd}
-              openDocument={documentContext ? setDocumentPath : undefined}
-            />
+          {timelineBlocks(rows, pageEdges, moreAt).map((block) => (
+            <Fragment key={block.key}>
+              {moreAt === block.rows[0].key && load}
+              <Body
+                block={block}
+                t={t}
+                provider={provider}
+                attachment={attachment}
+                remote={!!remote}
+                cwd={documentContext?.cwd}
+                openDocument={documentContext ? setDocumentPath : undefined}
+              />
+            </Fragment>
           ))}
         </div>
       </main>
@@ -620,7 +631,86 @@ export function Timeline({
     </>
   );
 }
-export function TaskHistory({
+type HistoryPage = { messages: Message[]; nextCursor?: string | null };
+type HistoryProps = Pick<View, "remote"> & {
+  fileRead: boolean;
+  messages: Message[];
+  attachment: string;
+  id: string;
+  next?: string | null;
+  t: Translate;
+  cwd?: string;
+  readPage?: (cursor: string, signal: AbortSignal) => Promise<HistoryPage>;
+};
+const keyOf = (m: Message) => JSON.stringify([m.turnId, m.id]);
+
+// 每一段都是已经确认连续的消息。快照滑动时保留重叠点之前的内容和原分页边界。
+// 没有重叠时独立保留新段，加载入口放在缺口处，用户点击后逐页接回前一段。
+function appendSnapshot(previous: HistoryPage[], page: HistoryPage) {
+  if (!page.messages.length && page.nextCursor && previous.at(-1)?.nextCursor === page.nextCursor)
+    return previous;
+  const keys = new Set(page.messages.map(keyOf));
+  for (const [i, old] of previous.entries()) {
+    const index = old.messages.findIndex(m => keys.has(keyOf(m)));
+    if (index < 0) continue;
+    const prefix = old.messages.slice(0, index);
+    return [...previous.slice(0,i), {
+      messages: [...prefix, ...page.messages],
+      nextCursor: index > 0 ? old.nextCursor : page.nextCursor,
+    }];
+  }
+  return page.nextCursor && previous.length ? [...previous, page] : [page];
+}
+
+function RemoteHistory({ remote, fileRead, messages, attachment, id, next, t, cwd, readPage }: HistoryProps) {
+  const [c] = useState(() => new AbortController());
+  useEffect(() => () => c.abort(), [c]);
+  const [cache, save] = useState(() => ({
+    messages, next, pages: [{messages, nextCursor:next}] as HistoryPage[], seen: new Set<string>(),
+  }));
+  if (cache.messages !== messages || cache.next !== next) {
+    save({...cache, messages, next, pages:appendSnapshot(cache.pages, {messages, nextCursor:next})});
+  }
+  const tail = cache.pages.at(-1)!;
+  const cursor = tail.nextCursor;
+  const base = remote?.base ?? "";
+  async function load(cursor: string) {
+    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
+    const page = readPage
+      ? await readPage(cursor,signal)
+      : await read<HistoryPage>(base + "/history?" + new URLSearchParams({cursor}), signal, {"X-JMux-View":attachment});
+    signal.throwIfAborted();
+    if (!Array.isArray(page.messages) || !page.messages.every(m =>
+          m && typeof m.id === "string" && typeof m.turnId === "string" && typeof m.type === "string") ||
+        (page.nextCursor != null && typeof page.nextCursor !== "string")) throw Error();
+    save(old => {
+      const index = old.pages.findIndex(p => p.nextCursor === cursor);
+      if (index < 0) return old;
+      const seen = new Set(old.seen).add(cursor);
+      const nextCursor = page.nextCursor && !seen.has(page.nextCursor) ? page.nextCursor : null;
+      // 请求期间可能有新消息，拼接时以最新状态为准，重复的条目保留较新的版本。
+      const merged = new Map([...page.messages, ...old.pages[index].messages].map(m=>[keyOf(m),m]));
+      const pages = appendSnapshot(old.pages.slice(0,index), {messages:[...merged.values()], nextCursor});
+      return {...old, seen, pages:[...pages,...old.pages.slice(index+1)]};
+    });
+  }
+  const rows = cache.pages.map(p => taskRows(p.messages,base));
+  const items = new Map(rows.flat().map(row => [row.key, fileRead || !row.pictures?.length ? row : {
+    ...row, pictures: undefined, body: row.body || t("图片读取未启用", "Images unavailable"),
+  }]));
+  const moreAt = rows.length > 1 ? rows.at(-1)?.[0]?.key : "";
+  return <Timeline t={t} remote={remote} provider="Codex" rows={[...items.values()]} attachment={attachment}
+    documentContext={fileRead && cwd ? {id,attachment,cwd} : undefined}
+    moreAt={moreAt || ""} earlier={cursor && !cache.seen.has(cursor) ? () => load(cursor) : undefined} />;
+}
+
+export function TaskHistory(props: HistoryProps) {
+  return props.remote || props.readPage
+    ? <RemoteHistory key={props.remote?.base ?? props.id} {...props}/>
+    : <LocalHistory {...props}/>;
+}
+
+function LocalHistory({
   remote,
   fileRead,
   messages,
@@ -629,15 +719,7 @@ export function TaskHistory({
   next,
   t,
   cwd,
-}: Pick<View, "remote"> & {
-  fileRead: boolean;
-  messages: Message[];
-  attachment: string;
-  id: string;
-  next?: string | null;
-  t: Translate;
-  cwd?: string;
-}) {
+}: HistoryProps) {
   const [older, set] = useState<{
     messages: Message[];
     nextCursor?: string | null;

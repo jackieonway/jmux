@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Translate } from "../app/shell";
-import type { Server } from "../transport/read";
+import { read, type Server } from "../transport/read";
 import { headers } from "../transport/task";
 import { compatible } from "../transport/version";
 import { Icon, Panel } from "../design/kit";
@@ -11,6 +11,7 @@ import { ReloadButton } from "./StartupNotice";
 type Timeline = {
   messages: { id?: string; turnId?: string; role: "user" | "assistant"; text: string }[];
   hasMore: boolean;
+  nextCursor?: string | null;
 };
 export function messages(data: Timeline) {
   if (
@@ -19,27 +20,42 @@ export function messages(data: Timeline) {
       (m) =>
         ["user", "assistant"].includes(m.role) && typeof m.text === "string",
     ) ||
+    (data.nextCursor != null && typeof data.nextCursor !== "string") ||
     typeof data.hasMore !== "boolean"
   )
     throw Error();
   return data;
 }
 
-export function RemoteMessages({ data, id, t }: { data: Timeline; id: string; t: Translate }) {
-  // 只投影文本。不给远程内容传入本地目录、附件、图片或分页游标。
-  const rows = data.messages.map((message, index) => ({
+function textRows(data: Timeline, cursor = "") {
+  // 只投影远端文本。旧服务可能缺少消息标识，回退键只在当前页内使用。
+  return data.messages.map((message, index) => ({
     type: message.role === "user" ? "userMessage" : "agentMessage",
-    id: nonempty(message.id) ? message.id : "remote-" + index,
+    id: nonempty(message.id) ? message.id : JSON.stringify(["remote",cursor,index]),
     turnId: nonempty(message.turnId) ? message.turnId : "remote",
     text: message.text,
   }));
+}
+
+export function RemoteMessages({ data, id, t, detail }: {
+  data: Timeline; id: string; t: Translate; detail?: string;
+}) {
+  async function readPage(cursor: string, signal: AbortSignal) {
+    if (!detail) throw Error();
+    const path = detail + (detail.includes("?") ? "&" : "?") + new URLSearchParams({cursor});
+    const page = messages(await read<Timeline>(path,signal));
+    return {messages:textRows(page,cursor), nextCursor:page.nextCursor};
+  }
+  const rows = textRows(data);
+  const next = detail ? data.nextCursor : undefined;
   return (
     <>
-      {data.hasMore && <small className="remote-range">
+      {data.hasMore && !next && <small className="remote-range">
         {t("仅展示最近的消息。", "Showing recent messages only.")}
       </small>}
-      {rows.length ? (
-        <TaskHistory messages={rows} attachment="" fileRead={false} id={id} t={t} />
+      {rows.length || next ? (
+        <TaskHistory messages={rows} attachment="" fileRead={false} id={id} t={t}
+          next={next} readPage={detail ? readPage : undefined} />
       ) : <main className="remote-empty"><p>{t("暂无消息", "No messages yet")}</p></main>}
     </>
   );

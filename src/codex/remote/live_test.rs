@@ -166,6 +166,16 @@ async fn latest(client: &CodexTasks, id: &str, status: &str, previous: Option<&V
     .unwrap_or_else(|_| panic!("原始轮次未到达 {status}"))
 }
 
+fn cursor(page: &Value) -> String {
+    page["nextCursor"]
+        .as_str()
+        .expect("长会话应有下一页")
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     let owner = state.db.ensure_owner_user();
     let (code, _, _) = state.db.create_pairing_token(60_000);
@@ -249,6 +259,40 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(view["view"]["id"], key);
     assert_eq!(view["view"]["attachment"], attachment);
     assert!(view["view"]["messages"].is_array());
+    if stored {
+        let paged = phone
+            .post(
+                json!({"action":"refresh","attachment":attachment,"paged":true}),
+                &[200],
+            )
+            .await;
+        assert_eq!(paged["view"]["messages"], view["view"]["messages"]);
+        assert!(paged.get("messages").is_none());
+        assert!(paged["historyVersion"].is_string());
+        assert_eq!(paged["view"]["messages"].as_array().unwrap().len(), 20);
+        let path = format!("{base}/history?cursor={}", cursor(&paged["view"]));
+        phone.request(&path, Value::Null, &[409]).await;
+        let earlier = phone
+            .api(&path, Value::Null, &[200], attachment.as_str().unwrap())
+            .await;
+        assert!(!earlier["messages"].as_array().unwrap().is_empty());
+        assert!(earlier["nextCursor"].is_null());
+        let recent = phone.request(&base, Value::Null, &[200]).await;
+        let previous = phone
+            .request(
+                &format!("{base}?cursor={}", cursor(&recent)),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        assert_eq!(previous["messages"][0]["role"], "user");
+        let unchanged=phone.post(json!({"action":"refresh","attachment":attachment,"paged":true,"historyVersion":paged["historyVersion"]}),&[200]).await;
+        assert_eq!(unchanged["unchanged"], true);
+        assert_eq!(unchanged["attachment"], attachment);
+        assert!(unchanged.get("view").is_none());
+        let changed=phone.post(json!({"action":"refresh","attachment":attachment,"paged":true,"historyVersion":"stale"}),&[200]).await;
+        assert_eq!(changed["view"]["id"], key);
+    }
     let mut expected_id = active["id"].clone();
     let (code, _, _) = state.db.create_pairing_token(60_000);
     state
@@ -560,6 +604,15 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             .await;
         assert_eq!(archive_page["archived"], true);
         assert!(!archive_page["messages"].as_array().unwrap().is_empty());
+        let earlier = phone
+            .request(
+                &format!("{url}?archived=true&cursor={}", cursor(&archive_page)),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        assert_eq!(earlier["archived"], true);
+        assert!(!earlier["messages"].as_array().unwrap().is_empty());
         client
             .rpc("thread/unarchive", json!({"threadId":id}))
             .await

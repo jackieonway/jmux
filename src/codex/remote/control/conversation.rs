@@ -86,10 +86,14 @@ async fn run(
             "history" => {
                 let cursor = body["cursor"]
                     .as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .filter(|s| valid_cursor(s))
                     .ok_or_else(bad_request)?;
-                rt.current().await?;
-                Json(rt.page(true, Some(cursor)).await?).into_response()
+                let legacy = rt.current().await?["historyMode"] != "paginated";
+                let (method, params) = history_params(&rt.thread, legacy, Some(cursor));
+                let page = rt.call(method, params).await?;
+                check_page(&page, Some(cursor))?;
+                let messages = crate::codex::history::entries(&page, legacy)?;
+                Json(json!({"messages":messages,"nextCursor":page["nextCursor"]})).into_response()
             }
             "item-image" => {
                 let (turn, item) = body["item"]

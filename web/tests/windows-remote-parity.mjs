@@ -45,6 +45,10 @@ const approval = {
 };
 const note = Buffer.from("测试尺寸 393 × 852", "utf8");
 const posts = [];
+const historyPages = [];
+const update = { type: "agentMessage", turnId: "previous", id: "update", text: "竖屏布局已验证。" };
+const middle = { type: "agentMessage", turnId: "previous", id: "middle", text: "正在准备横屏布局检查。" };
+let lastVersion;
 const ids = new Set();
 const calls = suffix => posts.filter(p => p.suffix === suffix);
 let authenticated = true;
@@ -84,11 +88,49 @@ await run(async ({ browser, base, state }) => {
   assert.equal(await chat.locator(".terminal-pane, .remote-attach").count(), 0);
   await shot("01-chat");
 
-  // 翻页和历史图片请求也必须携带所选远端的视图标识。
-  await button("更早消息").click();
-  await timeline.getByText("上一次的布局检查", { exact: true }).waitFor();
+  // 首屏和未变化轮询只读取近期快照，用户明确点击后才能取旧页。
+  const more = button("更早消息");
+  const prior = timeline.getByText("上一次的布局检查", { exact: true });
+  await more.waitFor();
+  const ping = await p.waitForResponse(response =>
+    response.url().endsWith(baseOf(first) + "/control") &&
+    response.request().postDataJSON().action === "refresh",
+  );
+  assert.equal((await ping.json()).unchanged, true);
+  assert.deepEqual(historyPages, []);
+  assert.equal(await prior.count(), 0);
+  await timeline.evaluate(el => { el.scrollTop = 0; });
+  await shot("08-recent");
+  const twice = locator => locator.evaluate(button => { button.click(); button.click(); });
+  await twice(more);
+  const retry = timeline.getByRole("button", { name: /重试/ });
+  await retry.waitFor();
+  assert.deepEqual(historyPages, ["page-before"]);
+  await timeline.locator(".markdown strong").filter({ hasText: "搜索结果" }).waitFor();
+  await twice(retry);
+  await prior.waitFor();
   await timeline.locator("img").waitFor();
-  assert.equal(await button("更早消息").count(), 0);
+  await more.waitFor();
+  assert.deepEqual(historyPages, ["page-before", "page-before"]);
+  assert.equal(await timeline.locator(".mine").count(), 1);
+  assert.equal(await timeline.getByText("过期的首条内容").count(), 0);
+  await timeline.evaluate(el => { el.scrollTop = 0; });
+  await shot("09-earlier");
+
+  // 新快照向前滑动一条，保留展开的旧页和已经离开最近窗口的首条消息。
+  const original = view.messages.shift();
+  view.messages.push(update);
+  view.nextCursor = "recent-boundary";
+  view.revision++;
+  await timeline.getByText("竖屏布局已验证。", { exact: true }).waitFor();
+  assert.equal(await prior.count(), 1);
+  assert.equal(await timeline.getByText(original.text, { exact: true }).count(), 1);
+  assert.equal(await timeline.locator(".thought").count(), 1);
+  assert.equal(historyPages.length, 2);
+  await twice(more);
+  await more.waitFor({ state: "detached" });
+  assert.deepEqual(historyPages, ["page-before", "page-before", "page-oldest"]);
+  assert.equal(await prior.count(), 1);
   await timeline.locator(".thought summary").click();
   await timeline.locator(".thought-text").filter({ hasText: "可视高度" }).waitFor();
   assert(!(await chat.textContent()).includes("不展示的内部字段"));
@@ -151,6 +193,18 @@ await run(async ({ browser, base, state }) => {
   await chat.locator(".selection").filter({ hasText: "尺寸.txt" }).waitFor();
   await send.evaluate(b => { b.click(); b.click(); });
   await chat.locator("#interrupt").waitFor();
+  // 两次快照完全不重叠，加载入口应在旧记录与新轮次之间。补齐后不再重复旧页。
+  assert.equal(await prior.count(), 1);
+  await more.waitFor();
+  assert.equal(historyPages.length, 3);
+  assert(await more.evaluate(el => el.previousElementSibling?.classList.contains("reply") &&
+    el.nextElementSibling?.classList.contains("mine")));
+  await twice(more);
+  await timeline.getByText(middle.text, { exact: true }).waitFor();
+  assert.equal(await timeline.getByText(update.text, { exact: true }).count(), 1);
+  assert.equal(await prior.count(), 1);
+  assert.equal(await more.count(), 0);
+  assert.deepEqual(historyPages, ["page-before", "page-before", "page-oldest", "gap"]);
   assert.equal(calls("messages").length, 1);
   const initial = calls("messages")[0].body;
   assert.equal(initial.model, "gpt-5.2");
@@ -193,6 +247,8 @@ await run(async ({ browser, base, state }) => {
   await chat.locator("h1").filter({ hasText: next.title }).waitFor();
   await live();
   assert.equal(new URL(p.url()).hash, route(fresh));
+  assert.equal(await prior.count(), 0);
+  assert.equal(await more.count(), 0);
   assert.equal(await timeline.locator(".thought,.commands,.reply,.mine").count(), 0);
   assert.equal(await editor.inputValue(), "");
   // 低于已确认版本的回执不得重开编辑权限，重新加载后再验证撤销。
@@ -224,7 +280,7 @@ await run(async ({ browser, base, state }) => {
   assert(state.writes.every(url => [first, fresh].some(id => url.startsWith(baseOf(id) + "/"))));
   assert.deepEqual(sockets, []);
   assert.deepEqual(errors, []);
-  console.log("远程共用会话、历史与摘要、模型和强度、目标、技能、文件和附件、追加停止、审批、空白会话与撤销通过");
+  console.log("远程共用会话、按需历史、失败重试、刷新去重与摘要、模型和强度、目标、技能、文件和附件、追加停止、审批、空白会话与撤销通过");
 }, (url, req, res, state) => {
   if (url === "/api/auth/status")
     return { isAuthenticated: authenticated, user: authenticated ? { id: 1 } : null };
@@ -256,15 +312,26 @@ await run(async ({ browser, base, state }) => {
       };
       case "skills": return { skills: [{ id: "mobile", name: "mobile-check", scope: "project", description: "检查移动端布局与交互" }] };
       case "goal": return { goal: id === first ? goal : null };
-      case "history":
-        assert.equal(new URL(req.url, "http://localhost").searchParams.get("cursor"), "page-before");
+      case "history": {
+        assert.equal(id, first);
+        const cursor = new URL(req.url, "http://localhost").searchParams.get("cursor");
+        historyPages.push(cursor);
+        if (cursor === "page-oldest") return { messages: [], nextCursor: null };
+        if (cursor === "gap") return { messages: [update, middle], nextCursor: "recent-boundary" };
+        assert.equal(cursor, "page-before");
+        if (historyPages.length === 1) {
+          res.writeHead(503).end("{}");
+          return false;
+        }
         return {
-          messages: [{
-            type: "agentMessage", turnId: "earlier", id: "result", text: "上一次的布局检查",
-            images: [{ kind: "recorded", index: 0 }],
-          }],
-          nextCursor: null,
+          messages: [
+            { type: "agentMessage", turnId: "earlier", id: "result", text: "上一次的布局检查",
+              images: [{ kind: "recorded", index: 0 }] },
+            { ...view.messages[0], text: "过期的首条内容" },
+          ],
+          nextCursor: "page-oldest",
         };
+      }
       case "item-image":
         assert.equal(new URL(req.url, "http://localhost").searchParams.get("item"), "earlier/result");
         res.writeHead(200, { "content-type": "image/png" }).end(Buffer.from(
@@ -319,8 +386,20 @@ await run(async ({ browser, base, state }) => {
       assert(["attach", "refresh", "release"].includes(body.action));
       if (body.action !== "attach") assert.equal(body.attachment, attachment);
       if (body.action === "release") return json({ ok: true });
+      assert.equal(body.paged, true);
       if (!authenticated) return res.writeHead(401).end("{}");
-      return json({ view: current });
+      // 切换后的旧服务只返回 view，不应继承上一会话的版本。
+      if (id === fresh) {
+        assert(body.historyVersion == null);
+        return json({ view: current });
+      }
+      if (body.action === "attach") lastVersion = undefined;
+      assert.equal(body.historyVersion, lastVersion);
+      const historyVersion = "v" + current.revision;
+      if (historyVersion === lastVersion)
+        return json({ unchanged: true, historyVersion, attachment });
+      lastVersion = historyVersion;
+      return json({ view: current, historyVersion });
     }
     assert.equal(id, first);
     assert.equal(req.headers["x-jmux-view"], attachment);
@@ -346,6 +425,8 @@ await run(async ({ browser, base, state }) => {
       } else {
         view.status = "active";
         view.activeTurnId = view.lastStoredTurnId = "running";
+        view.messages = [];
+        view.nextCursor = "gap";
       }
       view.messages.push({ type: "userMessage", id: "msg-" + view.revision, turnId: "running", text: body.text });
     } else if (suffix === "prompts/" + approval.token) {

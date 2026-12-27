@@ -42,7 +42,11 @@ const archiveWorkspaces = [
   { ...workspaces[0], id: "old", host: "legacy", hostKey: "four" },
 ];
 const archiveGroups = [];
-let finishArchive;
+let finishArchive, finishPage;
+const pageRequests = [];
+const pageB = remote + "/b/" + id;
+const replyB = { id: "latest", turnId: "turn", role: "assistant", text: "乙的回答" };
+const oldB = { id: "earlier", turnId: "before", role: "assistant", text: "乙的较早记录" };
 const button = (p, name) => p.getByRole("button", { name, exact: true });
 const text = (p, name) => p.getByText(name, { exact: true });
 const project = (p, host, name = "应用") =>
@@ -97,6 +101,7 @@ await run(
           fetch(
             path,
             path === url || path === detail || path === summary ||
+            (typeof path === "string" && path.includes("cursor=b-last")) ||
             (typeof path === "string" && path.endsWith("?archived=true") && path.includes("/summary/"))
               ? { ...init, signal: undefined }
               : init,
@@ -115,6 +120,19 @@ await run(
       has: p.locator(".project-name").filter({ hasText: "应用" }),
     });
     const detail = p.locator(".remote-detail");
+    const shot = async name => {
+      if (!process.env.JMUX_PREVIEW_DIR) return;
+      await mkdir(process.env.JMUX_PREVIEW_DIR, { recursive: true });
+      await p.setViewportSize({ width: 393, height: 852 });
+      await p.evaluate(async () => { await document.fonts.ready; document.activeElement?.blur(); });
+      await p.screenshot({
+        path: join(process.env.JMUX_PREVIEW_DIR, "remote-" + name + ".png"),
+        animations: "disabled",
+      });
+      await p.setViewportSize({ width: 320, height: 740 });
+    };
+    const more = button(detail, "更早消息");
+    const twice = locator => locator.evaluate(b => { b.click(); b.click(); });
     const back = button(p, "返回会话列表");
     const search = p.getByRole("searchbox");
     const go = async () => {
@@ -189,6 +207,7 @@ await run(
     await text(p, "远程甲").waitFor();
     await alpha.locator(".task-card").click();
     await detail.getByText("仅展示最近的消息。").waitFor();
+    assert.equal(await more.count(), 0);
     await detail.getByText("问题", { exact: true }).waitFor();
     assert(
       (await p.locator(".scope-label .project-host").innerText()).includes(
@@ -236,6 +255,47 @@ await run(
     await p.waitForTimeout(80);
     assert.equal(await text(p, "甲的旧消息").count(), 0);
     await detail.getByText("乙的回答").waitFor();
+    // 旧服务无游标时只显示范围说明。支持游标后按需读取，失败不能清除近期内容。
+    await more.waitFor();
+    assert.deepEqual(pageRequests, []);
+    assert.equal(await text(detail, "仅展示最近的消息。").count(), 0);
+    assert.equal(await text(detail, oldB.text).count(), 0);
+    await shot("09-readonly-recent");
+    mode = "page-error";
+    await twice(more);
+    const retryPage = detail.getByRole("button", { name: /重试/ });
+    await retryPage.waitFor();
+    assert.deepEqual(pageRequests, ["b-before"]);
+    await text(detail, replyB.text).waitFor();
+    mode = "";
+    await twice(retryPage);
+    await text(detail, oldB.text).waitFor();
+    assert.equal(await text(detail, replyB.text).count(), 1);
+    assert.deepEqual(pageRequests, ["b-before", "b-before"]);
+    mode = "b-refresh";
+    await button(detail, "刷新").click();
+    await text(detail, "乙的新答复").waitFor();
+    assert.equal(await text(detail, oldB.text).count(), 1);
+    assert.equal(await text(detail, replyB.text).count(), 1);
+    assert.equal(pageRequests.length, 2);
+    await shot("10-readonly-history");
+
+    // 让旧页迟于新主机的同 ID 会话返回，即使浏览器未能中止请求也须隔离。
+    mode = "hold-page";
+    const latePage = p.waitForResponse(r => r.url().endsWith(pageB + "?cursor=b-last"));
+    await twice(more);
+    await wait(() => !!finishPage);
+    assert.deepEqual(pageRequests, ["b-before", "b-before", "b-last"]);
+    mode = "";
+    await back.click();
+    await toggle(alpha);
+    await alpha.locator(".task-card").click();
+    await detail.getByText(/回答 2/).waitFor();
+    finishPage();
+    await latePage;
+    await p.waitForTimeout(80);
+    assert.equal(await detail.getByText(/乙的较早记录|乙的迟到消息|乙的新答复/).count(), 0);
+    await detail.getByText(/回答 2/).waitFor();
     await back.click();
     await disconnected.waitFor();
     assert.equal(await offline.count(), 0);
@@ -338,17 +398,6 @@ await run(
     assert.equal(summaries().length, 3);
     assert.equal(await gamma.count(), 0);
     await tiny(p);
-    const shot = async name => {
-      if (!process.env.JMUX_PREVIEW_DIR) return;
-      await mkdir(process.env.JMUX_PREVIEW_DIR, { recursive: true });
-      await p.setViewportSize({ width: 393, height: 852 });
-      await p.evaluate(async () => { await document.fonts.ready; document.activeElement?.blur(); });
-      await p.screenshot({
-        path: join(process.env.JMUX_PREVIEW_DIR, "remote-" + name + ".png"),
-        animations: "disabled",
-      });
-      await p.setViewportSize({ width: 320, height: 740 });
-    };
     await shot("05-projects");
     await button(p, "等待输入 1").click();
     assert.equal(await p.locator(".project").count(), 1);
@@ -499,9 +548,23 @@ await run(
       const path = remote + "/" + key + "/archive?archived=true";
       const before = state.requests.filter(url => url === path).length;
       assert(before >= 1);
+      const cursor = "before-" + key;
+      const earlier = "归档旧页 · " + host;
+      await more.waitFor();
+      assert.equal(pageRequests.filter(c => c === cursor).length, 0);
+      assert.equal(await detail.getByText(/归档旧页/).count(), 0);
+      await twice(more);
+      await text(detail, earlier).waitFor();
+      assert.equal(await more.count(), 0);
+      assert.equal(await detail.getByText(/归档旧页/).count(), 1);
+      assert.equal(await text(detail, "记录归档前的检查结果。").count(), 1);
+      assert.equal(pageRequests.filter(c => c === cursor).length, 1);
       await button(detail, "刷新").click();
       await wait(() => state.requests.filter(url => url === path).length === before + 1);
       await detail.locator(".reply .markdown strong").filter({ hasText: answer }).waitFor();
+      await text(detail, earlier).waitFor();
+      assert.equal(await more.count(), 0);
+      assert.equal(pageRequests.filter(c => c === cursor).length, 1);
       await tiny(p);
       if (host === "alpha") await shot("08-archive-detail");
       await back.click();
@@ -545,7 +608,7 @@ await run(
       ),
     );
     console.log(
-      "项目首屏汇总、状态轮询、范围隔离、失联缺项、迟到响应、旧服务预读、共同筛选、只读 Markdown、零会话隐藏、跨主机归档只读、切换隔离及中英文窄屏通过",
+      "项目首屏汇总、状态轮询、范围隔离、失联缺项、迟到响应、旧服务预读、共同筛选、只读与归档按需翻页、去重与迟到隔离、只读 Markdown、零会话隐藏、跨主机归档只读、切换隔离及中英文窄屏通过",
     );
   },
   (url, req, res, state) => {
@@ -599,16 +662,31 @@ await run(
     assert.equal(req.headers["x-jmux-view"], undefined);
     if (url === remote) return { workspaces: directory };
     if (directory === archiveWorkspaces) {
-      const archived = req.url === url + "?archived=true";
+      const params = new URL(req.url, "http://localhost").searchParams;
+      const archived = params.get("archived") === "true";
       if (!url.startsWith(summary)) {
         assert(archived, "归档历史缺少范围参数");
         const alpha = url === remote + "/app-a/archive";
         assert(alpha || url === remote + "/app-b/archive");
+        const nextCursor = alpha ? "before-app-a" : "before-app-b";
+        const recent = { id: "request", turnId: "end", role: "user", text: "记录归档前的检查结果。" };
+        if (params.has("cursor")) {
+          const cursor = params.get("cursor");
+          assert.equal(cursor, nextCursor);
+          pageRequests.push(cursor);
+          return {
+            archived: true, hasMore: false, nextCursor: null,
+            messages: [
+              { id: "reply", turnId: "before", role: "assistant", text: "归档旧页 · " + (alpha ? "alpha" : "beta") },
+              recent,
+            ],
+          };
+        }
         return {
-          archived: true, hasMore: false,
+          archived: true, hasMore: true, nextCursor,
           messages: [
-            { role: "user", text: "记录归档前的检查结果。" },
-            { role: "assistant", text: alpha ? "**归档中的甲**，布局检查通过。" : "**归档中的乙**，切换测试通过。" },
+            recent,
+            { id: "reply", turnId: "end", role: "assistant", text: alpha ? "**归档中的甲**，布局检查通过。" : "**归档中的乙**，切换测试通过。" },
           ],
         };
       }
@@ -705,11 +783,30 @@ await run(
     }
     if (url === remote + "/b")
       return { threads: [thread("远程乙")], hasMore: false };
-    if (url === remote + "/b/" + id)
-      return {
-        messages: [{ role: "assistant", text: "乙的回答" }],
-        hasMore: false,
+    if (url === pageB) {
+      const cursor = new URL(req.url, "http://localhost").searchParams.get("cursor");
+      assert(!req.url.includes("archived"));
+      if (cursor === null) return {
+        messages: mode === "b-refresh"
+          ? [replyB, { id: "new", turnId: "turn", role: "assistant", text: "乙的新答复" }] : [replyB],
+        hasMore: true, nextCursor: "b-before",
       };
+      pageRequests.push(cursor);
+      if (cursor === "b-before") {
+        if (mode === "page-error") {
+          res.writeHead(503).end("{}");
+          return false;
+        }
+        return { messages: [oldB, replyB], hasMore: true, nextCursor: "b-last" };
+      }
+      assert.equal(cursor, "b-last");
+      assert.equal(mode, "hold-page");
+      finishPage = () => res.end(JSON.stringify({
+        messages: [{ id: "start", turnId: "older", role: "assistant", text: "乙的迟到消息" }],
+        hasMore: false, nextCursor: null,
+      }));
+      return false;
+    }
     assert.fail("不应访问未选择的远程资源");
   },
 );

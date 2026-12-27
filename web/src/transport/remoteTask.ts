@@ -28,6 +28,7 @@ export function followRemote(
   let timer: number | undefined;
   let attachment: string | undefined;
   let latest = -1;
+  let historyVersion: string | undefined;
   let refreshing: Promise<void> | undefined;
   let writing = false;
   let ready = false;
@@ -35,7 +36,11 @@ export function followRemote(
   function control(action: "attach" | "refresh" | "release", target?: string) {
     return fetch(base + "/control", {
       method: "POST", headers: auth, cache: "no-store", redirect: "error",
-      body: JSON.stringify({action, operationId: crypto.randomUUID(), attachment: target}),
+      body: JSON.stringify({
+        action, operationId: crypto.randomUUID(), attachment: target,
+        paged: action === "release" ? undefined : true,
+        historyVersion: action === "refresh" ? historyVersion : undefined,
+      }),
       keepalive: action === "release", signal: AbortSignal.timeout(25000),
     });
   }
@@ -48,6 +53,7 @@ export function followRemote(
     ready = false;
     refreshing = undefined;
     latest = -1;
+    historyVersion = undefined;
     if (attachment) release(attachment);
     attachment = undefined;
   }
@@ -99,8 +105,21 @@ export function followRemote(
         return;
       }
       if (!target && validToken) attachment = token;
+      if (data.unchanged === true) {
+        // 一次读取失败不会丢弃已确认的视图。仅同一接入和版本可恢复可写状态。
+        if (!target || latest < 0 || data.attachment !== target ||
+            !historyVersion || data.historyVersion !== historyVersion || v !== undefined) {
+          invalidate(0);
+          return;
+        }
+        ready = true;
+        publish("live");
+        return;
+      }
       if (!v || v.id !== id || !validToken || v.attachment !== attachment ||
           (data.attachment !== undefined && data.attachment !== attachment) ||
+          (data.historyVersion !== undefined && (typeof data.historyVersion !== "string" || !data.historyVersion)) ||
+          (v.nextCursor != null && typeof v.nextCursor !== "string") ||
           !Number.isSafeInteger(v.revision) || v.revision < 0 || v.revision < latest ||
           !Array.isArray(v.messages) || !Array.isArray(v.prompts) || !Array.isArray(v.actions) ||
           typeof v.status !== "string" ||
@@ -110,6 +129,7 @@ export function followRemote(
         return;
       }
       latest = v.revision;
+      historyVersion = data.historyVersion;
       ready = true;
       const remote: RemoteBinding = {
         base, revision: v.revision, headers: auth,

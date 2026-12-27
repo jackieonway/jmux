@@ -39,14 +39,14 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub async fn workspaces(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    serve(state, headers, None, None, false).await
+    serve(state, headers, None, None, false, None).await
 }
 pub async fn threads(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(ws): Path<String>,
 ) -> Response {
-    serve(state, headers, Some(ws), None, false).await
+    serve(state, headers, Some(ws), None, false, None).await
 }
 pub async fn history(
     State(state): State<Arc<AppState>>,
@@ -54,11 +54,19 @@ pub async fn history(
     Path((ws, id)): Path<(String, String)>,
     uri: Uri,
 ) -> Response {
-    let archived = match archive_scope(&uri) {
+    let (archived, cursor) = match history_scope(&uri) {
         Ok(value) => value,
         Err(e) => return e.into_response(),
     };
-    serve(state, headers, Some(ws), Some(id), archived).await
+    serve(
+        state,
+        headers,
+        Some(ws),
+        Some(id),
+        archived,
+        cursor.as_deref(),
+    )
+    .await
 }
 
 fn archive_scope(uri: &Uri) -> Result<bool, AppError> {
@@ -69,12 +77,63 @@ fn archive_scope(uri: &Uri) -> Result<bool, AppError> {
     }
 }
 
+fn history_scope(uri: &Uri) -> Result<(bool, Option<String>), AppError> {
+    let mut archived = None;
+    let mut cursor = None;
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').ok_or_else(denied)?;
+            match key {
+                "archived" if archived.is_none() => {
+                    archived = Some(value.parse::<bool>().map_err(|_| denied())?)
+                }
+                "cursor" if cursor.is_none() => {
+                    let token = crate::util::url_decode(value)
+                        .filter(|c| valid_cursor(c))
+                        .ok_or_else(denied)?;
+                    cursor = Some(token);
+                }
+                _ => return Err(denied()),
+            }
+        }
+    }
+    Ok((archived.unwrap_or(false), cursor))
+}
+
+fn valid_cursor(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+
+fn history_params(id: &str, legacy: bool, cursor: Option<&str>) -> (&'static str, Value) {
+    let mut params = json!({"threadId":id,"cursor":cursor,"limit":20,"sortDirection":"desc"});
+    if legacy {
+        params["itemsView"] = json!("full");
+        params["limit"] = json!(3);
+        ("thread/turns/list", params)
+    } else {
+        ("thread/items/list", params)
+    }
+}
+
+fn check_page(page: &Value, cursor: Option<&str>) -> Result<(), AppError> {
+    let next = &page["nextCursor"];
+    if !next.is_null()
+        && !next
+            .as_str()
+            .is_some_and(|v| valid_cursor(v) && Some(v) != cursor)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 async fn serve(
     state: Arc<AppState>,
     headers: HeaderMap,
     workspace: Option<String>,
     thread: Option<String>,
     archived: bool,
+    cursor: Option<&str>,
 ) -> Response {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let check = || {
@@ -102,7 +161,7 @@ async fn serve(
         if thread.as_deref().is_some_and(|s| !valid_id(s)) {
             return Err(denied());
         }
-        let data = query(project, thread.as_deref(), archived).await?;
+        let data = query(project, thread.as_deref(), archived, cursor).await?;
         // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
         if !catalog::authorized(&state)
             .await?
@@ -128,6 +187,7 @@ struct Row<'a> {
     id: &'a str,
     public: Value,
     cwd: &'a str,
+    legacy: bool,
 }
 
 // 从盘根或 / 进入已有项目后，同一目录也会登记在根下。统计优先归到桌面项目。
@@ -275,7 +335,12 @@ fn scoped_rows<'a>(
             "status":remote_status(&t["status"]),
             "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
         });
-        Some(Row { id, public, cwd })
+        Some(Row {
+            id,
+            public,
+            cwd,
+            legacy: t["historyMode"] != "paginated",
+        })
     };
     Ok(data.iter().take(100).filter_map(project).collect())
 }
@@ -288,6 +353,7 @@ async fn query(
     project: &catalog::Workspace,
     thread: Option<&str>,
     archived: bool,
+    cursor: Option<&str>,
 ) -> Result<Value, AppError> {
     let mut client = project.connect().await?;
     let mut params = list_params(&project.paths);
@@ -303,7 +369,7 @@ async fn query(
             );
         };
         if let Some(row) = entries.iter().find(|e| e.public["id"] == key) {
-            found = Some(row.id.to_owned());
+            found = Some((row.id.to_owned(), row.legacy));
             break;
         }
         if !page["nextCursor"].is_string() || page["nextCursor"] == params["cursor"] {
@@ -311,13 +377,11 @@ async fn query(
         }
         params["cursor"] = page["nextCursor"].clone();
     }
-    let id = found.ok_or_else(denied)?;
-    let turns = client
-        .request(
-            "thread/turns/list",
-            json!({"threadId":id,"limit":20,"sortDirection":"desc","itemsView":"full"}),
-        )
-        .await?;
+    let (id, legacy) = found.ok_or_else(denied)?;
+    let (method, mut request) = history_params(&id, legacy, cursor);
+    request["deferImages"] = json!(true);
+    let turns = client.request(method, request).await?;
+    check_page(&turns, cursor)?;
     params["cursor"] = Value::Null;
     params["includedThreadIds"] = json!([id]);
     let after = client.request("thread/list", params).await?;
@@ -327,17 +391,26 @@ async fn query(
     {
         return Err(denied());
     }
-    let mut result = messages(&turns)?;
+    let mut result = messages(&turns, legacy)?;
+    result["nextCursor"] = turns["nextCursor"].clone();
     result["archived"] = json!(archived);
     Ok(result)
 }
 
-fn messages(page: &Value) -> Result<Value, AppError> {
+fn messages(page: &Value, legacy: bool) -> Result<Value, AppError> {
     let mut messages = Vec::new();
     let mut more = page["nextCursor"].is_string();
     let mut budget = 512 * 1024;
     for turn in page["data"].as_array().ok_or_else(invalid)? {
-        for item in turn["items"].as_array().ok_or_else(invalid)?.iter().rev() {
+        let (turn_id, items) = if legacy {
+            (
+                &turn["id"],
+                turn["items"].as_array().ok_or_else(invalid)?.as_slice(),
+            )
+        } else {
+            (&turn["turnId"], std::slice::from_ref(&turn["item"]))
+        };
+        for item in items.iter().rev() {
             if budget == 0 || messages.len() >= 500 {
                 more = true;
                 break;
@@ -371,7 +444,7 @@ fn messages(page: &Value) -> Result<Value, AppError> {
             }
             budget -= text.len();
             let mut message = json!({"role":role,"text":text});
-            if let (Some(turn), Some(id)) = (turn["id"].as_str(), item["id"].as_str()) {
+            if let (Some(turn), Some(id)) = (turn_id.as_str(), item["id"].as_str()) {
                 message["turnId"] = json!(turn);
                 message["id"] = json!(id);
             }
@@ -385,6 +458,38 @@ fn messages(page: &Value) -> Result<Value, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_pages_are_bounded_and_scoped() {
+        let uri = "/ws/id?archived=true&cursor=a%2Bb%2F%3D".parse().unwrap();
+        assert_eq!(history_scope(&uri).unwrap(), (true, Some("a+b/=".into())));
+        assert!(archive_scope(&uri).is_err());
+        for query in [
+            "cursor=",
+            "cursor=x&cursor=y",
+            "archived=1",
+            "archived=false&archived=true",
+            "cursor=%00",
+            "id=x",
+        ] {
+            assert!(history_scope(&format!("/ws/id?{query}").parse().unwrap()).is_err());
+        }
+        let (method, params) = history_params("id", false, Some("old"));
+        assert_eq!(method, "thread/items/list");
+        assert_eq!(params["cursor"], "old");
+        assert_eq!(params["limit"], 20);
+        let (method, params) = history_params("id", true, None);
+        assert_eq!(method, "thread/turns/list");
+        assert_eq!(params["limit"], 3);
+        let page = json!({"data":[{"turnId":"t","item":{"id":"b","type":"agentMessage","text":"2"}},
+            {"turnId":"t","item":{"id":"a","type":"userMessage","content":[{"type":"text","text":"1"}]}}],"nextCursor":"old"});
+        assert!(check_page(&page, Some("old")).is_err());
+        check_page(&page, None).unwrap();
+        let result = messages(&page, false).unwrap();
+        assert_eq!(result["messages"][0]["id"], "a");
+        assert_eq!(result["messages"][1]["turnId"], "t");
+        assert_eq!(result["hasMore"], true);
+    }
+
     #[test]
     fn overlapping_roots_count_each_directory_once() {
         let mut paths = [
@@ -421,7 +526,7 @@ mod tests {
         let page = json!({"data":[{"items":[{"type":"agentMessage","text":"2"}]},{"items":[
             {"type":"userMessage","content":[{"type":"text","text":"1"},{"type":"image","url":"private"}]},
             {"type":"reasoning","text":"private"},{"type":"commandExecution","command":"private"}]}]});
-        let reply = messages(&page).unwrap();
+        let reply = messages(&page, true).unwrap();
         assert_eq!(
             reply,
             json!({"messages":[{"role":"user","text":"1"},{"role":"assistant","text":"2"}],"hasMore":false})

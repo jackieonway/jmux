@@ -205,7 +205,12 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
 fn allowed(method: &str) -> bool {
     matches!(
         method,
-        "thread/list" | "thread/turns/list" | "fs/readDirectory" | "fs/getMetadata" | "model/list"
+        "thread/list"
+            | "thread/turns/list"
+            | "thread/items/list"
+            | "fs/readDirectory"
+            | "fs/getMetadata"
+            | "model/list"
     )
 }
 
@@ -260,7 +265,7 @@ mod tests {
 
     #[test]
     fn remote_transport_scope() {
-        for method in ["thread/list", "thread/turns/list"] {
+        for method in ["thread/list", "thread/turns/list", "thread/items/list"] {
             assert!(allowed(method));
         }
         for method in [

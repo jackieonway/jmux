@@ -75,26 +75,27 @@ function useRemote<T, U>(
   path: string | undefined,
   version: number,
   parse: (value: T) => U,
+  keepCurrent = false,
 ) {
   const key = JSON.stringify([path, version]);
-  const [result, set] = useState<{ key: string; data?: U; failed?: boolean }>();
+  const [result, set] = useState<{ key: string; path: string; data?: U; failed?: boolean }>();
   useEffect(() => {
-    // 即便快速切回同一个工作区，也只展示本次读取的结果。
-    set(undefined);
+    // 同一只读会话刷新时保留时间线实例及已展开页。切换目标时立即隔离旧内容。
+    set(previous => keepCurrent && previous?.path === path ? previous : undefined);
     if (!path) return;
     const c = new AbortController();
     const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
     read<T>(path, signal)
       .then(parse)
       .then((data) => {
-        if (!c.signal.aborted) set({ key, data });
+        if (!c.signal.aborted) set({ key, path, data });
       })
       .catch(() => {
-        if (!c.signal.aborted) set({ key, failed: true });
+        if (!c.signal.aborted) set({ key, path, failed: true });
       });
     return () => c.abort();
-  }, [path, version, parse]);
-  return result?.key === key ? result : undefined;
+  }, [path, version, parse, keepCurrent]);
+  return result?.key === key || (keepCurrent && result?.path === path && result?.data) ? result : undefined;
 }
 
 type Page = { open: boolean; data?: ReturnType<typeof threads>; failed?: boolean };
@@ -259,7 +260,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
     workspace.available === true && workspace.writable === true;
   const controlling = allowed && !released;
   // 可控会话直接取接入快照；只读加载不申请控制凭据。
-  const timeline = useRemote(controlling ? undefined : detail, version, messages);
+  const timeline = useRemote(controlling ? undefined : detail, version, messages, true);
   const heading = <>
     <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
       <Icon name="back" size={18} />
@@ -292,7 +293,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
           <Icon name="refresh" />
         </button>
       </header>
-      {timeline?.data ? <RemoteMessages data={timeline.data} id={thread.id} t={t} /> : (
+      {timeline?.data ? <RemoteMessages key={detail} detail={detail} data={timeline.data} id={thread.id} t={t} /> : (
         <main className="remote-empty">
           {timeline?.failed ? <div role="alert">
             <p>{t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}</p>
