@@ -139,7 +139,7 @@ async fn browse() {
     let second = uuid::Uuid::new_v4().to_string();
     let outside = uuid::Uuid::new_v4().to_string();
     let rows = json!({"data":[{"id":id,"cwd":left},{"id":id,"cwd":left},{"id":second,"cwd":right},{"id":outside,"cwd":root.parent(),"preview":"not-visible"}]});
-    let tasks = authorized_rows(&rows, None).unwrap();
+    let tasks = authorized_rows(&client.registry, &rows, None).unwrap();
     assert_eq!(tasks.len(), 2);
     assert_ne!(tasks[0]["cwd"], tasks[1]["cwd"]);
     assert!(!json!(tasks).to_string().contains("not-visible"));

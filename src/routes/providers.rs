@@ -748,7 +748,12 @@ pub async fn spawn_external(
             Some(serde_json::Value::String(id)) => Some(id.as_str()),
             _ => return AppError::bare(400, "Invalid workspace").into_response(),
         };
-        let Some(root) = roots.select(id) else {
+        if roots.mode() == "account"
+            && !crate::capabilities::can_read_tasks(&state, session.user.id)
+        {
+            return AppError::bare(403, "Disabled").into_response();
+        }
+        let Some(root) = roots.launch_root(id) else {
             return AppError::new(409, "WORKSPACE_CHANGED", "工作区已改变，请重新选择。")
                 .into_response();
         };
@@ -817,6 +822,8 @@ pub async fn spawn_external(
                         &state,
                         &session,
                         crate::codex::runtime::StartTask {
+                            #[cfg(windows)]
+                            project: &_pin,
                             cwd: &cwd,
                             prompt: prompt.as_deref().unwrap_or_default(),
                             skill_ids,
@@ -905,12 +912,17 @@ pub async fn initial_suggestions(
                 ("files", Some("claude")) => true,
                 _ => false,
             };
-            if !permitted {
+            if !permitted
+                || (crate::workspace::windows::account_mode()
+                    && !crate::capabilities::can_read_tasks(&state, _session.user.id))
+            {
                 return Err(AppError::new(403, "CONTROL_DISABLED", "该功能尚未开启。"));
             }
             let cwd = data["expectedRoot"].as_str().ok_or_else(invalid)?;
             let root = crate::workspace::windows::workspaces()
-                .and_then(|v| v.select(data.get("rootId").map(|v| v.as_str().unwrap_or_default())))
+                .and_then(|v| {
+                    v.launch_root(data.get("rootId").map(|v| v.as_str().unwrap_or_default()))
+                })
                 .ok_or_else(invalid)?;
             let dir = crate::workspace::windows::recheck(
                 &root.path,
@@ -979,8 +991,15 @@ pub async fn dir_suggestions(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers) {
-        return resp;
+    let _session = match require_auth(&state, &headers) {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
+    #[cfg(windows)]
+    if crate::workspace::windows::account_mode()
+        && !crate::capabilities::can_read_tasks(&state, _session.user.id)
+    {
+        return AppError::bare(403, "Disabled").into_response();
     }
     if !crate::capabilities::Capability::Terminal.enabled() {
         return AppError::bare(403, "Disabled").into_response();

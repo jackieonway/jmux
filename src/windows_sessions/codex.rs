@@ -9,7 +9,7 @@ pub(super) struct Binding {
 }
 impl Binding {
     pub(super) fn valid(&self) -> bool {
-        windows::open_thread(&self.cwd).is_some_and(|d| d.id == self.directory)
+        windows::open_bound(&self.cwd, &self.directory).is_some()
             && CodexTasks::new()
                 .resume_endpoint()
                 .is_ok_and(|(_, id)| id == self.endpoint)

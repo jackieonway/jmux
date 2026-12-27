@@ -48,11 +48,103 @@ impl Created {
             && matches!(thread["status"]["type"].as_str(), Some("idle" | "active"))
             && thread["cwd"]
                 .as_str()
-                .and_then(crate::workspace::windows::open_thread)
-                .is_some_and(|d| d.id == self.directory)
+                .and_then(|cwd| crate::workspace::windows::open_bound(cwd, &self.directory))
+                .is_some()
     }
     pub(super) fn indexed(&self) {
         self.indexed.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct ProjectBinding {
+    owner: i64,
+    thread: String,
+    cwd: String,
+    directory: String,
+}
+
+#[cfg(windows)]
+impl Registry {
+    // app_config 属于当前实例，查询与登记只接受该实例所有者。
+    pub(crate) fn restore_projects(&self, db: &crate::db::Db) {
+        if !crate::workspace::windows::account_mode() {
+            return;
+        }
+        let Some(owner) = db.get_first_user() else {
+            return;
+        };
+        let prefix = format!("windows-project:v1:{}:", owner.id);
+        let Ok(entries) = db.config_values_with_prefix(&prefix) else {
+            return;
+        };
+        let mut saved = self.2.lock().unwrap();
+        for entry in entries {
+            let Ok(binding) = serde_json::from_str::<ProjectBinding>(&entry) else {
+                continue;
+            };
+            if binding.owner == owner.id
+                && validate_thread_id(&binding.thread).is_ok()
+                && db
+                    .get_config(&format!("{prefix}{}", binding.thread))
+                    .as_deref()
+                    == Some(&entry)
+            {
+                saved.insert(binding.thread.clone(), binding);
+            }
+        }
+    }
+
+    pub(crate) fn remember_project(
+        &self,
+        db: &crate::db::Db,
+        owner: i64,
+        thread: &str,
+        cwd: &str,
+        directory: &str,
+    ) -> Result<(), AppError> {
+        validate_thread_id(thread)?;
+        if !crate::workspace::windows::account_mode()
+            || !db.get_first_user().is_some_and(|u| u.id == owner)
+        {
+            return Err(stale());
+        }
+        let binding = ProjectBinding {
+            owner,
+            thread: thread.into(),
+            cwd: cwd.into(),
+            directory: directory.into(),
+        };
+        let key = format!("windows-project:v1:{owner}:{thread}");
+        let value = serde_json::to_string(&binding).map_err(|_| stale())?;
+        if !db.insert_project_binding(&key, &value) {
+            return Err(AppError::new(
+                502,
+                "OUTCOME_UNKNOWN",
+                "任务已创建，但目录登记未确认，请先在原控制端核对。",
+            ));
+        }
+        self.2.lock().unwrap().insert(thread.to_owned(), binding);
+        Ok(())
+    }
+
+    fn binding(&self, thread: &str) -> Option<ProjectBinding> {
+        self.2.lock().unwrap().get(thread).cloned()
+    }
+
+    pub(super) fn project_directory(
+        &self,
+        thread: &str,
+        cwd: &str,
+    ) -> Option<crate::workspace::windows::Directory> {
+        match self.binding(thread) {
+            Some(binding) if binding.cwd.eq_ignore_ascii_case(cwd) => {
+                crate::workspace::windows::open_bound(cwd, &binding.directory)
+            }
+            Some(_) => None,
+            None => crate::workspace::windows::open_thread(cwd),
+        }
     }
 }
 
@@ -60,6 +152,7 @@ impl Created {
 pub struct Registry(
     Mutex<HashMap<(i64, String), Slot>>,
     #[cfg(windows)] Mutex<HashMap<(i64, String), Arc<Created>>>,
+    #[cfg(windows)] Mutex<HashMap<String, ProjectBinding>>,
 );
 #[derive(Default)]
 pub struct Snapshot {
@@ -100,6 +193,8 @@ pub struct Runtime {
     disconnected: AtomicBool,
 }
 pub struct StartTask<'a> {
+    #[cfg(windows)]
+    pub project: &'a crate::workspace::windows::Directory,
     pub cwd: &'a str,
     pub prompt: &'a str,
     pub skill_ids: &'a [Value],
@@ -143,6 +238,12 @@ impl Registry {
                 let ws = Runtime::handshake(path).await?;
                 let rt = Runtime::attach(ws, id, Some(session.user.id));
                 #[cfg(windows)]
+                if let Some(binding) = self.binding(id).filter(|b| b.owner == session.user.id) {
+                    rt.workspace
+                        .set((binding.cwd, binding.directory))
+                        .map_err(|_| stale())?;
+                }
+                #[cfg(windows)]
                 if let Some(created) = self.created(session.user.id, id) {
                     let _ = rt.created.set(created);
                 }
@@ -161,6 +262,8 @@ impl Registry {
         request: StartTask<'_>,
     ) -> Result<Value, AppError> {
         let StartTask {
+            #[cfg(windows)]
+                project: selected,
             cwd,
             prompt,
             skill_ids,
@@ -181,7 +284,7 @@ impl Registry {
             if !crate::capabilities::can_read_tasks(state, session.user.id) {
                 return Err(stale());
             }
-            let dir = crate::workspace::windows::open_thread(cwd).ok_or_else(stale)?;
+            let dir = crate::workspace::windows::open_bound(cwd, &selected.id).ok_or_else(stale)?;
             if !skill_ids.is_empty() {
                 state.codex.validate_initial_skills(cwd, skill_ids).await?;
             }
@@ -264,6 +367,9 @@ impl Registry {
             // thread/start 的空白线程在首轮落盘前可能不在 thread/list 中。
             // 仅保留本实例本账号实际创建的 UUID、工作区与来源，重连也要重新核验。
             let thread = &result["thread"];
+            rt.workspace
+                .set((cwd.to_owned(), project.id.clone()))
+                .map_err(|_| stale())?;
             if rt
                 .pin_workspace(thread["cwd"].as_str().ok_or_else(stale)?)?
                 .id
@@ -287,6 +393,16 @@ impl Registry {
             });
             if !created.matches(&id, actual) {
                 return Err(stale());
+            }
+            if crate::workspace::windows::account_mode() {
+                if state
+                    .db
+                    .session_version(session.user.id, session.credential_id.as_deref())
+                    != Some(session.version)
+                {
+                    return Err(stale());
+                }
+                self.remember_project(&state.db, session.user.id, &id, cwd, &project.id)?;
             }
             let _ = rt.created.set(created);
         }
@@ -398,13 +514,11 @@ impl Runtime {
         &self,
         cwd: &str,
     ) -> Result<crate::workspace::windows::Directory, AppError> {
-        let dir = crate::workspace::windows::open_thread(cwd).ok_or_else(|| {
-            if self.workspace.get().is_some() {
-                stale()
-            } else {
-                AppError::new(404, "TASK_NOT_FOUND", "Unknown task.")
-            }
-        })?;
+        if let Some((_, id)) = self.workspace.get() {
+            return crate::workspace::windows::open_bound(cwd, id).ok_or_else(stale);
+        }
+        let dir = crate::workspace::windows::open_thread(cwd)
+            .ok_or_else(|| AppError::new(404, "TASK_NOT_FOUND", "Unknown task."))?;
         let (_, expected) = self
             .workspace
             .get_or_init(|| (cwd.to_owned(), dir.id.clone()));
@@ -584,6 +698,7 @@ impl Runtime {
             &permit.state,
             &permit.session,
             StartTask {
+                project: &_pin,
                 cwd,
                 prompt: "",
                 skill_ids: &[],

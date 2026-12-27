@@ -372,12 +372,36 @@ pub fn open_thread(cwd: &str) -> Option<Directory> {
     open_checked(&root.path, path, Some(&root.id))
 }
 
+pub fn account_mode() -> bool {
+    workspaces().is_some_and(|r| r.1 == WorkspaceMode::Account)
+}
+
+/// 只允许使用先前核验并绑定到具体线程的目录身份。
+pub fn open_bound(cwd: &str, expected: &str) -> Option<Directory> {
+    if let Some(dir) = open_thread(cwd).filter(|dir| dir.id == expected) {
+        return Some(dir);
+    }
+    if !account_mode() {
+        return None;
+    }
+    let path = local(cwd)?;
+    recheck(path.ancestors().last()?, cwd, expected)
+}
+
 pub fn configured() -> Option<PathBuf> {
     Some(workspaces()?.select(None)?.path)
 }
 
 pub fn recheck(root: &Path, input: &str, expected: &str) -> Option<Directory> {
-    let dir = open(root, input)?;
+    let dir = if !input.is_empty() && root.parent().is_none() && account_mode() {
+        let path = local(input)?;
+        if !path.starts_with(root) || files::protected(&path) {
+            return None;
+        }
+        open_shared(root, path, None, FILE_SHARE_READ, true)?
+    } else {
+        open(root, input)?
+    };
     (dir.id == expected).then_some(dir)
 }
 

@@ -187,8 +187,12 @@ async fn write_contract() {
     let mode = env::var("JMUX_TEST_LIVE_TUI").ok();
     let live_tui = mode.is_some();
     assert_ne!(live_tui, env::var_os("JMUX_TEST_STORED").is_some());
-    let root = crate::config::workspace_home();
-    let directory = crate::workspace::windows::page(&root, "~", 0, false, "").unwrap();
+    let account = crate::workspace::windows::account_mode();
+    let root = if account {
+        std::env::current_dir().unwrap()
+    } else {
+        crate::config::workspace_home()
+    };
     let owner = state.db.ensure_owner_user();
     let (code, _, _) = state.db.create_pairing_token(60_000);
     state
@@ -247,11 +251,83 @@ async fn write_contract() {
             value
         }
     };
+    let directory = if account {
+        let path = root.to_str().unwrap();
+        let url = reqwest::Url::parse_with_params(
+            "https://jmux.test/",
+            [("drive", &path[..2]), ("prefix", path)],
+        )
+        .unwrap();
+        let query = url.query().unwrap();
+        api(
+            &format!("/api/providers/fs/dir-suggestions?{query}"),
+            Value::Null,
+            200,
+        )
+        .await["data"]
+            .clone()
+    } else {
+        crate::workspace::windows::page(&root, "~", 0, false, "").unwrap()
+    };
     let new_task = |prompt: &str| json!({"operationId":operation(),"kind":"codex","cli":"codex","name":"fixture-task","prompt":prompt,"cwd":root,"directoryId":directory["directoryId"],"permission":"restricted"});
     let create = "/api/providers/dedicated";
     let base = "/api/jmux/codex-tasks";
     let saved = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
     let saved_path = format!("{base}/{saved}");
+    if account {
+        assert!(crate::workspace::windows::open_thread(root.to_str().unwrap()).is_none());
+        let mut request = new_task("fixture-account");
+        request["rootId"] = directory["rootId"].clone();
+        let mut stale = request.clone();
+        stale["operationId"] = json!(operation());
+        stale["rootId"] = json!("drive:C:stale");
+        api(create, stale, 409).await;
+        let mut stale = request.clone();
+        stale["operationId"] = json!(operation());
+        stale["directoryId"] = json!("stale");
+        api(create, stale, 409).await;
+        let file = root.join("项目 文件.txt");
+        fs::write(&file, "test").unwrap();
+        let mut lookup = json!({"cli":"codex","directory":root,"expectedRoot":root,"directoryId":directory["directoryId"],"rootId":directory["rootId"],"query":"项目"});
+        let result = api("/api/providers/initial/files", lookup.clone(), 200).await;
+        assert!(result.to_string().contains("项目 文件.txt"));
+        lookup["directory"] = json!(root.parent().unwrap());
+        api("/api/providers/initial/files", lookup, 404).await;
+        let result = api(create, request.clone(), 201).await;
+        assert_eq!(api(create, request, 201).await, result);
+        let id = result["data"]["id"].as_str().unwrap();
+        wait_for(client, id, "completed", 1).await;
+        let project = root.to_str().unwrap();
+        assert!(client.registry.project_directory(id, project).is_some());
+        assert!(client.registry.project_directory(&saved, project).is_none());
+        let db2 = crate::db::Db::open(&db.join("jmux.db")).unwrap();
+        let reopened = crate::state::AppState::new(db2, state.boot_config.clone());
+        let projects = &reopened.codex.registry;
+        assert!(projects.project_directory(id, project).is_some());
+        assert!(projects.project_directory(&saved, project).is_none());
+        assert!(projects
+            .remember_project(
+                &reopened.db,
+                owner.id + 1,
+                &saved,
+                project,
+                directory["directoryId"].as_str().unwrap()
+            )
+            .is_err());
+        let items = reopened.codex.catalog(None, false).await.unwrap();
+        let items = items["tasks"].as_array().unwrap();
+        assert!(items.iter().any(|v| v["id"] == id));
+        assert!(!items.iter().any(|v| v["id"] == saved));
+        assert_eq!(
+            state
+                .db
+                .config_values_with_prefix("windows-project:v1:")
+                .unwrap()
+                .len(),
+            1
+        );
+        return;
+    }
     // 先独立核实电脑已在等待。此时 JMux 尚未订阅线程。
     let pending = match mode.as_deref() {
         Some("approval") => Some("waitingOnApproval"),

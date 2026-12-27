@@ -60,7 +60,7 @@ pub fn browse_directory(root: &str, relative: &str) -> Result<Directory, AppErro
     if protected(&valid) {
         return Err(unavailable());
     }
-    open_checked(&root, valid, None).ok_or_else(unavailable)
+    open_shared(&root, valid, None, FILE_SHARE_READ, account_mode()).ok_or_else(unavailable)
 }
 
 pub fn workspace_entries(dir: &Directory) -> std::io::Result<fs::ReadDir> {
@@ -142,7 +142,13 @@ pub fn read_file(path: &Path, private: Option<&str>) -> Option<File> {
             exceptions += 1;
         }
     }
-    let _pin = open_checked(parent, parent.to_owned(), None)?;
+    let _pin = open_shared(
+        parent,
+        parent.to_owned(),
+        None,
+        FILE_SHARE_READ,
+        private.is_none() && account_mode(),
+    )?;
     leaf(path, private == Some(".codex"))
 }
 

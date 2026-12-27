@@ -19,7 +19,7 @@ import time
 def candidate():
     result = subprocess.check_output([
         "cargo", "test", "--offline", "--locked", "--bin", "jmux",
-        "--no-run", "--message-format=json",
+        "-j", os.environ.get("CARGO_BUILD_JOBS", "1"), "--no-run", "--message-format=json",
     ], text=True)
     return next(row["executable"] for row in map(json.loads, result.splitlines())
                 if row.get("executable") and row["target"]["name"] == "jmux")
@@ -189,9 +189,11 @@ stream_max_retries = 0
         env["JMUX_WORKSPACE_HOME"] = str(workspace)
         if extra_env:
             env.update(extra_env)
+        if env.get("JMUX_WORKSPACE_MODE") == "account":
+            env.pop("JMUX_WORKSPACE_HOME", None)
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
-                        case, "--nocapture"],
+                        case, "--nocapture", "--test-threads=1"],
                        env=env, cwd=workspace, check=True, timeout=timeout)
         if live:
             assert terminal.poll() is None, "接续时电脑端不应退出"

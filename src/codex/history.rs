@@ -14,7 +14,11 @@ fn scope(cursor: Option<&str>) -> Value {
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
 }
 #[cfg(windows)]
-fn authorized_rows(page: &Value, loaded: Option<&HashSet<&str>>) -> Result<Vec<Value>, AppError> {
+fn authorized_rows(
+    registry: &super::runtime::Registry,
+    page: &Value,
+    loaded: Option<&HashSet<&str>>,
+) -> Result<Vec<Value>, AppError> {
     let mut seen = HashSet::new();
     Ok(page["data"]
         .as_array()
@@ -26,7 +30,7 @@ fn authorized_rows(page: &Value, loaded: Option<&HashSet<&str>>) -> Result<Vec<V
             if loaded.is_some_and(|ids| !ids.contains(id)) || !seen.insert(id) {
                 return None;
             }
-            let _pin = crate::workspace::windows::open_thread(thread["cwd"].as_str()?)?;
+            let _pin = registry.project_directory(id, thread["cwd"].as_str()?)?;
             Some(summary(thread))
         })
         .collect())
@@ -287,7 +291,7 @@ impl CodexTasks {
             params["useStateDbOnly"] = json!(true);
             let visible = self.rpc("thread/list", params).await?;
             let permitted = batch.iter().copied().collect();
-            for mut row in authorized_rows(&visible, Some(&permitted))? {
+            for mut row in authorized_rows(&self.registry, &visible, Some(&permitted))? {
                 let id = row["id"].as_str().ok_or_else(stale)?;
                 let goal = signals.goals.get(id);
                 let loaded = ids.contains(id);
@@ -355,13 +359,16 @@ impl CodexTasks {
         let page = self.rpc("thread/list", params).await?;
         #[cfg(windows)]
         let tasks = {
-            let mut rows = authorized_rows(&page, None)?;
+            let mut rows = authorized_rows(&self.registry, &page, None)?;
             if archived {
                 for row in &mut rows {
-                    let dir = crate::workspace::windows::open_thread(
-                        row["cwd"].as_str().ok_or_else(stale)?,
-                    )
-                    .ok_or_else(stale)?;
+                    let dir = self
+                        .registry
+                        .project_directory(
+                            row["id"].as_str().ok_or_else(stale)?,
+                            row["cwd"].as_str().ok_or_else(stale)?,
+                        )
+                        .ok_or_else(stale)?;
                     row["archiveRevision"] = archive_revision(row, &dir.id);
                 }
             }
@@ -398,7 +405,9 @@ impl CodexTasks {
         {
             return Err(stale());
         }
-        let dir = crate::workspace::windows::open_thread(row["cwd"].as_str().ok_or_else(stale)?)
+        let dir = self
+            .registry
+            .project_directory(id, row["cwd"].as_str().ok_or_else(stale)?)
             .ok_or_else(stale)?;
         if archive_revision(row, &dir.id) != body["archiveRevision"] {
             return Err(stale());

@@ -22,3 +22,13 @@
 | 边界与兼容 | PASS。`windows_account_contract` 经鉴权路由列盘；授权根保持空。`account_drives` 覆盖盘根、中文、敏感目录、错误输入与受限拒绝，原分页和联接测试通过。`volume_policy_and_mapping_identity` 用模拟卷类型和不同映射目标核对身份 |
 
 Windows 增量缓存完成时出现系统错误 5 提示，测试进程退出 0。实物 USB 和网络盘单列 D12，不以模拟结果替代。
+
+## D03
+
+Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和本地模型桩，未连接日常任务。
+
+| 条件 | 结果与证据 |
+| --- | --- |
+| 持久化与隔离 | PASS。`python -X utf8 tests/windows_tasks.py` 8 个隔离场景通过。账号用例用真实目录接口建立新任务，重新打开同一数据库后找回新线程，同目录已有线程不可见，其他用户无法登记。`tests/windows_history.py` 两种存储状态通过 |
+| 失败与去重 | PASS。失效根和目录返回 409，目录外引用 404，同一请求只生成一个登记。原生账号契约、目录组 5 项与 `node web/tests/windows-files.mjs` 均通过。无控制台的 Claude 测试先返回 PTY_START_FAILED，改用独立 Windows 控制台执行 `claude_binding_contract` 退出 0 |
+| 兼容 | PASS。WSL2 格式、严格 Clippy 与 67 项测试通过。实际可移动盘、网络盘及手机联调留给 D12–D14 |

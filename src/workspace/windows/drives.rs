@@ -124,6 +124,19 @@ async fn probe<T: Send + 'static>(
 }
 
 impl Roots {
+    /// 仅新建与初始引用可用动态盘根，已有任务和镜像仍用原显式授权。
+    pub fn launch_root(&self, id: Option<&str>) -> Option<Directory> {
+        if let Some(encoded) = id.and_then(|s| s.strip_prefix("drive:")) {
+            if self.1 != WorkspaceMode::Account {
+                return None;
+            }
+            let (letter, expected) = encoded.split_once(':')?;
+            let path = volume(&format!("{letter}:"))?;
+            return open_shared(&path, path.clone(), Some(expected), FILE_SHARE_READ, true);
+        }
+        self.select(id)
+    }
+
     pub async fn account_page(&self, params: HashMap<String, String>) -> Result<Value, AppError> {
         if self.1 != WorkspaceMode::Account {
             return Err(AppError::new(

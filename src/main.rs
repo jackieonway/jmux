@@ -911,7 +911,12 @@ mod tests {
         assert!(config::require_production_config().is_ok());
         let (state, dir) = test_state();
         let owner = state.db.ensure_owner_user();
-        assert!(!capabilities::can_read_tasks(&state, owner.id + 1));
+        let outsider = state
+            .db
+            .create_user("other", "disabled:passkey-only")
+            .unwrap();
+        assert!(!capabilities::can_read_tasks(&state, outsider.id));
+        let other = auth::generate_token(&state, &outsider, None);
         assert!(workspace::windows::open_thread(dir.to_str().unwrap()).is_none());
         let token = auth::generate_token(&state, &owner, None);
         let app = build_router(state);
@@ -947,6 +952,11 @@ mod tests {
         let drives: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(!drives["data"]["drives"].as_array().unwrap().is_empty());
         assert_eq!(drives["data"]["roots"], serde_json::json!([]));
+        let mut denied = authenticated("/api/providers/fs/dir-suggestions?view=drives");
+        denied
+            .headers_mut()
+            .insert("cookie", format!("jmux_auth={other}").parse().unwrap());
+        assert_eq!(call(&app, denied).await.0, 403);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
