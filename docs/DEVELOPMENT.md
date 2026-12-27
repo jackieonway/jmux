@@ -61,6 +61,8 @@ Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没�
 
 附件回归在相同的临时环境运行 `cargo test --locked --bin jmux private_staging`、`cargo test --locked --bin jmux claude_binding_contract`、`python -X utf8 tests/windows_tasks.py` 和 `node web/tests/windows-uploads.mjs`。原生夹具用随机私有目录验证容量、过期清理和重放。浏览器以合成 File 验证选择器、请求正文大小、断线和转录回执。
 
+Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返回或不可用时显示未知，状态展示不授予文件访问权限。原生运行 `cargo test --locked --bin jmux -- windows_disks`，手机模拟使用 `node web/tests/windows-disks.mjs`。
+
 ### Windows 桌面远程项目
 
 在 Windows 上执行 `jmux codex-remote list`，仅从当前 `CODEX_HOME` 的桌面配置读取项目。每行依次为工作区标识、主机代号、连接配置状态、标签、远程目录。该命令不连接主机。单独确认要给已配对设备开放的项目，在现有启动环境设置 `JMUX_CODEX_REMOTE_WORKSPACES`，值为选中行的第一列，多个值用英文逗号分隔，最多 128 项。保留原有本地工作区设置和 `jmux start` 命令。缺省、空值、通配符和错误格式均关闭远程入口。移除配置并重启即可撤销，主机、端口、身份文件路径或项目目录变更后需重新核对标识。

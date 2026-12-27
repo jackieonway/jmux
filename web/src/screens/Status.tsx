@@ -269,7 +269,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
             d.usedPercent,
             old,
             false,
-            usage(d),
+            valid(d.usedBytes) && valid(d.totalBytes) ? usage(d) : "",
           ),
         )
       : [meter("disk", t("磁盘", "Disk"))]),

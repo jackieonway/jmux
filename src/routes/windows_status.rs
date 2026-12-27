@@ -8,7 +8,10 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use std::{os::windows::ffi::OsStrExt, sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     NetworkManagement::{
@@ -18,7 +21,7 @@ use windows_sys::Win32::{
         },
         Ndis::IfOperStatusUp,
     },
-    Storage::FileSystem::GetDiskFreeSpaceExW,
+    Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives},
     System::{
         SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::GetSystemTimes,
@@ -48,20 +51,89 @@ fn usage(total: u64, free: u64) -> Option<Value> {
     )
 }
 
-fn workspace_disk() -> Option<Value> {
-    let workspace = crate::workspace::windows::configured()?;
-    let drive = workspace.ancestors().last()?;
-    let name: Vec<u16> = drive.as_os_str().encode_wide().chain([0]).collect();
+// windows-sys 将此函数放在独立的 Diagnostics::Debug 功能下。
+// 只在专用查询线程抑制无介质等系统错误弹窗，不修改整个进程的错误模式。
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadErrorMode(mode: u32, previous: *mut u32) -> i32;
+}
+
+fn disk_usage(letter: u8) -> Option<Value> {
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
     let (mut total, mut free) = (0, 0);
-    // SAFETY: 固定盘根路径以 NUL 终止，容量仅对当前用户计算。
-    if unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) }
-        == 0
-    {
-        return None;
+    // SAFETY: 仅传入 A 到 Z 的盘根和有效的输出缓冲区，不展开网络路径。
+    // 线程完成本次查询后退出，不复用于其他 API。
+    unsafe {
+        if SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) == 0
+            || GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) == 0
+        {
+            return None;
+        }
     }
-    let mut disk = usage(total, free)?;
-    disk["id"] = json!(drive.to_str()?.trim_end_matches('\\'));
-    Some(disk)
+    usage(total, free)
+}
+
+struct DiskProbe {
+    letter: u8,
+    started: Instant,
+    result: OnceLock<Option<Value>>,
+}
+
+impl DiskProbe {
+    fn start(letter: u8) -> Arc<Self> {
+        let probe = Arc::new(Self {
+            letter,
+            started: Instant::now(),
+            result: OnceLock::new(),
+        });
+        let worker = probe.clone();
+        if std::thread::Builder::new()
+            .name("windows-disk".into())
+            .spawn(move || {
+                let _ = worker.result.set(disk_usage(letter));
+            })
+            .is_err()
+        {
+            let _ = probe.result.set(None);
+        }
+        probe
+    }
+
+    fn snapshot(&self) -> Value {
+        // 不等待慢盘。无介质、无权限或尚未返回时沿用可选容量字段。
+        let mut row = match self.result.get() {
+            Some(Some(data)) => data.clone(),
+            _ => json!({}),
+        };
+        row["id"] = json!(format!("{}:", char::from(self.letter)));
+        row
+    }
+}
+
+fn drive_letters(mask: u32) -> impl Iterator<Item = u8> {
+    (b'A'..=b'Z').filter(move |letter| mask & (1 << (*letter - b'A')) != 0)
+}
+
+fn probe_disks() -> Vec<Arc<DiskProbe>> {
+    // 不向 Tokio 阻塞池提交可能长期阻塞的驱动调用。每个盘符最多一个
+    // 在途查询，相邻请求共用本次结果，拔掉的盘符在下一次枚举时即消失。
+    static PROBES: [Mutex<Option<Arc<DiskProbe>>>; 26] = [const { Mutex::new(None) }; 26];
+    // SAFETY: GetLogicalDrives 无参数，仅返回当前登录会话的盘符位图。
+    drive_letters(unsafe { GetLogicalDrives() })
+        .map(|letter| {
+            let mut slot = PROBES[usize::from(letter - b'A')].lock().unwrap();
+            if let Some(probe) = slot.as_ref() {
+                if probe.result.get().is_none() || probe.started.elapsed() < Duration::from_secs(1)
+                {
+                    return probe.clone();
+                }
+            }
+            let probe = DiskProbe::start(letter);
+            *slot = Some(probe.clone());
+            probe
+        })
+        .collect()
 }
 
 fn interfaces() -> Interfaces {
@@ -94,6 +166,7 @@ fn interfaces() -> Interfaces {
 }
 
 fn sample(network: &NetworkSampler) -> Value {
+    let disks = probe_disks();
     let start = cpu_times();
     std::thread::sleep(Duration::from_millis(200));
     let percent = start.zip(cpu_times()).and_then(|((i, t), (idle, total))| {
@@ -111,7 +184,7 @@ fn sample(network: &NetworkSampler) -> Value {
     };
     let uptime = unsafe { GetTickCount64() } / 1000;
     json!({"environment":"Windows x64","uptimeSeconds":uptime,"cpu":{"usagePercent":percent},
-        "network":network.sample(interfaces()),"memory":memory,"disks":workspace_disk().into_iter().collect::<Vec<_>>()})
+        "network":network.sample(interfaces()),"memory":memory,"disks":disks.iter().map(|disk| disk.snapshot()).collect::<Vec<_>>()})
 }
 
 pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -219,4 +292,62 @@ fn windows_live_network() {
     for key in ["rxBytesPerSecond", "txBytesPerSecond"] {
         assert!(second["network"][key].as_f64().is_some_and(|n| n >= 0.0));
     }
+}
+
+#[test]
+fn windows_disks_partial_results() {
+    assert_eq!(
+        drive_letters(u32::MAX).collect::<Vec<_>>(),
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    );
+    assert_eq!(drive_letters(0).count(), 0);
+    let probes: Vec<_> = drive_letters((1 << 2) | (1 << 3) | (1 << 4) | (1 << 25))
+        .map(|letter| DiskProbe {
+            letter,
+            started: Instant::now(),
+            result: OnceLock::new(),
+        })
+        .collect();
+    // C 正常、D 仍在等待、E 无介质、Z 正常。单个空结果不能截断后面的盘。
+    probes[0].result.set(usage(100, 25)).unwrap();
+    probes[2].result.set(None).unwrap();
+    probes[3].result.set(usage(80, 80)).unwrap();
+    let rows: Vec<_> = probes.iter().map(DiskProbe::snapshot).collect();
+    assert_eq!(rows[0]["usedPercent"], 75.0);
+    assert_eq!(rows[1], json!({"id":"D:"}));
+    assert_eq!(rows[2], json!({"id":"E:"}));
+    assert_eq!(rows[3]["id"], "Z:");
+    assert_eq!(rows[3]["usedBytes"], 0);
+    probes[1].result.set(usage(40, 10)).unwrap();
+    assert_eq!(probes[1].snapshot()["totalBytes"], 40);
+}
+
+#[test]
+fn windows_disks_enumerate() {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDriveStringsW;
+    let mut paths = [0u16; 26 * 4 + 1];
+    // SAFETY: 缓冲区长度按 UTF-16 码元传入，包含每个盘根和末尾的两个 NUL。
+    let len = unsafe { GetLogicalDriveStringsW(paths.len() as u32, paths.as_mut_ptr()) } as usize;
+    assert!(len > 0 && len < paths.len());
+    let mut expected: Vec<_> = paths[..len]
+        .split(|unit| *unit == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf16(&name[..2]).unwrap().to_ascii_uppercase())
+        .collect();
+    expected.sort();
+    let system = sample(&NetworkSampler::default());
+    let disks = system["disks"].as_array().unwrap();
+    let actual: Vec<_> = disks.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(actual, expected);
+    for disk in disks {
+        assert!(disk.as_object().unwrap().keys().all(|key| matches!(
+            key.as_str(),
+            "id" | "totalBytes" | "usedBytes" | "usedPercent"
+        )));
+        if let Some(total) = disk["totalBytes"].as_u64() {
+            assert!(total > 0 && disk["usedBytes"].as_u64().unwrap() <= total);
+            assert!((0.0..=100.0).contains(&disk["usedPercent"].as_f64().unwrap()));
+        }
+    }
+    println!("Windows 原生盘符枚举一致，共 {} 个", disks.len());
 }
