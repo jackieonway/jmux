@@ -254,7 +254,7 @@ pub fn prepare(create: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn health(client: &reqwest::Client, origin: &str) -> Option<String> {
+pub(crate) async fn health(client: &reqwest::Client, origin: &str) -> Option<String> {
     let mut response = client.get(format!("{origin}/health")).send().await.ok()?;
     if response.status() != 200 {
         return None;

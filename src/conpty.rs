@@ -132,7 +132,7 @@ fn pipe() -> io::Result<(File, File)> {
     }
 }
 
-fn new_job() -> io::Result<OwnedHandle> {
+pub(crate) fn new_job() -> io::Result<OwnedHandle> {
     // SAFETY: 匿名 Job 只有一个所有者，失败路径同样关闭句柄。
     unsafe {
         let h = CreateJobObjectW(null(), null());

@@ -4,6 +4,7 @@ mod autostart;
 mod pairing;
 mod projects;
 mod settings;
+mod tunnel;
 use crate::{config, state::AppState, windows_data};
 pub use settings::{capture_environment, restart_if_requested};
 use sha2::{Digest, Sha256};
@@ -46,6 +47,7 @@ const NOTE: usize = 112;
 type Action = Box<dyn FnOnce(HWND) + Send>;
 
 struct Host {
+    tunnel: Mutex<Option<tokio::task::JoinHandle<()>>>,
     runtime: tokio::runtime::Handle,
     queue: Mutex<Vec<Action>>,
     height: AtomicU32,
@@ -126,6 +128,7 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
     if tray {
         let silent = args.iter().any(|v| v == "--autostart");
         HOST.set(Host {
+            tunnel: Mutex::new(None),
             runtime: tokio::runtime::Handle::current(),
             queue: Mutex::new(Vec::new()),
             height: AtomicU32::new(378),
@@ -176,6 +179,9 @@ pub fn ready(state: &Arc<AppState>, bind: &str) {
         let _ = ui.state.set(Arc::downgrade(state));
         *ui.status.lock().unwrap() = format!("本机服务正在运行    {bind}");
         notify(REFRESH);
+        let config = state.boot_config.clone();
+        let boot = state.boot_id.clone();
+        *ui.tunnel.lock().unwrap() = Some(ui.runtime.spawn(tunnel::manage(config, boot)));
     }
 }
 pub async fn unavailable(message: String) {
@@ -187,6 +193,11 @@ pub async fn unavailable(message: String) {
 pub async fn wait_for_exit() -> bool {
     if let Some(ui) = HOST.get() {
         ui.stop.notified().await;
+        let tunnel = ui.tunnel.lock().unwrap().take();
+        if let Some(task) = tunnel {
+            task.abort();
+            let _ = task.await;
+        }
         true
     } else {
         false
@@ -411,7 +422,7 @@ fn page(hwnd: HWND, height: i32) {
     }
 }
 fn home(hwnd: HWND) {
-    page(hwnd, 460);
+    page(hwnd, 476);
     button(hwnd, projects::PROJECTS, "管理项目授权", [24, 172, 190, 36]);
     button(hwnd, projects::DESKTOP, "打开共享桌面", [226, 172, 210, 36]);
     button(hwnd, SETTINGS, "访问设置", [24, 220, 190, 36]);
@@ -436,9 +447,11 @@ fn home(hwnd: HWND) {
     );
     button(hwnd, access::DEVICES, "设备与诊断", [24, 266, 190, 36]);
     button(hwnd, access::PAUSE, "暂停手机访问", [226, 266, 210, 36]);
-    button(hwnd, STARTUP, "登录后自动启动", [24, 352, 152, 36]);
-    button(hwnd, MINIMIZE, "收起到托盘", [190, 352, 132, 36]);
-    button(hwnd, EXIT, "退出", [336, 352, 100, 36]);
+    button(hwnd, tunnel::NETWORK, "网络接入", [24, 310, 190, 36]);
+    settings::label(hwnd, tunnel::STATUS, &tunnel::status(), [226, 312, 210, 42]);
+    button(hwnd, STARTUP, "登录后自动启动", [24, 371, 152, 36]);
+    button(hwnd, MINIMIZE, "收起到托盘", [190, 371, 132, 36]);
+    button(hwnd, EXIT, "退出", [336, 371, 100, 36]);
     refresh(hwnd);
 }
 fn dispatch(hwnd: HWND) {
@@ -532,6 +545,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             _ => {}
         },
         WM_COMMAND => match wparam & 0xffff {
+            tunnel::NETWORK => tunnel::open(hwnd),
+            tunnel::SAVE => tunnel::save(hwnd),
             access::DEVICES => access::open(hwnd),
             access::PAUSE => access::toggle(hwnd),
             access::REVOKE => access::revoke(hwnd),

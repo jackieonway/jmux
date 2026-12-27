@@ -325,3 +325,7 @@ install.sh
 - 浏览器和 CLI 测试使用隔离 HOME、临时端口、本地模型桩与虚拟 Passkey。
 - 发布前运行 `cargo fmt --check`、`clippy -D warnings`、测试和静态资源校验。
 - 修改前端后必须重新构建 `web/dist`，因为 Rust 二进制依赖其中的摘要清单。
+
+### Windows 隧道离线验证
+
+在独立测试用户下运行 `cargo test --locked -j 1 --bin jmux -- managed_credentials --test-threads=1`，使用随机测试项核对当前用户凭据读写与删除。用 `cargo test --locked -j 1 --bin jmux --no-run` 输出的测试程序绝对路径执行 `python -X utf8 tests/windows_tunnel.py <测试程序路径>`。夹具用系统 .NET Framework 4 的 csc 在临时目录生成离线子进程，检查同名冲突、离线退出、进程归属和模板清理。实际 frps 连接与手机访问另行验证。

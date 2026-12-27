@@ -84,3 +84,7 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 | 暂停及恢复 | PASS。独立控制台 `shell_contract` 建立实际事件与 Shell 两种 Upgrade 连接。暂停后均关闭，业务请求 503、健康 200；恢复后旧凭据 401，重新认证接回原终端并回显。`tests/windows_remote_control.py` 四组含远程视图暂停和过期拒绝通过 |
 | 撤销与导出 | PASS。`tray_pause_and_revoke`、`tray_download_revocation` 验证双设备、独立版本、未用配对、票据及撤销范围。`tests/windows_tray.py` 解析导出 JSON 并核对字段白名单。按钮截图在 `target/windows-desktop/d08/` |
 | 回归 | PASS。WSL2 格式、严格 Clippy 和 67 项测试通过。未对真实设备和服务执行暂停或撤销 |
+
+## D09
+
+Win11 原生 debug 下 tests/windows_tray.py 核对已有 HTTPS 模式、未勾选、空密码、默认端口、返回和单例。合成图保留在本地 target/windows-desktop/d09/{tray,network}.png。managed_credentials 随机测试项的创建、读回、删除及复查通过。tests/windows_tunnel.py 用隔离的 C# 进程切换冲突、离线退出、再次冲突及运行状态，检查参数和环境、拒绝无关文件、清理同实例遗留模板、任务取消释放 Job、同名外部进程仍运行。模板无明文，仅向本次子进程提供令牌。沿用 D06 每次配对前核验，未连接真实 frps，网络切换与外部兼容性留 D13。WSL2 fmt、严格 Clippy、67 项测试通过。

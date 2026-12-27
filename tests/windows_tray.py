@@ -119,6 +119,13 @@ def check_tray(binary,tmp):
         user.GetNextDlgTabItem.argtypes=[w.HWND,w.HWND,w.BOOL]
         assert user.GetNextDlgTabItem(h,user.GetDlgItem(h,103),False)==user.GetDlgItem(h,104)
         capture(h,"tray")
+        invoke(h,601)
+        wait(lambda:user.GetDlgItem(h,605))
+        assert not user.SendMessageW(user.GetDlgItem(h,604),0xf0,0,0)
+        assert text(h,612)=="7000" and not text(h,605)
+        capture(h,"network")
+        invoke(h,111)
+        wait(lambda:port in text(h,105))
         invoke(h,401)
         wait(lambda:"first" in text(h,410))
         invoke(h,405)

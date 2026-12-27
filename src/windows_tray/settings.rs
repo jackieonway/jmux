@@ -278,12 +278,19 @@ pub(super) fn validate_save(changes: &Updates) -> Result<(), String> {
     Ok(())
 }
 pub(super) fn apply(hwnd: HWND, id: usize, changes: Updates) {
+    apply_with(hwnd, id, move || validate_save(&changes))
+}
+pub(super) fn apply_with(
+    hwnd: HWND,
+    id: usize,
+    save: impl FnOnce() -> Result<(), String> + Send + 'static,
+) {
     unsafe {
         EnableWindow(GetDlgItem(hwnd, id as i32), 0);
     }
     text(hwnd, NOTE, "正在检查配置…");
     host().runtime.spawn_blocking(move || {
-        let result = validate_save(&changes);
+        let result = save();
         post(move |h| {
             unsafe {
                 EnableWindow(GetDlgItem(h, id as i32), 1);
