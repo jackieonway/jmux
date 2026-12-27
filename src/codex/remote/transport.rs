@@ -1,0 +1,235 @@
+//! Windows 远程只读历史。SSH 子进程与 WebSocket 由同一个 Connection 持有。
+use crate::{config::RUNNING_VERSION, errors::AppError};
+use futures_util::SinkExt;
+use serde_json::{json, Value};
+use std::{
+    ffi::OsString,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{join, Join},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+use tokio_tungstenite::{
+    client_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
+use windows_sys::Win32::System::{
+    SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
+};
+
+const LIMIT: usize = 32 * 1024 * 1024;
+// 远端命令不拼接主机、密钥、线程或请求内容。仅缺少 PATH 入口时使用登录 shell。
+const PROXY: &str = "if command -v codex >/dev/null 2>&1; then exec codex app-server proxy; else exec bash -lc 'exec codex app-server proxy'; fi";
+
+type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
+pub(super) struct Connection {
+    socket: Socket,
+    next_id: i64,
+    // 超时、握手失败和调用方取消都会释放管道并终止本次 ssh.exe。
+    _ssh: Child,
+}
+
+fn offline() -> AppError {
+    AppError::new(503, "CODEX_REMOTE_OFFLINE", "无法连接远程 Codex 控制服务。")
+}
+
+fn system_directory() -> Result<PathBuf, AppError> {
+    let mut path = vec![0u16; 32768];
+    // SAFETY: 系统按 UTF-16 码元写入，使用前校验返回长度。
+    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 || len >= path.len() {
+        return Err(offline());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..len])))
+}
+
+fn ssh_command(hostname: &str, port: u16, identity: &Path) -> Result<Command, AppError> {
+    let system = system_directory()?;
+    let windows = system.parent().ok_or_else(offline)?;
+    if !system.is_absolute() || !identity.is_absolute() || port == 0 {
+        return Err(offline());
+    }
+    let mut cmd = Command::new(system.join("OpenSSH").join("ssh.exe"));
+    cmd.current_dir(&system)
+        .env_clear()
+        .env("SystemRoot", windows)
+        .env("WINDIR", windows)
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .args(["-T", "-F", "none"]);
+    // 保留该 Windows 用户的主机信任库位置，不继承 JMux 密钥、代理或 SSH agent。
+    for name in ["USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for setting in [
+        "BatchMode=yes",
+        "ConnectTimeout=6",
+        "IdentitiesOnly=yes",
+        "IdentityAgent=none",
+        "PreferredAuthentications=publickey",
+        "StrictHostKeyChecking=yes",
+        "UpdateHostKeys=no",
+        "ClearAllForwardings=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+    ] {
+        cmd.args(["-o", setting]);
+    }
+    cmd.arg("-i")
+        .arg(identity)
+        .arg("-p")
+        .arg(port.to_string())
+        .args(["--", hostname, PROXY]);
+    Ok(cmd)
+}
+
+async fn send(socket: &mut Socket, frame: Value) -> Result<(), AppError> {
+    let text = frame.to_string();
+    if text.len() > LIMIT {
+        return Err(AppError::new(
+            413,
+            "CODEX_REMOTE_TOO_LARGE",
+            "远程读取请求过大。",
+        ));
+    }
+    socket
+        .send(Message::text(text))
+        .await
+        .map_err(|_| offline())
+}
+
+pub(super) async fn connect(
+    hostname: &str,
+    port: u16,
+    identity: &Path,
+) -> Result<Connection, AppError> {
+    // 只读元数据，拒绝缺失、跨用户、重解析或多链接密钥。防止 SSH 找不到
+    // 显式身份后改用默认密钥。私钥内容由系统 SSH 独立读取。
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
+    };
+    let pin = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(identity)
+        .map_err(|_| offline())?;
+    if !crate::workspace::windows::quota_file(&pin, identity) {
+        return Err(offline());
+    }
+    let mut ssh = ssh_command(hostname, port, identity)?
+        .spawn()
+        .map_err(|_| offline())?;
+    let stdout = ssh.stdout.take().ok_or_else(offline)?;
+    let stdin = ssh.stdin.take().ok_or_else(offline)?;
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(LIMIT))
+        .max_message_size(Some(LIMIT));
+    let (mut socket, _) =
+        client_async_with_config("ws://localhost/", join(stdout, stdin), Some(config))
+            .await
+            .map_err(|_| offline())?;
+    send(
+        &mut socket,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"clientInfo":{"name":"jmux","title":"JMux","version":RUNNING_VERSION}}}),
+    )
+    .await?;
+    crate::codex::read_response(&mut socket, 1).await?;
+    send(
+        &mut socket,
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    )
+    .await?;
+    Ok(Connection {
+        socket,
+        next_id: 2,
+        _ssh: ssh,
+    })
+}
+
+fn allowed(method: &str) -> bool {
+    matches!(method, "thread/list" | "thread/turns/list")
+}
+
+impl Connection {
+    pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
+        if !allowed(method) {
+            return Err(AppError::new(
+                403,
+                "CODEX_REMOTE_READ_ONLY",
+                "仅支持读取远程会话。",
+            ));
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or_else(offline)?;
+        send(
+            &mut self.socket,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await?;
+        crate::codex::read_response(&mut self.socket, id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_transport_scope() {
+        for method in ["thread/list", "thread/turns/list"] {
+            assert!(allowed(method));
+        }
+        for method in [
+            "thread/read",
+            "thread/resume",
+            "turn/start",
+            "turn/steer",
+            "thread/archive",
+            "thread/read/",
+            "account/read",
+            "initialize",
+            "thread/list\n",
+        ] {
+            assert!(!allowed(method));
+        }
+        let identity = Path::new(r"C:\fixture user\key");
+        let command = ssh_command("fixture@host", 2222, identity).unwrap();
+        let cmd = command.as_std();
+        assert_eq!(
+            Path::new(cmd.get_program()),
+            system_directory().unwrap().join("OpenSSH").join("ssh.exe")
+        );
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(&args[..3], &["-T", "-F", "none"]);
+        assert!(args.ends_with(&[
+            "-i",
+            identity.to_str().unwrap(),
+            "-p",
+            "2222",
+            "--",
+            "fixture@host",
+            PROXY
+        ]));
+        for option in [
+            "StrictHostKeyChecking=yes",
+            "UpdateHostKeys=no",
+            "BatchMode=yes",
+            "IdentitiesOnly=yes",
+            "IdentityAgent=none",
+            "ClearAllForwardings=yes",
+        ] {
+            assert!(args.windows(2).any(|pair| pair == ["-o", option]));
+        }
+    }
+}

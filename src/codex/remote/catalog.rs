@@ -1,0 +1,231 @@
+//! 仅在本机解析桌面的项目和已保存的连接。手机只持有工作区指纹。
+use super::*;
+use crate::workspace::windows::{quota_file, read_file};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const ENV: &str = "JMUX_CODEX_REMOTE_WORKSPACES";
+const LIMIT: u64 = 16 * 1024 * 1024;
+
+pub(super) struct Host {
+    pub hostname: String,
+    pub port: u16,
+    pub identity: PathBuf,
+}
+
+pub(super) struct Workspace {
+    pub id: String,
+    pub cwd: String,
+    pub host: Option<Host>,
+    label: String,
+    alias: String,
+}
+
+impl Workspace {
+    pub fn public(&self) -> Value {
+        json!({"id":self.id,"host":self.alias,"label":self.label,"available":self.host.is_some()})
+    }
+}
+
+fn name<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+}
+
+fn target(v: &Value) -> Option<Host> {
+    if v["source"] != "codex-managed" {
+        return None;
+    }
+    let hostname = name(v, "hostname")?;
+    let (user, host) = hostname.split_once('@')?;
+    if [user, host].iter().any(|s| {
+        s.is_empty()
+            || s.starts_with('-')
+            || !s
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }) {
+        return None;
+    }
+    let port = u16::try_from(v["sshPort"].as_u64()?)
+        .ok()
+        .filter(|n| *n != 0)?;
+    let key = name(v, "identity")?;
+    // 排除 UNC、设备名、替换标记和相对组件，密钥由系统 SSH 读取。
+    let bytes = key.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || &bytes[1..3] != b":\\"
+        || key[3..].contains([':', '/', '%', '$', '"', '*', '?', '<', '>', '|'])
+        || key[3..]
+            .split('\\')
+            .any(|p| p.is_empty() || p.ends_with(['.', ' ']))
+    {
+        return None;
+    }
+    Some(Host {
+        hostname: hostname.into(),
+        port,
+        identity: key.into(),
+    })
+}
+
+fn projects(data: &Value) -> Option<Vec<Workspace>> {
+    let hosts = data["codex-managed-remote-connections"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let projects = data["remote-projects"].as_array()?;
+    if projects.len() > 1024 || hosts.len() > 128 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    Some(
+        projects
+            .iter()
+            .filter_map(|p| {
+                let id = name(p, "hostId")?;
+                let cwd = p["remotePath"].as_str()?;
+                if !cwd.starts_with('/')
+                    || cwd.len() > 4096
+                    || cwd.chars().any(char::is_control)
+                    || cwd[1..]
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | ".."))
+                    || !seen.insert((id, cwd))
+                {
+                    return None;
+                }
+                let mut matches = hosts.iter().filter(|h| h["hostId"] == id);
+                let host = matches
+                    .next()
+                    .and_then(target)
+                    .filter(|_| matches.next().is_none());
+                let target = host
+                    .as_ref()
+                    .map(|h| json!([h.hostname, h.port, h.identity]));
+                let label = name(p, "label").unwrap_or(cwd.rsplit('/').next()?);
+                Some(Workspace {
+                    id: digest(json!(["workspace", id, cwd, target])),
+                    alias: format!("SSH · {}", &digest(json!(id))[..6]),
+                    cwd: cwd.into(),
+                    label: label.chars().take(120).collect(),
+                    host,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn load(home: &Path) -> Option<Vec<Workspace>> {
+    let path = home.join(".codex-global-state.json");
+    let file = read_file(&path, Some(".codex"))?;
+    if !quota_file(&file, &path) || file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    projects(&serde_json::from_slice(&bytes).ok()?)
+}
+
+fn allowlist(input: &str) -> Option<HashSet<&str>> {
+    let ids: HashSet<_> = input.split(',').map(str::trim).collect();
+    (ids.len() <= 128 && ids.iter().all(|id| valid_id(id))).then_some(ids)
+}
+
+pub(crate) fn enabled() -> bool {
+    std::env::var(ENV).is_ok_and(|s| allowlist(&s).is_some())
+}
+
+pub(super) async fn authorized(
+    client: &super::super::CodexTasks,
+) -> Result<Vec<Workspace>, AppError> {
+    let home = client
+        .socket_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(denied)?
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        let allowed = std::env::var(ENV).map_err(|_| denied())?;
+        let ids = allowlist(&allowed).ok_or_else(denied)?;
+        let mut list = load(&home)
+            .ok_or_else(|| AppError::new(503, "CODEX_REMOTE_CONFIG", "无法读取桌面远程项目。"))?;
+        list.retain(|p| ids.contains(p.id.as_str()));
+        Ok(list)
+    })
+    .await
+    .map_err(|_| denied())?
+}
+
+pub(crate) fn list_local() -> i32 {
+    let client = super::super::CodexTasks::new();
+    let Some(list) = client
+        .socket_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(load)
+    else {
+        eprintln!("无法读取当前用户的桌面远程项目。");
+        return 1;
+    };
+    for p in list {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            p.id,
+            p.alias,
+            if p.host.is_some() {
+                "已配置"
+            } else {
+                "缺少连接"
+            },
+            p.label,
+            p.cwd
+        );
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_projects_and_rebind() {
+        let h = json!({"hostId":"h","source":"codex-managed","hostname":"alice@example.org","sshPort":22,"identity":r"C:\Users\test\.ssh\k"});
+        let mut data = json!({"codex-managed-remote-connections":[h],"remote-projects":[
+            {"hostId":"h","remotePath":"/one/repo","label":"repo"},
+            {"hostId":"h","remotePath":"/one/repo"},
+            {"hostId":"h2","remotePath":"/one/repo"},
+            {"hostId":"h","remotePath":"/one/../secret"}]});
+        let list = projects(&data).unwrap();
+        assert_eq!(list.len(), 2);
+        let first = &list[0];
+        assert!(first.host.is_some() && list[1].host.is_none());
+        assert_ne!(first.id, list[1].id);
+        let info = first.public().to_string();
+        for s in ["alice", "example.org", "Users", "/one/", "identity"] {
+            assert!(!info.contains(s));
+        }
+        for s in ["", "*", "abc", &format!("{},*", first.id)] {
+            assert!(allowlist(s).is_none());
+        }
+        let allowed = allowlist(&first.id).unwrap();
+        data["codex-managed-remote-connections"][0]["sshPort"] = json!(2222);
+        assert!(!allowed.contains(projects(&data).unwrap()[0].id.as_str()));
+        for bad in ["-J", "user@-oProxyCommand", "user@host;ls", "user@host\n"] {
+            let mut bad_host = h.clone();
+            bad_host["hostname"] = json!(bad);
+            assert!(target(&bad_host).is_none());
+        }
+        for path in [r"\\host\share\k", r"C:\foo\..\k", r"D:\a:k", "k"] {
+            let mut bad_host = h.clone();
+            bad_host["identity"] = json!(path);
+            assert!(target(&bad_host).is_none());
+        }
+    }
+}

@@ -15,6 +15,8 @@ pub(crate) mod desktop;
 #[cfg(windows)]
 mod desktop_bridge;
 #[cfg(windows)]
+pub(crate) mod remote;
+#[cfg(windows)]
 mod windows_control;
 #[cfg(windows)]
 use windows_control::{connect_control, ControlStream};

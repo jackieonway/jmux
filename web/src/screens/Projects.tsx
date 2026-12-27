@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ProjectSource, RemoteProjects } from "./RemoteProjects";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
@@ -30,21 +31,28 @@ function projectLabels(paths:string[]) {
   return suffixes.map((row,i)=>row.slice(0,-1).find(name=>counts.get(name)===1) ?? paths[i]);
 }
 
-export function Projects({
-  go,
-  openTerminals,
-  t,
-  catalog,
-  isActive,
-  server,
-}: {
+type ProjectProps = {
   go: (path: string) => void;
   openTerminals: () => void;
   t: Translate;
   catalog: boolean;
   isActive: boolean;
   server: Server;
-}) {
+};
+
+export function Projects(props: ProjectProps) {
+  const [remote, select] = useState(false);
+  const enabled = props.server.capabilities.remoteCodex === true;
+  // 卸载另一来源，取消在途请求及轮询。远程标识不会交给本地任务路由。
+  if (enabled && remote) return props.isActive
+    ? <RemoteProjects key={props.server.bootId} t={props.t} local={() => select(false)} />
+    : null;
+  return <LocalProjects {...props} remote={enabled ? () => select(true) : undefined} />;
+}
+
+function LocalProjects({ go, openTerminals, t, catalog, isActive, server, remote }:
+  ProjectProps & { remote?: () => void }) {
+  const [workspace, choose] = useState("");
   const [archiveMode, setArchiveMode] = useState(false);
   const online = !!server.capabilities.codexControl;
   const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
@@ -106,8 +114,15 @@ export function Projects({
   const activity = server.platform === "windows" && server.capabilities.contractVersion === 1
     ? active.failed || active.busy ? "unavailable" : "complete"
     : undefined;
+  const rows = archiveMode ? mergeTasks([], library.rows)
+    : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id));
+  const options = new Map<string, string>();
+  if (remote) for (const row of rows) {
+    if (row.projectId) options.set(row.projectId, row.projectPath || row.projectId);
+  }
+  const current = options.has(workspace) ? workspace : "";
   const { controls, visible } = useFilter(
-    archiveMode ? mergeTasks([], library.rows) : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id)),
+    current ? rows.filter(row => row.projectId === current) : rows,
     t,
     true,
     archiveMode,
@@ -173,6 +188,8 @@ export function Projects({
           <Icon name="refresh" />
         </button>
       </header>
+      {remote && <ProjectSource t={t} remote={false} toggle={remote} disabled={!!archiving}
+        options={options} value={current} select={id => { choose(id); reveal(""); setArchiveError(""); }} />}
       {unavailable && <div className="notice" role="status">
         <p>{t("Codex 控制服务不可用，恢复后请刷新。", "Codex control is unavailable. Refresh when the service is back.")}</p>
         {server.capabilities.terminalWrite && <button type="button" onClick={openTerminals}>
@@ -180,7 +197,7 @@ export function Projects({
         </button>}
       </div>}
       <ArchiveScope t={t} archived={archiveMode} disabled={!online || !!archiving}
-        select={value => { setArchiveMode(value); reveal(""); setArchiveError(""); }} />
+        select={value => { choose(""); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
       {archiveError && <p role="alert">{archiveError}</p>}

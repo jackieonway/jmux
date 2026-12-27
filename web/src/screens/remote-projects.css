@@ -1,0 +1,43 @@
+.project-source {
+  display: grid;
+  margin: 12px var(--session-inset) 0;
+  gap: 10px;
+}
+.project-source label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.project-source select {
+  flex: 1;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 16px;
+  text-overflow: ellipsis;
+}
+.remote-project {
+  overflow-wrap: anywhere;
+  padding-bottom: 16px;
+}
+.remote-project h2,
+.remote-project > p,
+.remote-project article {
+  margin-block: 8px 12px;
+}
+.remote-project article {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  line-height: 1.6;
+}
+.remote-project article strong {
+  color: var(--accent);
+  font-size: 13px;
+}
+.remote-project article p {
+  margin-top: 4px;
+  white-space: pre-wrap;
+}

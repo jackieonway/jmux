@@ -13,6 +13,7 @@ export type Server = {
     taskGoal?: boolean;
     taskArchive?: boolean;
     codexControl?: boolean;
+    remoteCodex?: boolean;
     fileRead?: boolean;
     download?: boolean;
     quota?: boolean;
@@ -43,6 +44,7 @@ export function normalizeServer(server: Server): Server {
     taskArchive: enabled(c.taskArchive),
     taskWrite: enabled(c.taskRead) && c.taskWrite === true,
     codexControl: enabled(c.codexControl),
+    remoteCodex: c.remoteCodex === true,
     fileRead: enabled(c.fileRead),
     download: enabled(c.fileRead) && (c.download === true || (c.download === undefined && server.platform !== "windows")),
     quota: enabled(c.quota),

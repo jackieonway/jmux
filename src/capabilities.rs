@@ -100,6 +100,9 @@ fn task_route(path: &str) -> bool {
     matches!(
         path,
         "/api/jmux/codex-tasks"
+            | "/api/jmux/codex-remote"
+            | "/api/jmux/codex-remote/{workspace}"
+            | "/api/jmux/codex-remote/{workspace}/{thread}"
             | "/api/jmux/codex-tasks/catalog"
             | "/api/jmux/codex-tasks/{id}"
             | "/api/jmux/codex-tasks/{id}/history"
@@ -149,11 +152,15 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let files = read || (Terminal.enabled() && crate::workspace::windows::workspaces().is_some());
     #[cfg(not(windows))]
     let files = linux;
+    #[cfg(windows)]
+    let remote = read && session.credential_id.is_some() && crate::codex::remote::enabled();
+    #[cfg(not(windows))]
+    let remote = false;
     let control = read && transport == "ready";
     let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), read);
     Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
-        "contractVersion":1,"taskRead":read,"codexControl":control,
+        "contractVersion":1,"taskRead":read,"codexControl":control,"remoteCodex":remote,
         "taskTerminal":linux || (control && Terminal.enabled()),"taskModels":read,"taskGoal":read,"taskArchive":linux || (control && Task.enabled()),
         "fileRead":files,"download":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),

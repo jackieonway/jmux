@@ -138,7 +138,7 @@ fn show_help() {
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
     #[cfg(windows)]
     println!(
-        "  codex-desktop              打开 Windows 桌面版，优先连接已就绪的本机 Codex 共享服务\n  codex-desktop serve        使用桌面包内置 Codex 在前台提供本地共享端点"
+        "  codex-remote list          列出可单独授权的桌面远程工作区及标识\n  codex-desktop              打开 Windows 桌面版，优先连接已就绪的本机 Codex 共享服务\n  codex-desktop serve        使用桌面包内置 Codex 在前台提供本地共享端点"
     );
     #[cfg(windows)]
     println!("  mirror start codex|claude  新建本机终端并明确接入只读镜像\n  mirror list                查看接入标识\n  mirror remove <UUID>       撤销只读镜像并保留本机终端");
@@ -736,6 +736,11 @@ pub async fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        #[cfg(windows)]
+        "codex-remote" if matches!(args, [_, action] if action == "list") => {
+            config::load_env_file();
+            crate::codex::remote::list_local()
+        }
         #[cfg(windows)]
         "codex-desktop" => {
             let result = match args {

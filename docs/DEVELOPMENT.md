@@ -61,6 +61,14 @@ Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没�
 
 附件回归在相同的临时环境运行 `cargo test --locked --bin jmux private_staging`、`cargo test --locked --bin jmux claude_binding_contract`、`python -X utf8 tests/windows_tasks.py` 和 `node web/tests/windows-uploads.mjs`。原生夹具用随机私有目录验证容量、过期清理和重放。浏览器以合成 File 验证选择器、请求正文大小、断线和转录回执。
 
+### Windows 桌面远程项目
+
+在 Windows 上执行 `jmux codex-remote list`，仅从当前 `CODEX_HOME` 的桌面配置读取项目。每行依次为工作区标识、主机代号、连接配置状态、标签、远程目录。该命令不连接主机。单独确认要给已配对设备开放的项目，在现有启动环境设置 `JMUX_CODEX_REMOTE_WORKSPACES`，值为选中行的第一列，多个值用英文逗号分隔，最多 128 项。保留原有本地工作区设置和 `jmux start` 命令。缺省、空值、通配符和错误格式均关闭远程入口。移除配置并重启即可撤销，主机、端口、身份文件路径或项目目录变更后需重新核对标识。
+
+进入 Codex 项目页，先选本地或远程，再选工作区。远程页按需使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。仅向实例所有者已配对设备提供当前远端账号、该目录下最近 100 条未归档会话及每条最近 20 轮的文本，状态以刷新时为准。主机代号用来区分同名工作区。
+
+原生运行 `cargo test --locked --bin jmux -- codex::remote`，浏览器运行 `node web/tests/windows-remote.mjs`。两者均不需要真实连接。实机与模拟结果见[远程项目验收记录](validation/windows-remote.md)。
+
 ### Windows 当前用户候选包
 
 仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。

@@ -1,0 +1,260 @@
+//! Windows 桌面远程项目的只读入口，不复用本地控制、文件或终端标识。
+mod catalog;
+mod transport;
+use crate::{auth::require_auth, capabilities::can_read_tasks, errors::AppError, state::AppState};
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+    Json,
+};
+pub(crate) use catalog::{enabled, list_local};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+fn denied() -> AppError {
+    AppError::new(404, "CODEX_REMOTE_NOT_FOUND", "远程工作区或会话不可用。")
+}
+fn invalid() -> AppError {
+    AppError::new(502, "CODEX_REMOTE_PROTOCOL", "无法读取远程会话。")
+}
+fn digest(data: Value) -> String {
+    format!("{:x}", Sha256::digest(data.to_string()))
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub async fn workspaces(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve(state, headers, None, None).await
+}
+pub async fn threads(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+) -> Response {
+    serve(state, headers, Some(ws), None).await
+}
+pub async fn history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((ws, id)): Path<(String, String)>,
+) -> Response {
+    serve(state, headers, Some(ws), Some(id)).await
+}
+
+async fn serve(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    workspace: Option<String>,
+    thread: Option<String>,
+) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let check = || {
+        let session = require_auth(&state, &headers)?;
+        if session.credential_id.is_none() || !can_read_tasks(&state, session.user.id) || !enabled()
+        {
+            return Err(denied().into_response());
+        }
+        Ok(())
+    };
+    if let Err(r) = check() {
+        return r;
+    }
+    let Ok(_permit) = SLOTS.try_acquire() else {
+        return AppError::new(429, "CODEX_REMOTE_BUSY", "请稍后重试。").into_response();
+    };
+    let fetch = async {
+        let list = catalog::authorized(&state.codex).await?;
+        let Some(ws) = workspace else {
+            return Ok(
+                json!({"workspaces":list.iter().map(catalog::Workspace::public).collect::<Vec<_>>() }),
+            );
+        };
+        let project = list.iter().find(|p| p.id == ws).ok_or_else(denied)?;
+        if thread.as_deref().is_some_and(|s| !valid_id(s)) {
+            return Err(denied());
+        }
+        let data = query(project, thread.as_deref()).await?;
+        // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
+        if !catalog::authorized(&state.codex)
+            .await?
+            .iter()
+            .any(|p| p.id == ws)
+        {
+            return Err(denied());
+        }
+        Ok(data)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), fetch).await;
+    if let Err(r) = check() {
+        return r;
+    }
+    match result {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => AppError::new(504, "CODEX_REMOTE_TIMEOUT", "远程读取超时。").into_response(),
+    }
+}
+
+struct Row<'a> {
+    id: &'a str,
+    public: Value,
+}
+
+fn remote_status(status: &Value) -> &'static str {
+    let waiting = status["activeFlags"].as_array().is_some_and(|flags| {
+        flags
+            .iter()
+            .any(|f| f == "waitingOnApproval" || f == "waitingOnUserInput")
+    });
+    match status["type"].as_str().or_else(|| status.as_str()) {
+        Some("active") if waiting => "waiting",
+        Some("active") => "active",
+        Some("idle" | "notLoaded") => "idle",
+        Some("systemError") => "systemError",
+        _ => "unknown",
+    }
+}
+
+fn rows<'a>(page: &'a Value, workspace: &str, cwd: &str) -> Result<Vec<Row<'a>>, AppError> {
+    let mut seen = HashSet::new();
+    let data = page["data"].as_array().ok_or_else(invalid)?;
+    let project = |t: &'a Value| {
+        let id = t["id"].as_str()?;
+        super::validate_thread_id(id).ok()?;
+        if t["cwd"] != cwd || !seen.insert(id) {
+            return None;
+        }
+        let title = t["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or(t["preview"].as_str())
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let public = json!({
+            "id":digest(json!(["thread",workspace,id])),
+            "title":title,
+            "status":remote_status(&t["status"]),
+            "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
+        });
+        Some(Row { id, public })
+    };
+    Ok(data.iter().take(100).filter_map(project).collect())
+}
+
+async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Value, AppError> {
+    let host = project.host.as_ref().ok_or_else(denied)?;
+    let mut client = transport::connect(&host.hostname, host.port, &host.identity).await?;
+    let params = json!({"cwd":project.cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"});
+    let page = client.request("thread/list", params.clone()).await?;
+    let entries = rows(&page, &project.id, &project.cwd)?;
+    let Some(key) = thread else {
+        return Ok(
+            json!({"threads":entries.into_iter().map(|e|e.public).collect::<Vec<_>>(),"hasMore":page["nextCursor"].is_string()}),
+        );
+    };
+    // 必须在同一 SSH 连接上重新列举当前账号、确切目录下的未归档会话。
+    let id = entries
+        .iter()
+        .find(|e| e.public["id"] == key)
+        .ok_or_else(denied)?
+        .id;
+    let turns = client
+        .request(
+            "thread/turns/list",
+            json!({"threadId":id,"limit":20,"sortDirection":"desc"}),
+        )
+        .await?;
+    let after = client.request("thread/list", params).await?;
+    if !rows(&after, &project.id, &project.cwd)?
+        .iter()
+        .any(|r| r.id == id)
+    {
+        return Err(denied());
+    }
+    messages(&turns)
+}
+
+fn messages(page: &Value) -> Result<Value, AppError> {
+    let mut messages = Vec::new();
+    let mut more = page["nextCursor"].is_string();
+    let mut budget = 512 * 1024;
+    for turn in page["data"].as_array().ok_or_else(invalid)? {
+        for item in turn["items"].as_array().ok_or_else(invalid)?.iter().rev() {
+            if budget == 0 || messages.len() >= 500 {
+                more = true;
+                break;
+            }
+            let (role, mut text) = match item["type"].as_str() {
+                Some("agentMessage") => {
+                    ("assistant", item["text"].as_str().unwrap_or("").to_owned())
+                }
+                Some("userMessage") => (
+                    "user",
+                    item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v["type"] == "text")
+                        .filter_map(|v| v["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => continue,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if text.len() > budget {
+                while !text.is_char_boundary(budget) {
+                    budget -= 1;
+                }
+                text.truncate(budget);
+                more = true;
+            }
+            budget -= text.len();
+            messages.push(json!({"role":role,"text":text}));
+        }
+    }
+    messages.reverse();
+    Ok(json!({"messages":messages,"hasMore":more}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remote_projection_is_workspace_scoped() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let page = json!({"data":[{"cwd":"/repo/other","id":id,"preview":"private"},
+            {"cwd":"/repo","id":id,"name":"A","status":{"type":"active","activeFlags":["waitingOnApproval"]},"other":"private"},
+            {"cwd":"/repo","id":id},{"cwd":"/repo","id":"invalid"}]});
+        let a = rows(&page, "a", "/repo").unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].public["status"], "waiting");
+        assert!(!a[0].public.to_string().contains("private"));
+        assert_ne!(
+            a[0].public["id"],
+            rows(&page, "b", "/repo").unwrap()[0].public["id"]
+        );
+        assert!(super::super::validate_thread_id(a[0].public["id"].as_str().unwrap()).is_err());
+        let page = json!({"data":[{"items":[{"type":"agentMessage","text":"2"}]},{"items":[
+            {"type":"userMessage","content":[{"type":"text","text":"1"},{"type":"image","url":"private"}]},
+            {"type":"reasoning","text":"private"},{"type":"commandExecution","command":"private"}]}]});
+        let reply = messages(&page).unwrap();
+        assert_eq!(
+            reply,
+            json!({"messages":[{"role":"user","text":"1"},{"role":"assistant","text":"2"}],"hasMore":false})
+        );
+    }
+}
+
+#[cfg(test)]
+mod routes_test;

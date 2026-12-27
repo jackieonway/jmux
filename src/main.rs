@@ -377,6 +377,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/close", post(routes::phone::session_close))
         .route("/claude/models", get(routes::phone::claude_models));
 
+    #[cfg(windows)]
+    let jmux_api = jmux_api
+        .route("/codex-remote", get(codex::remote::workspaces))
+        .route("/codex-remote/{workspace}", get(codex::remote::threads))
+        .route(
+            "/codex-remote/{workspace}/{thread}",
+            get(codex::remote::history),
+        );
+
     let settings_api = Router::new()
         .route("/access", get(routes::settings::access))
         .route(
