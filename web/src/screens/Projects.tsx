@@ -45,7 +45,7 @@ export function Projects(props: ProjectProps) {
   const enabled = props.server.capabilities.remoteCodex === true;
   // 卸载另一来源，取消在途请求及轮询。远程标识不会交给本地任务路由。
   if (enabled && remote) return props.isActive
-    ? <RemoteProjects key={props.server.bootId} t={props.t} local={() => select(false)} />
+    ? <RemoteProjects key={props.server.bootId} server={props.server} t={props.t} local={() => select(false)} />
     : null;
   return <LocalProjects {...props} remote={enabled ? () => select(true) : undefined} />;
 }

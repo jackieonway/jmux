@@ -3,7 +3,8 @@ import type { Translate } from "../app/shell";
 import { Badge, Icon } from "../design/kit";
 import { Segments } from "../design/sessionControls";
 import { label, status, useFilter } from "../features/filter";
-import { read } from "../transport/read";
+import { read, type Server } from "../transport/read";
+import { RemoteControl, RemoteMessages, messages } from "./RemoteControl";
 import "./remote-projects.css";
 
 const base = "/api/jmux/codex-remote";
@@ -12,9 +13,9 @@ type Workspace = {
   label: string;
   host: string;
   available: boolean;
+  writable?: boolean;
 };
 type Thread = { id: string; title: string; status: string; updatedAt: number };
-type Message = { role: "user" | "assistant"; text: string };
 
 export function ProjectSource({
   t,
@@ -117,19 +118,6 @@ function threads(data: { threads: Thread[]; hasMore: boolean }) {
     throw Error();
   return data;
 }
-function messages(data: { messages: Message[]; hasMore: boolean }) {
-  if (
-    !Array.isArray(data.messages) ||
-    !data.messages.every(
-      (row) =>
-        ["user", "assistant"].includes(row.role) &&
-        typeof row.text === "string",
-    ) ||
-    typeof data.hasMore !== "boolean"
-  )
-    throw Error();
-  return data;
-}
 function useRemote<T, U>(
   path: string | undefined,
   version: number,
@@ -159,13 +147,16 @@ function useRemote<T, U>(
 export function RemoteProjects({
   t,
   local,
+  server,
 }: {
   t: Translate;
   local: () => void;
+  server: Server;
 }) {
   const [version, refresh] = useState(0);
   const [selected, choose] = useState("");
   const [thread, open] = useState<Thread>();
+  const [control, setControl] = useState(false);
   const directory = useRemote(base, version, workspaces);
   const options = new Map(
     (directory?.data || []).map((w) => [
@@ -181,11 +172,11 @@ export function RemoteProjects({
     : undefined;
   const list = useRemote(path, version, threads);
   const current = list?.data?.threads.find((row) => row.id === thread?.id);
-  const timeline = useRemote(
-    path && current ? path + "/" + encodeURIComponent(current.id) : undefined,
-    version,
-    messages,
-  );
+  const detail = path && current ? path + "/" + encodeURIComponent(current.id) : undefined;
+  const timeline = useRemote(detail, version, messages);
+  const allowed = workspace?.writable === true && server.capabilities.taskWrite === true;
+  const controlling = !!(control && allowed && detail);
+  useEffect(() => { if (!allowed) setControl(false); }, [allowed]);
   const retry = () => refresh((n) => n + 1);
   const failed = directory?.failed || list?.failed || timeline?.failed;
   const busy = !directory || (path && !list) || (current && !timeline);
@@ -196,7 +187,7 @@ export function RemoteProjects({
           <button
             type="button"
             aria-label={t("返回会话列表", "Back to sessions")}
-            onClick={() => open(undefined)}
+            onClick={() => { setControl(false); open(undefined); }}
           >
             <Icon name="back" />
           </button>
@@ -208,17 +199,17 @@ export function RemoteProjects({
         <div className="min-w-0 flex-1">
           <h1>
             Codex{" "}
-            <span className="badge">{t("远程只读", "Remote · Read only")}</span>
+            <span className="badge">{controlling ? t("远程控制", "Remote control") : t("远程只读", "Remote · Read only")}</span>
           </h1>
-          <div className="scope-label truncate">
+          {!controlling && <div className="scope-label truncate">
             {current?.title ||
               workspace?.host ||
               t("远程工作区", "Remote workspace")}
-          </div>
+          </div>}
         </div>
-        <button type="button" aria-label={t("刷新", "Refresh")} onClick={retry}>
+        {!controlling && <button type="button" aria-label={t("刷新", "Refresh")} onClick={retry}>
           <Icon name="refresh" />
-        </button>
+        </button>}
       </header>
       <ProjectSource
         t={t}
@@ -227,6 +218,7 @@ export function RemoteProjects({
         options={options}
         value={workspace?.id || ""}
         select={(id) => {
+          setControl(false);
           choose(id);
           open(undefined);
         }}
@@ -276,22 +268,14 @@ export function RemoteProjects({
             <h2 dir="auto">
               {current.title || t("未命名会话", "Untitled session")}
             </h2>
-            {timeline?.data?.hasMore && (
-              <p className="sub">
-                {t("仅展示最近的消息。", "Showing recent messages only.")}
-              </p>
-            )}
-            {!timeline?.data?.messages.length && (
-              <p>{t("暂无消息", "No messages yet")}</p>
-            )}
-            {timeline?.data?.messages.map((message, i) => (
-              <article key={i} className="card">
-                <strong>
-                  {message.role === "user" ? t("你", "You") : "Codex"}
-                </strong>
-                <p dir="auto">{message.text}</p>
-              </article>
-            ))}
+            {controlling && detail ? (
+              <RemoteControl key={detail} url={detail + "/control"} server={server} t={t}
+                exit={() => {setControl(false); retry();}} />
+            ) : <>
+              {allowed && <button type="button" className="primary remote-attach"
+                onClick={() => setControl(true)}>{t("接入控制", "Attach control")}</button>}
+              {timeline?.data && <RemoteMessages data={timeline.data} t={t} />}
+            </>}
           </>
         ) : (
           <>

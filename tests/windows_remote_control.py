@@ -1,0 +1,32 @@
+"""远程控制契约。用临时 CODEX_HOME 下的官方本机代理替代 SSH，不连接真实主机。"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+
+import windows_control
+
+CASE = "codex::remote::live_test::write_contract"
+MODES = ("steer", "questions", "approval", "stored")
+
+
+if __name__ == "__main__":
+    assert os.name == "nt"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", type=Path, default=Path(os.environ["LOCALAPPDATA"])
+                        / "Programs/OpenAI/Codex/bin/codex.exe")
+    parser.add_argument("--mode", choices=MODES)
+    args = parser.parse_args()
+    cli = args.cli.resolve(strict=True)
+    assert cli.is_file() and cli.name.lower() == "codex.exe"
+    binary = windows_control.candidate()
+    available = subprocess.check_output([binary, "--ignored", "--list"], text=True)
+    assert f"{CASE}: test" in available, "找不到远程控制原生用例"
+    for mode in ([args.mode] if args.mode else MODES):
+        print(f"桌面官方 TUI 首轮，手机远程路由接续 {mode}", flush=True)
+        windows_control.run(
+            binary, cli, True, CASE, live=None if mode == "stored" else mode,
+            restart=mode == "stored",
+            extra_env={"JMUX_REMOTE_TEST_PROXY": str(cli), "JMUX_TASK_WRITE": "1",
+                       "JMUX_APPROVAL": "1", "JMUX_TERMINAL_WRITE": "0"},
+        )

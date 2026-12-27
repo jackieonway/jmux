@@ -34,7 +34,11 @@ impl Permit {
 pub fn invalid() -> AppError {
     AppError::new(400, "INVALID_REQUEST", "Invalid task action.")
 }
-fn validate_turn(body: &Value, thread: &Value, latest: &Value) -> Result<&'static str, AppError> {
+pub(super) fn validate_turn(
+    body: &Value,
+    thread: &Value,
+    latest: &Value,
+) -> Result<&'static str, AppError> {
     if thread["externalRunning"] == true {
         return Err(stale());
     }

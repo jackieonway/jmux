@@ -384,6 +384,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/codex-remote/{workspace}/{thread}",
             get(codex::remote::history),
+        )
+        .route(
+            "/codex-remote/{workspace}/{thread}/control",
+            post(codex::remote::control).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         );
 
     let settings_api = Router::new()

@@ -1,0 +1,343 @@
+//! 控制连接与只读列表分开。一个远程工作区的同一线程共用事件流、写队列和审批令牌。
+use super::*;
+use crate::{
+    auth::Session,
+    capabilities::Capability,
+    codex::{
+        actions::{invalid as bad_request, validate_turn, Permit},
+        prompts,
+        runtime::{busy, stale, Runtime},
+        CodexTasks,
+    },
+};
+use axum::body::Bytes;
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
+use tokio::sync::OnceCell;
+
+pub(in crate::codex) struct Scope {
+    id: String,
+    cwd: String,
+    home: PathBuf,
+}
+
+impl Scope {
+    // 绑定视图与真正写入连接前复核最新桌面项目映射。
+    pub(in crate::codex) fn verify(&self) -> Result<(), AppError> {
+        if catalog::readable(&self.id)
+            && catalog::load(&self.home)
+                .is_some_and(|rows| rows.iter().any(|p| p.id == self.id && p.writable()))
+        {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+
+    pub(in crate::codex) async fn current(&self, rt: &Runtime) -> Result<Value, AppError> {
+        let params = json!({"cwd":self.cwd,"currentAccountOnly":true,"archived":false,
+            "includedThreadIds":[rt.thread],"limit":1,"modelProviders":[]});
+        let page = rt.call("thread/list", params).await?;
+        let row = &page["data"][0];
+        if row["id"] != rt.thread || row["cwd"] != self.cwd {
+            return Err(stale());
+        }
+        if row["status"]["type"] == "notLoaded" && rt.subscribed.get().is_none() {
+            return Ok(row.clone());
+        }
+        let mut res = rt
+            .call(
+                "thread/read",
+                json!({"threadId":rt.thread,"includeTurns":false}),
+            )
+            .await?;
+        let t = res["thread"].take();
+        if t["id"] != rt.thread || t["cwd"] != self.cwd || t["status"]["type"] == "notLoaded" {
+            return Err(stale());
+        }
+        Ok(t)
+    }
+}
+
+type Key = (i64, String, String);
+type Slot = Arc<OnceCell<Arc<Runtime>>>;
+#[derive(Default)]
+pub(in crate::codex) struct Registry(Mutex<HashMap<Key, Slot>>);
+
+impl Registry {
+    fn slot(&self, key: Key, open: bool) -> Result<Slot, AppError> {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, slot| {
+            slot.get()
+                .map_or_else(|| Arc::strong_count(slot) > 1, |rt| rt.live())
+        });
+        if let Some(slot) = map.get(&key) {
+            return Ok(slot.clone());
+        }
+        if !open {
+            return Err(stale());
+        }
+        if map.len() >= 12 {
+            return Err(busy());
+        }
+        Ok(map.entry(key).or_default().clone())
+    }
+}
+
+async fn connect(
+    client: &CodexTasks,
+    user: i64,
+    p: &catalog::Workspace,
+    key: &str,
+) -> Result<Arc<Runtime>, AppError> {
+    let host = p.host.as_ref().ok_or_else(denied)?;
+    let mut connection = transport::connect(&host.hostname, host.port, &host.identity).await?;
+    let page = connection
+        .request("thread/list", super::list_params(&p.cwd))
+        .await?;
+    let id = rows(&page, &p.id, &p.cwd)?
+        .into_iter()
+        .find(|r| r.public["id"] == key)
+        .ok_or_else(denied)?
+        .id;
+    let scope = Scope {
+        id: p.id.clone(),
+        cwd: p.cwd.clone(),
+        home: client
+            .socket_path
+            .parent()
+            .and_then(|path| path.parent())
+            .ok_or_else(denied)?
+            .to_owned(),
+    };
+    Ok(connection.attach(id, user, scope))
+}
+
+async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {
+    rt.subscribed
+        .get_or_try_init(|| async {
+            let before = rt.current().await?;
+            if before["status"]["type"] == "notLoaded"
+                && rt.latest().await?["status"] == "inProgress"
+            {
+                return Err(stale());
+            }
+            let reply = rt
+                .dispatch(
+                    "thread/resume",
+                    json!({"threadId":rt.thread,"excludeTurns":true}),
+                    Some(permit),
+                )
+                .await?;
+            let thread = &reply["thread"];
+            if thread["id"] != rt.thread || thread["cwd"] != before["cwd"] {
+                return Err(stale());
+            }
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+}
+
+async fn snapshot(rt: &Runtime, session: &Session, view: &str) -> Result<Value, AppError> {
+    // resume 的回复和补发的审批可能交错。只重新读取快照，不重复接入或派发。
+    for _ in 0..3 {
+        let rev = rt.revision();
+        let page = rt
+            .call(
+                "thread/turns/list",
+                json!({"threadId":rt.thread,"limit":20,"sortDirection":"desc","itemsView":"full"}),
+            )
+            .await?;
+        let mut result = messages(&page)?;
+        let latest = &page["data"][0];
+        let thread = rt.current().await?;
+        rt.verify(session, view)?;
+        let s = rt.snapshot.lock().unwrap();
+        if s.control != rev {
+            continue;
+        }
+        let active = thread["status"]["type"] == "active"
+            && latest["status"] == "inProgress"
+            && latest["id"].is_string();
+        let turn = if active {
+            latest["id"].clone()
+        } else {
+            Value::Null
+        };
+        let expected = json!({"expectedTurnId":turn,"lastStoredTurnId":latest["id"]});
+        let waiting = s
+            .prompts
+            .values()
+            .filter(|q| active && q["params"]["turnId"] == turn)
+            .map(prompts::card)
+            .collect::<Vec<_>>();
+        let ready = s.prompts.is_empty()
+            && validate_turn(&expected, &thread, latest).is_ok()
+            && !(active && s.interrupt.as_deref() == turn.as_str());
+        result["prompts"] = json!(waiting);
+        result["status"] = json!(remote_status(&thread["status"]));
+        result["attachment"] = json!(view);
+        result["activeTurnId"] = turn;
+        result["lastStoredTurnId"] = latest["id"].clone();
+        result["revision"] = json!(rev);
+        result["canSend"] = json!(ready);
+        result["canInterrupt"] = json!(ready && active);
+        return Ok(result);
+    }
+    Err(stale())
+}
+
+async fn mutate(
+    rt: &Runtime,
+    action: &str,
+    body: &Value,
+    permit: Permit,
+) -> Result<Value, AppError> {
+    permit.verify(rt)?;
+    match action {
+        "answer" => {
+            let token = body["token"].as_str().ok_or_else(bad_request)?;
+            rt.answer_for(token, body, permit).await?;
+        }
+        "interrupt" => {
+            if body.get("expectedTurnId") != body.get("lastStoredTurnId") {
+                return Err(stale());
+            }
+            rt.interrupt(body, permit).await?;
+        }
+        "send" => {
+            let text = body["text"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty() && t.encode_utf16().count() <= 16000)
+                .ok_or_else(bad_request)?;
+            let current = rt.current().await?;
+            let method = validate_turn(body, &current, &rt.latest().await?)?;
+            {
+                let s = rt.snapshot.lock().unwrap();
+                if !s.prompts.is_empty()
+                    || (method == "turn/steer"
+                        && s.interrupt.as_deref() == body["expectedTurnId"].as_str())
+                {
+                    return Err(stale());
+                }
+            }
+            let mut params = json!({"threadId":rt.thread,"input":[{"type":"text","text":text,"text_elements":[]}]});
+            if method == "turn/steer" {
+                params["expectedTurnId"] = body["expectedTurnId"].clone();
+            }
+            rt.dispatch(method, params, Some(permit)).await?;
+        }
+        _ => return Err(bad_request()),
+    }
+    Ok(json!({"ok":true}))
+}
+
+async fn handle(
+    state: &Arc<AppState>,
+    session: &Session,
+    ws: &str,
+    key: &str,
+    body: &Value,
+) -> Result<Value, AppError> {
+    let owner = session.credential_id.as_deref().ok_or_else(denied)?;
+    let action = body["action"].as_str().ok_or_else(bad_request)?;
+    let attach = action == "attach";
+    let cap = if action == "answer" {
+        Capability::Approval
+    } else {
+        Capability::Task
+    };
+    if !cap.enabled() {
+        return Err(AppError::new(403, "CONTROL_DISABLED", "控制未开启。"));
+    }
+    if !valid_id(key) || !valid_id(ws) || !can_read_tasks(state, session.user.id) {
+        return Err(denied());
+    }
+    let client = &state.codex;
+    let project = catalog::authorized(client)
+        .await?
+        .into_iter()
+        .find(|p| p.id == ws && p.writable())
+        .ok_or_else(denied)?;
+    let user = session.user.id;
+    let slot = client
+        .remote
+        .slot((user, ws.to_owned(), key.to_owned()), attach)?;
+    let rt = if attach {
+        slot.get_or_try_init(|| connect(client, user, &project, key))
+            .await?
+    } else {
+        slot.get().ok_or_else(stale)?
+    };
+    let permit = |view: &str, revision| Permit {
+        state: state.clone(),
+        session: session.clone(),
+        view: view.into(),
+        revision,
+        cap,
+    };
+    if attach {
+        let token = rt
+            .writes
+            .run(owner, "attach", body, async {
+                let view = rt.bind(session)?;
+                if let Err(e) = subscribe(rt, permit(&view, rt.revision())).await {
+                    rt.release(&view);
+                    return Err(e);
+                }
+                Ok(json!(view))
+            })
+            .await?;
+        return snapshot(rt, session, token.as_str().ok_or_else(stale)?).await;
+    }
+    let view = body["attachment"].as_str().ok_or_else(bad_request)?;
+    rt.verify(session, view)?;
+    match action {
+        "refresh" => snapshot(rt, session, view).await,
+        "release" => {
+            rt.release(view);
+            Ok(json!({"ok":true}))
+        }
+        "send" | "interrupt" | "answer" => {
+            let rev = body["revision"].as_u64().ok_or_else(bad_request)?;
+            rt.writes
+                .run(
+                    owner,
+                    action,
+                    body,
+                    mutate(rt, action, body, permit(view, rev)),
+                )
+                .await
+        }
+        _ => Err(bad_request()),
+    }
+}
+
+pub(crate) async fn control(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((ws, key)): Path<(String, String)>,
+    raw: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let body = match crate::routes::parse_json_body(&raw) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(22),
+        handle(&state, &session, &ws, &key, &body),
+    )
+    .await;
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    match result {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => AppError::new(504, "OUTCOME_UNKNOWN", "请刷新并核对任务状态。").into_response(),
+    }
+}

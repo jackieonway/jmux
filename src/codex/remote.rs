@@ -1,5 +1,10 @@
-//! Windows 桌面远程项目的只读入口，不复用本地控制、文件或终端标识。
+//! Windows 桌面远程项目。浏览和控制分开授权，不复用本地任务与终端标识。
+mod control;
+pub(crate) use control::control;
+pub(super) use control::{Registry, Scope};
 mod catalog;
+#[cfg(test)]
+mod live_test;
 mod transport;
 use crate::{auth::require_auth, capabilities::can_read_tasks, errors::AppError, state::AppState};
 use axum::{
@@ -149,10 +154,14 @@ fn rows<'a>(page: &'a Value, workspace: &str, cwd: &str) -> Result<Vec<Row<'a>>,
     Ok(data.iter().take(100).filter_map(project).collect())
 }
 
+fn list_params(cwd: &str) -> Value {
+    json!({"cwd":cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"})
+}
+
 async fn query(project: &catalog::Workspace, thread: Option<&str>) -> Result<Value, AppError> {
     let host = project.host.as_ref().ok_or_else(denied)?;
     let mut client = transport::connect(&host.hostname, host.port, &host.identity).await?;
-    let params = json!({"cwd":project.cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"});
+    let params = list_params(&project.cwd);
     let page = client.request("thread/list", params.clone()).await?;
     let entries = rows(&page, &project.id, &project.cwd)?;
     let Some(key) = thread else {

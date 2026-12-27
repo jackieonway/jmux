@@ -65,9 +65,17 @@ Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没�
 
 在 Windows 上执行 `jmux codex-remote list`，仅从当前 `CODEX_HOME` 的桌面配置读取项目。每行依次为工作区标识、主机代号、连接配置状态、标签、远程目录。该命令不连接主机。单独确认要给已配对设备开放的项目，在现有启动环境设置 `JMUX_CODEX_REMOTE_WORKSPACES`，值为选中行的第一列，多个值用英文逗号分隔，最多 128 项。保留原有本地工作区设置和 `jmux start` 命令。缺省、空值、通配符和错误格式均关闭远程入口。移除配置并重启即可撤销，主机、端口、身份文件路径或项目目录变更后需重新核对标识。
 
-进入 Codex 项目页，先选本地或远程，再选工作区。远程页按需使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。仅向实例所有者已配对设备提供当前远端账号、该目录下最近 100 条未归档会话及每条最近 20 轮的文本，状态以刷新时为准。主机代号用来区分同名工作区。
+进入 Codex 项目页，先选本地或远程，再选工作区。远程页按需使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。浏览范围为当前远端账号、该目录下最近 100 条未归档会话及每条最近 20 轮的文本。浏览页手动刷新。主机代号用来区分同名工作区。
 
 原生运行 `cargo test --locked --bin jmux -- codex::remote`，浏览器运行 `node web/tests/windows-remote.mjs`。两者均不需要真实连接。实机与模拟结果见[远程项目验收记录](validation/windows-remote.md)。
+
+#### 试用远程控制
+
+保留上述工作区配置。在同一启动环境中，令 `JMUX_CODEX_REMOTE_CONTROL` 包含允许操作的标识，格式同 `JMUX_CODEX_REMOTE_WORKSPACES`。只有两个列表的交集可以接入。还需 `JMUX_TASK_WRITE=1`，处理审批和工具提问时再开 `JMUX_APPROVAL=1`。任务写入和审批是全局开关，对本地任务也生效。`JMUX_READ_ONLY=1` 优先。配置完成后仍用 `jmux.exe start`。删除远程控制列表并重启，可保留远程浏览。无数据库迁移。
+
+已配对的所有者设备打开「Codex → 远程 → 工作区 → 会话」，点击「接入控制」。进入后台会暂停轮询。操作包括续写已有会话、向当前轮次追加、确认停止、处理当前轮次明确下发的审批和提问。「退出控制」只释放手机视图，任务可以继续执行。重新连接时先核对原线程，操作结果未知时不自动重发。远端未运行 App Server 或未补发审批时，请在原端处理。
+
+在 Windows 上运行 `python -X utf8 tests/windows_remote_control.py --cli <codex.exe绝对路径>`，使用临时用户目录、官方本机代理和本地模型桩测试控制协议。在仓库根目录执行 `node web/tests/windows-remote-control.mjs` 测试手机界面。详见[远程控制验证记录](validation/windows-remote-control.md)。
 
 ### Windows 当前用户候选包
 

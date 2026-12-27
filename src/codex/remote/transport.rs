@@ -1,4 +1,4 @@
-//! Windows 远程只读历史。SSH 子进程与 WebSocket 由同一个 Connection 持有。
+//! Windows 远程项目。SSH 子进程与 WebSocket 由同一个 Connection 持有。
 use crate::{config::RUNNING_VERSION, errors::AppError};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
@@ -112,6 +112,22 @@ pub(super) async fn connect(
     port: u16,
     identity: &Path,
 ) -> Result<Connection, AppError> {
+    #[cfg(test)]
+    if hostname == "user@fixture.invalid" {
+        if let (Some(cli), Some(sock)) = (
+            std::env::var_os("JMUX_REMOTE_TEST_PROXY"),
+            std::env::var_os("JMUX_TEST_CODEX_SOCKET"),
+        ) {
+            let mut cmd = Command::new(cli);
+            cmd.args(["app-server", "proxy", "--sock"])
+                .arg(sock)
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            return handshake(cmd).await;
+        }
+    }
     // 只读元数据，拒绝缺失、跨用户、重解析或多链接密钥。防止 SSH 找不到
     // 显式身份后改用默认密钥。私钥内容由系统 SSH 独立读取。
     use windows_sys::Win32::Storage::FileSystem::{
@@ -126,9 +142,11 @@ pub(super) async fn connect(
     if !crate::workspace::windows::quota_file(&pin, identity) {
         return Err(offline());
     }
-    let mut ssh = ssh_command(hostname, port, identity)?
-        .spawn()
-        .map_err(|_| offline())?;
+    handshake(ssh_command(hostname, port, identity)?).await
+}
+
+async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
+    let mut ssh = cmd.spawn().map_err(|_| offline())?;
     let stdout = ssh.stdout.take().ok_or_else(offline)?;
     let stdin = ssh.stdin.take().ok_or_else(offline)?;
     let config = WebSocketConfig::default()
@@ -141,7 +159,7 @@ pub(super) async fn connect(
     send(
         &mut socket,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize",
-        "params":{"clientInfo":{"name":"jmux","title":"JMux","version":RUNNING_VERSION}}}),
+        "params":{"capabilities":{"experimentalApi":true},"clientInfo":{"name":"jmux","title":"JMux","version":RUNNING_VERSION}}}),
     )
     .await?;
     crate::codex::read_response(&mut socket, 1).await?;
@@ -162,6 +180,19 @@ fn allowed(method: &str) -> bool {
 }
 
 impl Connection {
+    pub(super) fn attach(
+        self,
+        id: &str,
+        user: i64,
+        scope: super::Scope,
+    ) -> std::sync::Arc<crate::codex::runtime::Runtime> {
+        crate::codex::runtime::Runtime::attach_stream(
+            self.socket,
+            id,
+            Some(user),
+            Some((scope, self._ssh)),
+        )
+    }
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
         if !allowed(method) {
             return Err(AppError::new(

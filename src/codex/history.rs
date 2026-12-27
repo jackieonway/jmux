@@ -154,6 +154,10 @@ fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
 }
 impl Runtime {
     pub async fn current(&self) -> Result<Value, AppError> {
+        #[cfg(windows)]
+        if let Some(scope) = &self.remote {
+            return scope.current(self).await;
+        }
         let mut params = scope(None);
         params["includedThreadIds"] = json!([self.thread]);
         params["useStateDbOnly"] = json!(true);

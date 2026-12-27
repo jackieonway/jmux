@@ -42,6 +42,8 @@ use crate::auth::Session;
 
 pub struct CodexTasks {
     pub registry: runtime::Registry,
+    #[cfg(windows)]
+    remote: remote::Registry,
     pub(crate) socket_path: PathBuf,
 }
 
@@ -62,6 +64,8 @@ impl CodexTasks {
             .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
         Self {
             registry: Default::default(),
+            #[cfg(windows)]
+            remote: Default::default(),
             socket_path: home
                 .join("app-server-control")
                 .join("app-server-control.sock"),
@@ -283,7 +287,9 @@ where
                     Ok(value) => value,
                     Err(_) => continue,
                 };
-                if parsed.get("id").and_then(|v| v.as_i64()) != Some(expected_id) {
+                if parsed.get("method").is_some()
+                    || parsed.get("id").and_then(|v| v.as_i64()) != Some(expected_id)
+                {
                     continue;
                 }
                 if let Some(error) = parsed.get("error") {

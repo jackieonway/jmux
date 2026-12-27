@@ -1,0 +1,350 @@
+//! 桌面 TUI 发起首轮，手机路径只访问远程工作区路由。
+//! 另用隔离端点的只读 RPC 确认原线程和轮次，绝不代替手机写操作。
+use super::*;
+use crate::codex::CodexTasks;
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::Request,
+    Router,
+};
+use std::{env, fs, io::Write, net::SocketAddr, path::PathBuf};
+use tokio::time::{sleep, timeout};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const BASE: &str = "/api/jmux/codex-remote";
+
+#[test]
+#[ignore = "仅由 tests/windows_remote_control.py 通过 --exact 在独立进程执行"]
+fn write_contract() {
+    let home = env::temp_dir().join("h");
+    let cwd = env::temp_dir().join("work");
+    assert_eq!(env::current_dir().unwrap(), cwd);
+    assert_eq!(crate::config::workspace_home(), cwd);
+    assert_eq!(PathBuf::from(env::var_os("CODEX_HOME").unwrap()), home);
+    let socket = home.join("app-server-control/app-server-control.sock");
+    assert_eq!(
+        PathBuf::from(env::var_os("JMUX_TEST_CODEX_SOCKET").unwrap()),
+        socket
+    );
+    let proxy = PathBuf::from(env::var_os("JMUX_REMOTE_TEST_PROXY").unwrap());
+    assert!(proxy.is_absolute() && proxy.is_file());
+    assert_eq!(
+        proxy.parent(),
+        Some(PathBuf::from(env::var_os("JMUX_CLI_PATH").unwrap()).as_path())
+    );
+    assert!(proxy.file_name().unwrap().eq_ignore_ascii_case("codex.exe"));
+    let mode = env::var("JMUX_TEST_LIVE_TUI").unwrap_or_else(|_| "stored".into());
+    assert_eq!(mode == "stored", env::var_os("JMUX_TEST_STORED").is_some());
+    assert!(matches!(
+        mode.as_str(),
+        "steer" | "approval" | "questions" | "stored"
+    ));
+    let id = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
+    Uuid::parse_str(&id).unwrap();
+
+    let hostname = "user@fixture.invalid";
+    let identity = r"C:\fixture\key";
+    let workspace = digest(json!(["workspace", "h", cwd, [hostname, 22, identity]]));
+    let data = json!({
+        "remote-projects":[{"hostId":"h","remotePath":"/fixture","label":"Fixture"}],
+        "codex-managed-remote-connections":[{"hostId":"h","source":"codex-managed",
+            "hostname":hostname,"sshPort":22,"identity":identity}]
+    });
+    fs::File::create_new(home.join(".codex-global-state.json"))
+        .unwrap()
+        .write_all(data.to_string().as_bytes())
+        .unwrap();
+    // 每次仅运行一个用例，动态工作区来自 Python 创建的隔离根。
+    env::set_var("JMUX_CODEX_REMOTE_WORKSPACES", &workspace);
+    env::set_var("JMUX_CODEX_REMOTE_CONTROL", &workspace);
+
+    let (mut state, db) = crate::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().codex = CodexTasks::new();
+    assert_eq!(state.codex.socket_path, socket);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise(state, &workspace, &id, &mode));
+    fs::remove_dir_all(db).unwrap();
+}
+
+struct Phone {
+    state: Arc<AppState>,
+    app: Router,
+    token: String,
+    control: String,
+}
+impl Phone {
+    async fn request(&self, path: &str, body: Value, expected: &[u16]) -> Value {
+        let request = Request::builder()
+            .method(if body.is_null() { "GET" } else { "POST" })
+            .uri(path)
+            .header("host", "127.0.0.1")
+            .header("origin", "http://127.0.0.1")
+            .header("cookie", format!("jmux_auth={}", self.token))
+            .header("x-jmux-boot", &self.state.boot_id)
+            .header("x-jmux-assets", crate::asset_revision())
+            .header("x-jmux-protocol", "2")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        let res = self.app.clone().oneshot(request).await.unwrap();
+        let status = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), 5 * 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+        assert!(
+            expected.contains(&status),
+            "操作 {:?} 返回 {status}，错误码 {:?}，预期 {expected:?}",
+            body["action"],
+            value["code"]
+        );
+        value
+    }
+    async fn post(&self, mut body: Value, expected: &[u16]) -> Value {
+        body["operationId"] = json!(Uuid::new_v4().to_string());
+        self.request(&self.control, body, expected).await
+    }
+    async fn refresh(&self, key: &Value) -> Value {
+        let view = self
+            .post(json!({"action":"refresh","attachment":key}), &[200])
+            .await;
+        assert_eq!(view["attachment"], *key);
+        assert!(view["revision"].is_u64());
+        view
+    }
+}
+
+fn action(view: &Value, kind: &str) -> Value {
+    json!({"action":kind,"attachment":view["attachment"],"revision":view["revision"],
+        "expectedTurnId":view["activeTurnId"],"lastStoredTurnId":view["lastStoredTurnId"]})
+}
+
+async fn turn(client: &CodexTasks, id: &str, status: &str) -> Value {
+    latest(client, id, status, None).await
+}
+
+async fn latest(client: &CodexTasks, id: &str, status: &str, previous: Option<&Value>) -> Value {
+    let count = if previous.is_some() { 2 } else { 1 };
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let page = client
+                .rpc(
+                    "thread/turns/list",
+                    json!({"threadId":id,"itemsView":"full",
+                "limit":10,"sortDirection":"desc"}),
+                )
+                .await
+                .unwrap();
+            let rows = page["data"].as_array().unwrap();
+            assert!(rows.len() <= count, "远程写入意外创建额外轮次");
+            if rows.len() == count && rows[0]["status"] == status {
+                if let Some(first) = previous {
+                    assert_eq!(rows[1]["id"], *first);
+                    assert_ne!(rows[0]["id"], *first);
+                    assert!(rows[0]["items"]
+                        .to_string()
+                        .contains("fixture-mobile-start"));
+                }
+                return rows[0].clone();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("原始轮次未到达 {status}"))
+}
+
+async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
+    let owner = state.db.ensure_owner_user();
+    let (code, _, _) = state.db.create_pairing_token(60_000);
+    state
+        .db
+        .consume_pairing_token_and_create_credential(&code, "mobile", b"fixture", 0, "phone", &[])
+        .unwrap();
+    let token = crate::auth::generate_token(&state, &owner, Some("mobile".into()));
+    let key = digest(json!(["thread", workspace, id]));
+    let project = format!("{BASE}/{workspace}");
+    let phone = Phone {
+        state: state.clone(),
+        app: crate::build_router(state.clone()),
+        token,
+        control: format!("{project}/{key}/control"),
+    };
+    let client = &state.codex;
+    let stored = mode == "stored";
+    if stored {
+        let before = client
+            .rpc("thread/read", json!({"threadId":id}))
+            .await
+            .unwrap();
+        assert_eq!(before["thread"]["status"]["type"], "notLoaded");
+    }
+    let active = turn(client, id, if stored { "completed" } else { "inProgress" }).await;
+    assert!(active["id"].is_string());
+    // 电脑在手机加入之前已经在等待该问题，避免用手机自己创建请求。
+    if matches!(mode, "questions" | "approval") {
+        let flag = if mode == "approval" {
+            "waitingOnApproval"
+        } else {
+            "waitingOnUserInput"
+        };
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let before = client
+                    .rpc("thread/read", json!({"threadId":id}))
+                    .await
+                    .unwrap();
+                if before["thread"]["status"]["activeFlags"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|f| f == flag))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("电脑端未进入等待状态");
+    }
+    let workspaces = phone.request(BASE, Value::Null, &[200]).await;
+    assert_eq!(workspaces["workspaces"][0]["id"], workspace);
+    assert_eq!(workspaces["workspaces"][0]["available"], true);
+    assert_eq!(workspaces["workspaces"][0]["writable"], true);
+    let page = phone.request(&project, Value::Null, &[200]).await;
+    assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(page["threads"][0]["id"], key);
+    env::remove_var("JMUX_CODEX_REMOTE_CONTROL");
+    phone.post(json!({"action":"attach"}), &[404]).await;
+    env::set_var("JMUX_CODEX_REMOTE_CONTROL", workspace);
+    let mut view = phone.post(json!({"action":"attach"}), &[200]).await;
+    let attachment = view["attachment"].clone();
+    assert!(attachment.as_str().is_some_and(|s| !s.is_empty()));
+    assert!(view["revision"].is_u64());
+    if stored {
+        assert!(view["activeTurnId"].is_null());
+    } else {
+        assert_eq!(view["activeTurnId"], active["id"]);
+    }
+    assert_eq!(view["lastStoredTurnId"], active["id"]);
+    assert!(view["messages"].is_array());
+    assert!(view["hasMore"].is_boolean());
+    let mut expected_id = active["id"].clone();
+    let (code, _, _) = state.db.create_pairing_token(60_000);
+    state
+        .db
+        .consume_pairing_token_and_create_credential(&code, "second", b"fixture-2", 0, "test", &[])
+        .unwrap();
+    let other = Phone {
+        state: state.clone(),
+        app: phone.app.clone(),
+        token: crate::auth::generate_token(&state, &owner, Some("second".into())),
+        control: phone.control.clone(),
+    };
+    other
+        .post(json!({"action":"refresh","attachment":attachment}), &[409])
+        .await;
+    let end = if stored {
+        assert_eq!(view["canSend"], true);
+        let mut send = action(&view, "send");
+        send["text"] = json!("fixture-mobile-start");
+        let mut stale = send.clone();
+        stale["lastStoredTurnId"] = json!(Uuid::new_v4().to_string());
+        phone.post(stale, &[409]).await;
+        let mut once = send.clone();
+        once["operationId"] = json!(Uuid::new_v4().to_string());
+        for _ in 0..2 {
+            assert_eq!(
+                phone.request(&phone.control, once.clone(), &[200]).await["ok"],
+                true
+            );
+        }
+        once["text"] = json!("changed");
+        phone.request(&phone.control, once, &[409]).await;
+        expected_id = latest(client, id, "completed", Some(&active["id"])).await["id"].clone();
+        phone.post(send, &[409]).await;
+        "completed"
+    } else if mode == "steer" {
+        assert_eq!(view["canSend"], true);
+        let mut send = action(&view, "send");
+        send["text"] = json!("fixture-mobile-steer");
+        let mut wrong = send.clone();
+        wrong["expectedTurnId"] = json!(Uuid::new_v4().to_string());
+        phone.post(wrong, &[409]).await;
+        assert_eq!(phone.post(send.clone(), &[200]).await["ok"], true);
+        assert_eq!(turn(client, id, "inProgress").await["id"], active["id"]);
+        view = phone.refresh(&attachment).await;
+        assert_eq!(view["activeTurnId"], active["id"]);
+        assert_eq!(view["canInterrupt"], true);
+        assert_eq!(
+            phone.post(action(&view, "interrupt"), &[200]).await["ok"],
+            true
+        );
+        assert_eq!(turn(client, id, "interrupted").await["id"], active["id"]);
+        phone.post(send, &[409]).await;
+        "interrupted"
+    } else {
+        // 订阅后允许官方代理异步补发原请求。只轮询快照，不重发写入。
+        timeout(Duration::from_secs(10), async {
+            while !view["prompts"][0]["token"].is_string() {
+                sleep(Duration::from_millis(150)).await;
+                view = phone.refresh(&attachment).await;
+            }
+        })
+        .await
+        .expect("未接收到电脑端原请求");
+        let prompt = &view["prompts"][0];
+        assert_eq!(prompt["kind"], mode);
+        let mut response = action(&view, "answer");
+        response["token"] = prompt["token"].clone();
+        let expected = if mode == "questions" {
+            response["answer"] = json!({"color":"Blue"});
+            "completed"
+        } else {
+            assert!(prompt["choices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cancel")));
+            response["answer"] = json!("cancel");
+            "interrupted"
+        };
+        env::set_var("JMUX_APPROVAL", "0");
+        phone.post(response.clone(), &[403]).await;
+        env::set_var("JMUX_APPROVAL", "1");
+        assert_eq!(phone.post(response.clone(), &[200]).await["ok"], true);
+        assert_eq!(turn(client, id, expected).await["id"], active["id"]);
+        phone.post(response, &[409]).await;
+        expected
+    };
+    let final_view = phone.refresh(&attachment).await;
+    assert!(final_view["activeTurnId"].is_null());
+    assert_eq!(final_view["lastStoredTurnId"], expected_id);
+    assert_eq!(final_view["canInterrupt"], false);
+    assert_eq!(
+        latest(client, id, end, stored.then_some(&active["id"])).await["id"],
+        expected_id
+    );
+    assert_eq!(
+        phone
+            .post(json!({"action":"release","attachment":attachment}), &[200])
+            .await["ok"],
+        true
+    );
+    phone
+        .post(
+            json!({"action":"refresh","attachment":attachment}),
+            &[404, 409],
+        )
+        .await;
+    state.db.revoke_credential("mobile").unwrap().unwrap();
+    phone.post(json!({"action":"attach"}), &[401]).await;
+    assert_eq!(state.terminals.occupied(owner.id), 0);
+    println!("远程路由 {mode} 通过，原线程末轮为 {end}，旧请求与撤销设备均被拒绝");
+}

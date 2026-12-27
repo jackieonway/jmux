@@ -24,8 +24,14 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub fn writable(&self) -> bool {
+        self.host.is_some()
+            && crate::capabilities::Capability::Task.enabled()
+            && std::env::var("JMUX_CODEX_REMOTE_CONTROL")
+                .is_ok_and(|raw| allowlist(&raw).is_some_and(|ids| ids.contains(self.id.as_str())))
+    }
     pub fn public(&self) -> Value {
-        json!({"id":self.id,"host":self.alias,"label":self.label,"available":self.host.is_some()})
+        json!({"id":self.id,"host":self.alias,"label":self.label,"available":self.host.is_some(),"writable":self.writable()})
     }
 }
 
@@ -107,6 +113,12 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     .as_ref()
                     .map(|h| json!([h.hostname, h.port, h.identity]));
                 let label = name(p, "label").unwrap_or(cwd.rsplit('/').next()?);
+                #[cfg(test)]
+                let test_workspace = std::env::var("JMUX_WORKSPACE_HOME").ok().filter(|_| {
+                    cwd == "/fixture" && std::env::var_os("JMUX_REMOTE_TEST_PROXY").is_some()
+                });
+                #[cfg(test)]
+                let cwd = test_workspace.as_deref().unwrap_or(cwd);
                 Some(Workspace {
                     id: digest(json!(["workspace", id, cwd, target])),
                     alias: format!("SSH · {}", &digest(json!(id))[..6]),
@@ -119,7 +131,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     )
 }
 
-fn load(home: &Path) -> Option<Vec<Workspace>> {
+pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
     let path = home.join(".codex-global-state.json");
     let file = read_file(&path, Some(".codex"))?;
     if !quota_file(&file, &path) || file.metadata().ok()?.len() > LIMIT {
@@ -136,6 +148,10 @@ fn load(home: &Path) -> Option<Vec<Workspace>> {
 fn allowlist(input: &str) -> Option<HashSet<&str>> {
     let ids: HashSet<_> = input.split(',').map(str::trim).collect();
     (ids.len() <= 128 && ids.iter().all(|id| valid_id(id))).then_some(ids)
+}
+
+pub(super) fn readable(id: &str) -> bool {
+    std::env::var(ENV).is_ok_and(|raw| allowlist(&raw).is_some_and(|ids| ids.contains(id)))
 }
 
 pub(crate) fn enabled() -> bool {

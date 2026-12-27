@@ -87,6 +87,8 @@ pub struct Runtime {
     #[cfg(windows)]
     workspace: std::sync::OnceLock<(String, String)>,
     #[cfg(windows)]
+    pub(super) remote: Option<remote::Scope>,
+    #[cfg(windows)]
     pub(super) created: std::sync::OnceLock<Arc<Created>>,
     pub thread: String,
     pub events: tokio::sync::broadcast::Sender<Value>,
@@ -418,12 +420,21 @@ impl Runtime {
         self.pin_workspace(cwd)
     }
 
+    #[cfg(windows)]
+    fn verify_binding(&self) -> Result<Option<crate::workspace::windows::Directory>, AppError> {
+        if let Some(scope) = &self.remote {
+            scope.verify()?;
+            return Ok(None);
+        }
+        self.verify_workspace().map(Some)
+    }
+
     pub fn bind(&self, session: &Session) -> Result<String, AppError> {
         if self.owner != Some(session.user.id) || !self.live() {
             return Err(stale());
         }
         #[cfg(windows)]
-        let _pin = self.verify_workspace()?;
+        let _pin = self.verify_binding()?;
         let mut s = self.snapshot.lock().unwrap();
         s.views.retain(|_, (_, _, at)| at.elapsed() < TTL);
         if s.views.len() >= 128 {
@@ -445,7 +456,7 @@ impl Runtime {
             return Err(stale());
         }
         #[cfg(windows)]
-        let _pin = self.verify_workspace()?;
+        let _pin = self.verify_binding()?;
         let mut s = self.snapshot.lock().unwrap();
         let (credential, version, at) = s.views.get_mut(view).ok_or_else(stale)?;
         if *credential != session.credential_id
@@ -586,15 +597,36 @@ impl Runtime {
         Ok(json!({"threadId":data["id"]}))
     }
     fn attach(
-        mut ws: tokio_tungstenite::WebSocketStream<ControlStream>,
+        ws: tokio_tungstenite::WebSocketStream<ControlStream>,
         id: &str,
         owner: Option<i64>,
     ) -> Arc<Self> {
+        Self::attach_stream(
+            ws,
+            id,
+            owner,
+            #[cfg(windows)]
+            None,
+        )
+    }
+    pub(super) fn attach_stream<S>(
+        mut ws: tokio_tungstenite::WebSocketStream<S>,
+        id: &str,
+        owner: Option<i64>,
+        #[cfg(windows)] connection: Option<(remote::Scope, tokio::process::Child)>,
+    ) -> Arc<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        #[cfg(windows)]
+        let (remote, child) = connection.unzip();
         let (tx, rx) = mpsc::channel(32);
         let rt = Arc::new(Self {
             owner,
             #[cfg(windows)]
             workspace: Default::default(),
+            #[cfg(windows)]
+            remote,
             #[cfg(windows)]
             created: Default::default(),
             thread: id.to_owned(),
@@ -609,6 +641,8 @@ impl Runtime {
         let handle = Arc::downgrade(&rt);
         tokio::spawn(async move {
             Self::drive(&handle, &mut ws, rx).await;
+            #[cfg(windows)]
+            drop(child);
             if let Some(rt) = handle.upgrade() {
                 rt.disconnected.store(true, Ordering::Release);
                 let mut s = rt.snapshot.lock().unwrap();
@@ -691,9 +725,9 @@ impl Runtime {
         }
         true
     }
-    async fn drive(
+    async fn drive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         handle: &std::sync::Weak<Self>,
-        ws: &mut tokio_tungstenite::WebSocketStream<ControlStream>,
+        ws: &mut tokio_tungstenite::WebSocketStream<S>,
         mut rx: mpsc::Receiver<Call>,
     ) {
         use futures_util::{SinkExt, StreamExt};
@@ -708,6 +742,8 @@ impl Runtime {
                     pending.retain(|_,c|!c.is_closed());
                     let Some(rt)=handle.upgrade() else {break};
                     let mut s=rt.snapshot.lock().unwrap();s.views.retain(|_,(_,_,at)|at.elapsed()<TTL);
+                    #[cfg(windows)]
+                    if rt.remote.is_some() && s.views.is_empty() && pending.is_empty() && idle.elapsed()>Duration::from_secs(30) {break;}
                     let running=s.active_since.is_some_and(|start| start.elapsed()<Duration::from_secs(6*3600));
                     if !running && pending.is_empty() && s.views.is_empty() && s.prompts.is_empty() && idle.elapsed()>Duration::from_secs(60){break;}
                 }
@@ -724,8 +760,8 @@ impl Runtime {
                     #[cfg(windows)]
                     let _pin = if call.permit.is_some() {
                         let Some(rt)=handle.upgrade() else {break};
-                        match rt.verify_workspace(){
-                            Ok(dir)=>Some(dir),
+                        match rt.verify_binding(){
+                            Ok(dir)=>dir,
                             Err(err)=>{let _=call.result.send(Err(err)); continue;}
                         }
                     } else {None};
