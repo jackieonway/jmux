@@ -11,6 +11,7 @@ export type Workspace = {
   id: string;
   label: string;
   host: string;
+  hostKey?: string;
   available: boolean;
   writable?: boolean;
 };
@@ -36,6 +37,7 @@ function workspaces(data: { workspaces: Workspace[] }) {
         validId(w.id) &&
         typeof w.label === "string" &&
         typeof w.host === "string" &&
+        (w.hostKey === undefined || (typeof w.hostKey === "string" && !!w.hostKey)) &&
         typeof w.available === "boolean",
     ) ||
     new Set(list.map((w) => w.id)).size !== list.length
@@ -58,7 +60,10 @@ function threads(data: { threads: Thread[]; hasMore: boolean }) {
     typeof data.hasMore !== "boolean"
   )
     throw Error();
-  return data;
+  return {
+    threads: list.map(({ id, title, status, updatedAt }) => ({ id, title, status, updatedAt })),
+    hasMore: data.hasMore,
+  };
 }
 function useRemote<T, U>(
   path: string | undefined,
@@ -89,56 +94,126 @@ function useRemote<T, U>(
 type Page = { open: boolean; data?: ReturnType<typeof threads>; failed?: boolean };
 export type RemoteSelection = { workspace: Workspace; thread: Thread };
 
-export function useRemoteProjects(enabled: boolean) {
+type Summary = { projects: (Parameters<typeof threads>[0] & { id: string })[] };
+
+export function useRemoteProjects(enabled: boolean, polling = true) {
   const [version, reload] = useState(0);
   const directory = useRemote(enabled ? base : undefined, version, workspaces);
   const [pages, setPages] = useState(new Map<string, Page>());
-  const requests = useRef(new Map<string, AbortController>());
   const projects = directory?.data ?? [];
-
-  function setPage(id: string, page: Page) {
-    setPages(previous => new Map(previous).set(id, page));
-  }
-
-  // 列出桌面上的授权项目不建立 SSH 连接。只有展开项目才读取会话。
-  function load(project: Workspace) {
-    const id = project.id;
-    requests.current.get(id)?.abort();
-    setPage(id, { open: true });
-    if (!project.available) return;
-    const c = new AbortController();
-    requests.current.set(id, c);
-    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
-    read<Parameters<typeof threads>[0]>(base + "/" + encodeURIComponent(id), signal)
-      .then(threads)
-      .then(data => {
-        if (!c.signal.aborted) setPage(id, { open: true, data });
-      })
-      .catch(() => {
-        if (!c.signal.aborted) setPage(id, { open: true, failed: true });
-      })
-      .finally(() => {
-        if (requests.current.get(id) === c) requests.current.delete(id);
-      });
-  }
-
-  function toggle(project: Workspace) {
-    const page = pages.get(project.id);
-    if (!page?.open) return load(project);
-    requests.current.get(project.id)?.abort();
-    setPage(project.id, { ...page, open: false });
-  }
+  const scheduler = useRef<{
+    load: (project: Workspace) => void;
+    cancel: (project: Workspace) => void;
+  } | null>(null);
 
   useEffect(() => {
     if (!enabled) setPages(new Map());
-    if (directory?.data) {
-      for (const p of directory.data) if (pages.get(p.id)?.open) load(p);
+    if (!polling || !directory?.data) return;
+
+    // 只按服务端标识分组。同名主机、目录和线程都可能属于不同的授权范围。
+    const groups = new Map<string, Workspace[]>();
+    const key = (p: Workspace) => p.hostKey ? "host:" + p.hostKey : "project:" + p.id;
+    for (const p of directory.data) {
+      if (!p.available) continue;
+      const group = groups.get(key(p)) ?? [];
+      group.push(p);
+      groups.set(key(p), group);
     }
+    const queue = new Set<string>();
+    const active = new Map<string, AbortController>();
+    async function fetchGroup(group: Workspace[], signal: AbortSignal) {
+      const first = group[0];
+      const id = encodeURIComponent(first.id);
+      const result = new Map<string, ReturnType<typeof threads>>();
+      if (!first.hostKey) {
+        const data = await read<Parameters<typeof threads>[0]>(base + "/" + id, signal);
+        return result.set(first.id, threads(data));
+      }
+      const data = await read<Summary>(base + "/summary/" + id, signal);
+      if (!Array.isArray(data.projects)) throw Error();
+      const allowed = new Set(group.map(p => p.id));
+      for (const row of data.projects) {
+        if (!allowed.has(row.id) || result.has(row.id)) throw Error();
+        result.set(row.id, threads(row));
+      }
+      return result;
+    }
+    async function run(name: string, group: Workspace[]) {
+      const controller = new AbortController();
+      active.set(name, controller);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+      const result = await fetchGroup(group, signal).catch(() => undefined);
+      if (controller.signal.aborted) return;
+      // 整个主机失联或返回缺项时清除旧状态，避免把失联误报成空项目。
+      setPages(old => {
+        const next = new Map(old);
+        for (const p of group) {
+          const data = result?.get(p.id);
+          next.set(p.id, { open: old.get(p.id)?.open === true, data, failed: !data });
+        }
+        return next;
+      });
+      active.delete(name);
+      drain();
+    }
+    function drain() {
+      if (document.hidden) return;
+      for (const name of queue) {
+        if (active.size >= 2) break;
+        queue.delete(name);
+        void run(name, groups.get(name)!);
+      }
+    }
+    function load(p: Workspace) {
+      const name = key(p);
+      if (groups.has(name) && !active.has(name)) queue.add(name);
+      drain();
+    }
+    function cancel(p: Workspace) {
+      if (p.hostKey) return;
+      const name = key(p);
+      queue.delete(name);
+      active.get(name)?.abort();
+      active.delete(name);
+      drain();
+    }
+    function poll() {
+      if (document.hidden) return;
+      for (const group of groups.values()) {
+        if (group[0].hostKey) load(group[0]);
+      }
+      drain();
+    }
+    scheduler.current = { load, cancel };
+    // 旧服务只读取已展开项目，保持按需访问。
+    for (const p of directory.data) {
+      if (!p.hostKey && pages.get(p.id)?.open) load(p);
+    }
+    poll();
+    const timer = window.setInterval(poll, 12000);
+    document.addEventListener("visibilitychange", poll);
     return () => {
-      for (const c of requests.current.values()) c.abort();
-      requests.current.clear();
+      scheduler.current = null;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+      for (const controller of active.values()) controller.abort();
     };
-  }, [enabled, directory?.data]);
+  }, [enabled, polling, directory?.data]);
+
+  function load(project: Workspace) {
+    scheduler.current?.load(project);
+  }
+
+  function toggle(project: Workspace) {
+    const { id } = project;
+    const open = !pages.get(id)?.open;
+    setPages(old => {
+      const previous = project.hostKey || !open ? old.get(id) : undefined;
+      return new Map(old).set(id, { ...previous, open });
+    });
+    if (!open) scheduler.current?.cancel(project);
+    else if (!project.hostKey) load(project);
+  }
 
   const tasks = projects.flatMap(workspace => {
     const list = pages.get(workspace.id)?.data?.threads ?? [];

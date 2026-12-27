@@ -249,8 +249,14 @@ await run(
     await p.getByLabel("明细").check();
     assert(await button(p, "提交回答").isDisabled());
     await p.getByLabel("说明", { exact: true }).fill("确认");
+    mode = "stale";
     await nextPoll();
+    await panel.getByText(/状态未同步/).waitFor();
+    assert(await button(panel, "提交回答").isDisabled());
+    mode = "";
+    await button(panel, "核对状态").click();
     await idle();
+    assert.equal(await p.getByLabel("说明", { exact: true }).inputValue(), "确认");
     await button(p, "提交回答").click();
     await p.getByText("已答复", { exact: true }).waitFor();
     assert.equal(activity("answer")[1].token, questions.token);
@@ -399,6 +405,7 @@ await run(
         workspaces: ["a", "b"].map((id) => ({
           id,
           host: hosts[id],
+          hostKey: "host-" + id,
           label: "atlas-web",
           available: true,
           writable,
@@ -406,13 +413,19 @@ await run(
       };
     if (!url.startsWith(root + "/")) return;
     const [work, target, kind] = url.slice(root.length + 1).split("/");
-    if (!target)
+    if (work === "summary") {
+      assert(target === "a" || target === "b");
+      assert.equal(req.method, "GET");
       return {
-        threads: [
-          { id: thread, title: "修复移动端搜索栏遮挡", status: "idle", updatedAt: 100 },
-        ],
-        hasMore: false,
+        projects: [{
+          id: target,
+          threads: [
+            { id: thread, title: "修复移动端搜索栏遮挡", status: "idle", updatedAt: 100 },
+          ],
+          hasMore: false,
+        }],
       };
+    }
     assert.equal(target, thread);
     if (!kind)
       return {

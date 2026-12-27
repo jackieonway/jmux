@@ -380,6 +380,10 @@ fn build_router(state: Arc<AppState>) -> Router {
     #[cfg(windows)]
     let jmux_api = jmux_api
         .route("/codex-remote", get(codex::remote::workspaces))
+        .route(
+            "/codex-remote/summary/{workspace}",
+            get(codex::remote::summary),
+        )
         .route("/codex-remote/{workspace}", get(codex::remote::threads))
         .route(
             "/codex-remote/{workspace}/{thread}",

@@ -435,6 +435,7 @@ export function RemoteControl({
 
   const live = !!view && !issue;
   const actionable = !!view?.prompts.length && server.capabilities.approval === true;
+  const panelOpen = actionable && dismissed !== promptKey;
   const running = !!view?.activeTurnId;
   const awaitingApproval = view?.prompts.some(
     (p) => p.kind === "approval" || p.kind === "permissions",
@@ -458,6 +459,15 @@ export function RemoteControl({
     ),
     refresh: t("状态未同步，请手动刷新。", "Out of sync. Refresh to continue."),
   };
+  // 失联时在弹层内核对状态，保留用户尚未提交的回答。
+  const status = issue && (
+    <div role="alert">
+      {notices[issue]}
+      <button type="button" disabled={pending} onClick={() => void update()}>
+        {t("核对状态", "Check status")}
+      </button>
+    </div>
+  );
   return (
     <section className="detail conversation remote-detail remote-control"
       data-phase={live ? "live" : issue ? "lost" : "sync"}>
@@ -478,19 +488,17 @@ export function RemoteControl({
       {view && <>
         <KeyboardAssist t={t}/>
         <footer>
-          {issue && <div role="alert">
-            {notices[issue]}
-            <button type="button" disabled={pending} onClick={()=>void update()}>{t("核对状态","Check status")}</button>
-          </div>}
+          {!panelOpen && status}
           {!!view.prompts.length && (actionable
             ? <button type="button" className="pending" disabled={!live} onClick={()=>dismiss("")}>
                 {t("查看待处理","Review requests")} · {view.prompts.length}
               </button>
             : <p className="pending" role="status">{t("请在原端处理。","Resolve on the original client.")}</p>)}
-          {actionable && live && dismissed !== promptKey && (
+          {panelOpen && (
             <Panel label={t("审批与提问","Requests")} className="prompt-panel remote-prompts" sheet
               close={()=>dismiss(promptKey)}>
               <button type="button" onClick={()=>dismiss(promptKey)}>{t("关闭","Close")}</button>
+              {status}
               <p role="status">{awaitingApproval?t("等待审批","Approval pending"):t("等待输入","Waiting for input")}</p>
               {view.prompts.map(p=><fieldset key={p.token} disabled={frozen || answered.current.has(p.token)}>
                 <RemotePrompt t={t} p={p} enabled={actionable} pending={pending}

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { run } from "./server.mjs";
 
 const remote = "/api/jmux/codex-remote",
   local = "/api/jmux/codex-tasks";
 const a = "甲 区",
   pathA = remote + "/" + encodeURIComponent(a);
+const summary = remote + "/summary/",
+  summaryA = summary + encodeURIComponent(a),
+  parked = [];
+let resumeSummary;
 const id = "same",
   workspaces = [
     { id: a, label: "应用", host: "alpha", available: true },
@@ -71,18 +77,18 @@ await run(
     p.setDefaultTimeout(5500);
     await p.clock.install();
     await p.addInitScript(
-      ([url, detail]) => {
+      ([url, detail, summary]) => {
         const fetch = window.fetch;
         // 即使底层请求未能及时中止，切换后的页面也不能出现旧工作区的消息。
         window.fetch = (path, init) =>
           fetch(
             path,
-            path === url || path === detail
+            path === url || path === detail || path === summary
               ? { ...init, signal: undefined }
               : init,
           );
       },
-      [pathA, pathA + "/" + id],
+      [pathA, pathA + "/" + id, summaryA],
     );
     const alpha = project(p, "alpha");
     const beta = project(p, "beta");
@@ -172,7 +178,8 @@ await run(
         "alpha",
       ),
     );
-    assert((await detail.textContent()).includes("回答 1"));
+    await detail.locator(".reply .markdown strong").filter({ hasText: "回答 1" }).waitFor();
+    assert(!state.requests.includes("/private"));
     assert.equal(
       await detail
         .locator("a,img,script,textarea,input,#send,#msg,#interrupt")
@@ -267,6 +274,108 @@ await run(
     await tiny(p);
     const hostWidth = await p.locator(".project-host").evaluate(el => el.clientWidth);
     assert(hostWidth > 0);
+    // 新服务按不透明主机标识汇总。甲有两个项目，丙和甲同名但不共享授权。
+    await p.emulateMedia({ colorScheme: "light" });
+    directory = [
+      { ...workspaces[0], hostKey: "one" },
+      { ...workspaces[0], id: "docs", label: "文档", hostKey: "one" },
+      { ...workspaces[1], hostKey: "two" },
+      { ...workspaces[0], id: "gamma", label: "数据", hostKey: "three" },
+    ];
+    const docs = project(p, "alpha", "文档");
+    const gamma = project(p, "alpha", "数据");
+    const count = (row, value) => row.locator(".project-summary").filter({ hasText: value }).waitFor();
+    const summaries = () => state.requests.filter(url => url.startsWith(summary));
+    const mark = state.requests.length;
+    mode = "gate";
+    await go();
+    await wait(() => parked.length === 2);
+    await p.waitForTimeout(60);
+    assert.deepEqual(summaries().sort(), [summaryA, summary + "b"].sort());
+    mode = "";
+    for (const finish of parked) finish();
+    await count(gamma, /^0$/);
+    await count(alpha, /^1$/);
+    await count(beta, /^1[+]$/);
+    await count(docs, /^2$/);
+    await button(p, "全部 6").waitFor();
+    await button(p, "运行中 2").waitFor();
+    await button(p, "等待输入 1").waitFor();
+    await alpha.locator('.project-activity[data-state="run"]').waitFor();
+    await beta.locator('.project-activity[data-state="wait"]').waitFor();
+    assert.equal(await p.locator(".task-card").count(), 0);
+    assert.equal(summaries().length, 3);
+    await tiny(p);
+    if (process.env.JMUX_PREVIEW_DIR) {
+      await mkdir(process.env.JMUX_PREVIEW_DIR, { recursive: true });
+      await p.setViewportSize({ width: 393, height: 852 });
+      await p.evaluate(() => document.fonts.ready.then(() => {}));
+      await p.screenshot({
+        path: join(process.env.JMUX_PREVIEW_DIR, "remote-05-projects.png"),
+        animations: "disabled",
+      });
+      await p.setViewportSize({ width: 320, height: 740 });
+    }
+    await button(p, "等待输入 1").click();
+    assert.equal(await p.locator(".project").count(), 1);
+    await beta.waitFor();
+    await button(p, "全部 6").click();
+    await toggle(alpha);
+    await text(alpha, "汇总甲").waitFor();
+    assert(!state.requests.slice(mark).includes(pathA));
+    await toggle(alpha, false);
+    mode = "done";
+    await p.clock.fastForward(12100);
+    await button(p, "运行中 1").waitFor();
+    await button(p, "就绪 4").waitFor();
+    assert.equal(await alpha.locator(".project-activity").count(), 0);
+    await wait(() => summaries().length >= 6);
+    const hidden = (value) => p.evaluate(h => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: h });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, value);
+    await hidden(true);
+    const paused = summaries().length;
+    await p.clock.fastForward(25500);
+    assert.equal(summaries().length, paused);
+    mode = "lost";
+    await hidden(false);
+    await count(alpha, "未知");
+    await count(docs, "未知");
+    await button(p, "全部 3").waitFor();
+    await beta.locator('.project-activity[data-state="wait"]').waitFor();
+    await toggle(alpha);
+    mode = "missing";
+    await button(alpha, "重试").click();
+    await text(alpha, "汇总甲").waitFor();
+    await count(docs, "未知");
+    await button(p, "全部 4").waitFor();
+
+    // 同一工作区旧批次的结果迟到，不得覆盖手动刷新后的快照。
+    mode = "late-summary";
+    await button(p, "刷新").click();
+    await wait(() => !!resumeSummary);
+    mode = "new-summary";
+    await button(p, "刷新").click();
+    await text(alpha, "最新的甲").waitFor();
+    const delayed = p.waitForResponse(r => r.url().endsWith(summaryA));
+    resumeSummary();
+    await delayed;
+    await p.waitForTimeout(80);
+    await text(alpha, "最新的甲").waitFor();
+    assert.equal(await text(p, "过期的甲").count(), 0);
+    mode = "wrong-host";
+    await p.clock.fastForward(12100);
+    await count(alpha, "未知");
+    assert.equal(await alpha.locator(".task-card").count(), 0);
+    await count(beta, /^1[+]$/);
+    await button(p, "已归档").click();
+    await p.locator(".archive-summary").waitFor();
+    const archived = summaries().length;
+    await p.clock.fastForward(25000);
+    assert.equal(summaries().length, archived);
+    assert.equal(await p.locator(".remote-project").count(), 0);
+    mode = "";
     directory = workspaces;
     await p.close();
 
@@ -297,7 +406,7 @@ await run(
       ),
     );
     console.log(
-      "统一项目列表、按需读取、双主机同名、共同筛选、远程只读、切换迟到、归档隔离、重试及中英文 320 像素通过",
+      "项目首屏汇总、状态轮询、范围隔离、失联缺项、迟到响应、旧服务兼容、共同筛选、只读 Markdown、归档隔离及中英文窄屏通过",
     );
   },
   (url, req, res, state) => {
@@ -350,6 +459,36 @@ await run(
     assert.equal(req.method, "GET");
     assert.equal(req.headers["x-jmux-view"], undefined);
     if (url === remote) return { workspaces: directory };
+    if (url.startsWith(summary)) {
+      assert([summaryA, summary + "b", summary + "gamma"].includes(url));
+      const idle = (name, id) => ({ ...thread(name), id, status: "idle" });
+      const beta = { id: "b", threads: [{ ...thread("汇总乙"), status: "waiting" }], hasMore: true };
+      if (url === summaryA && mode === "lost") {
+        res.writeHead(503).end("private");
+        return false;
+      }
+      if (url === summaryA && mode === "wrong-host") return { projects: [beta] };
+      const title = mode === "late-summary" ? "过期的甲" : mode === "new-summary" ? "最新的甲" : "汇总甲";
+      const alpha = {
+        id: a,
+        threads: [mode === "done" ? idle(title, id) : thread(title)],
+        hasMore: false,
+      };
+      const docs = { id: "docs", threads: [idle("文档甲", id), idle("文档乙", "two")], hasMore: false };
+      const projects = url === summary + "b" ? [beta]
+        : url === summary + "gamma" ? [{ id: "gamma", threads: [], hasMore: false }]
+        : mode === "missing" ? [alpha] : [alpha, docs];
+      const finish = () => res.end(JSON.stringify({ projects }));
+      if (mode === "gate") {
+        parked.push(finish);
+        return false;
+      }
+      if (mode === "late-summary" && url === summaryA) {
+        resumeSummary = finish;
+        return false;
+      }
+      return { projects };
+    }
     if (mode === "hold" && url === pathA) {
       resumeList = () =>
         res.end(
@@ -386,7 +525,7 @@ await run(
           {
             role: "assistant",
             text:
-              "回答 " + revision + "\n<img src='/private'> " + "x".repeat(1500),
+              "**回答 " + revision + "**\n\n![图片](/private) <img src='/private'> " + "x".repeat(1500),
           },
         ],
         hasMore: true,

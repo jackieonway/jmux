@@ -82,6 +82,11 @@ async fn remote_routes() {
     assert_eq!(w.len(), 1);
     assert_eq!(w[0]["id"], key);
     assert_eq!(w[0]["available"], false);
+    assert!(w[0]["path"].is_null());
+    let summary = format!("{BASE}/summary/{key}");
+    assert_eq!(get(&app, "", &summary).await.0, 401);
+    assert_eq!(get(&app, &unpaired, &summary).await.0, 404);
+    assert_eq!(get(&app, &token, &summary).await.0, 404);
     for suffix in [
         key.clone(),
         digest(json!(["workspace", "h", "/private", null])),
@@ -94,6 +99,7 @@ async fn remote_routes() {
     assert_eq!(get(&app, &token, BASE).await.0, 503);
     state.db.revoke_credential("pair").unwrap().unwrap();
     assert_eq!(get(&app, &token, BASE).await.0, 401);
+    assert_eq!(get(&app, &token, &summary).await.0, 401);
     drop(app);
     drop(state);
     std::fs::remove_dir_all(dir).unwrap();

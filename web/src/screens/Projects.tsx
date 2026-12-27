@@ -50,7 +50,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   const [detail, openDetail] = useState<RemoteSelection>();
   const [archiveMode, setArchiveMode] = useState(false);
   const remoteEnabled = server.capabilities.remoteCodex === true && !archiveMode && isActive;
-  const remote = useRemoteProjects(remoteEnabled);
+  const remote = useRemoteProjects(remoteEnabled, !detail);
   const compact = !catalog && (remote.loading || remote.projects.length > 0);
   const online = !!server.capabilities.codexControl;
   const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
@@ -160,7 +160,6 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   if (remoteEnabled && detail) {
     return <RemoteDetail key={JSON.stringify([server.bootId, detail.workspace.id, detail.thread.id])} selection={detail} server={server} t={t} back={() => {
       openDetail(undefined);
-      remote.load(detail.workspace);
     }} />;
   }
   return (
@@ -224,7 +223,9 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         const expanded = workspace ? page?.open === true : localOpen.get(key) ?? !compact;
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
-        const count = workspace && !page?.data ? null : rows.length;
+        const count = workspace && !page?.data
+          ? page?.failed ? t("未知", "Unknown") : workspace.hostKey ? "…" : null
+          : page?.data?.hasMore ? rows.length + "+" : rows.length;
         return (
         <section className={workspace ? "project remote-project" : "project"} key={(workspace ? "remote:" : "local:") + key}>
           <h3><button type="button" className="project-toggle"

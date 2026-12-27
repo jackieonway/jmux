@@ -111,6 +111,76 @@ struct Row<'a> {
     public: Value,
 }
 
+// 单台主机一次握手，按精确 cwd 分组，防止跨项目串入同名会话。
+pub(crate) async fn summary(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if session.credential_id.is_none() || !can_read_tasks(&state, session.user.id) {
+        return denied().into_response();
+    }
+    let Ok(_slot) = SLOTS.try_acquire() else {
+        return super::runtime::busy().into_response();
+    };
+    let fetch = async {
+        let list = catalog::authorized(&state.codex).await?;
+        let first = list.iter().find(|p| p.id == ws).ok_or_else(denied)?;
+        let host = first.host.as_ref().ok_or_else(denied)?;
+        let projects: Vec<_> = list
+            .iter()
+            .filter(|p| p.host_key == first.host_key)
+            .collect();
+        let mut client = transport::connect(&host.hostname, host.port, &host.identity).await?;
+        let mut params = list_params(&first.cwd);
+        params["cwd"] = json!(projects.iter().map(|p| &p.cwd).collect::<Vec<_>>());
+        let mut groups = vec![Vec::new(); projects.len()];
+        let mut more = false;
+        for _ in 0..32 {
+            let page = client.request("thread/list", params.clone()).await?;
+            for (p, entries) in projects.iter().zip(&mut groups) {
+                if entries.len() > 100 {
+                    continue;
+                }
+                entries.extend(rows(&page, &p.id, &p.cwd)?.into_iter().map(|r| r.public));
+            }
+            more = page["nextCursor"].is_string();
+            if !more || groups.iter().all(|g| g.len() > 100) {
+                break;
+            }
+            if page["nextCursor"] == params["cursor"] {
+                return Err(invalid());
+            }
+            params["cursor"] = page["nextCursor"].clone();
+        }
+        let allowed = catalog::authorized(&state.codex).await?;
+        let mut result = Vec::new();
+        for (project, mut threads) in projects.iter().zip(groups) {
+            if !allowed.iter().any(|p| p.id == project.id) {
+                return Err(denied());
+            }
+            let truncated = more || threads.len() > 100;
+            threads.truncate(100);
+            result.push(json!({"id":project.id,"threads":threads,"hasMore":truncated}));
+        }
+        Ok(json!({"projects":result}))
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), fetch).await;
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    match result {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => AppError::new(504, "CODEX_REMOTE_TIMEOUT", "远程读取超时。").into_response(),
+    }
+}
+
 fn remote_status(status: &Value) -> &'static str {
     let waiting = status["activeFlags"].as_array().is_some_and(|flags| {
         flags

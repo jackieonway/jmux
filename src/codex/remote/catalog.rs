@@ -21,6 +21,7 @@ pub(super) struct Workspace {
     pub host: Option<Host>,
     label: String,
     alias: String,
+    pub host_key: String,
 }
 
 impl Workspace {
@@ -31,7 +32,7 @@ impl Workspace {
                 .is_ok_and(|raw| allowlist(&raw).is_some_and(|ids| ids.contains(self.id.as_str())))
     }
     pub fn public(&self) -> Value {
-        json!({"id":self.id,"host":self.alias,"label":self.label,"available":self.host.is_some(),"writable":self.writable()})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"label":self.label,"available":self.host.is_some(),"writable":self.writable()})
     }
 }
 
@@ -144,6 +145,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                 Some(Workspace {
                     id: digest(json!(["workspace", id, cwd, target])),
                     alias: host_label(hosts, id),
+                    host_key: digest(json!(["host", id, target])),
                     cwd: cwd.into(),
                     label: label.chars().take(120).collect(),
                     host,
@@ -153,7 +155,47 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     )
 }
 
+// 桌面端迁移后 JSON 文件可能长期保留旧项目。存在 SQLite 时只信任当前配置。
+fn sqlite_projects(home: &Path, path: &Path) -> Option<Vec<Workspace>> {
+    use rusqlite::{Connection, OpenFlags};
+    let mut pins = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let source = home.join(format!(".codex-global-state.sqlite{suffix}"));
+        if !suffix.is_empty() && !source.try_exists().ok()? {
+            continue;
+        }
+        let file = read_file(&source, Some(".codex"))?;
+        if !quota_file(&file, &source) {
+            return None;
+        }
+        pins.push(file);
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::from_millis(150)).ok()?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+        .ok()?;
+    let mut stmt=db.prepare("SELECT key,value FROM settings WHERE scope='global' AND key IN ('remote-projects','codex-managed-remote-connections') AND length(value)<=?1").ok()?;
+    let mut rows = stmt.query([LIMIT]).ok()?;
+    let mut data = json!({});
+    while let Some(row) = rows.next().ok()? {
+        let key: String = row.get(0).ok()?;
+        let value: String = row.get(1).ok()?;
+        data[key] = serde_json::from_str(&value).ok()?;
+    }
+    projects(&data)
+}
+
 pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
+    let sqlite = home.join(".codex-global-state.sqlite");
+    if sqlite.try_exists().ok()? {
+        return sqlite_projects(home, &sqlite);
+    }
     let path = home.join(".codex-global-state.json");
     let file = read_file(&path, Some(".codex"))?;
     if !quota_file(&file, &path) || file.metadata().ok()?.len() > LIMIT {
@@ -232,6 +274,32 @@ pub(crate) fn list_local() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_sqlite_replaces_stale_json() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join(".codex-global-state.json");
+        std::fs::write(
+            old,
+            r#"{"remote-projects":[{"hostId":"a","remotePath":"/old"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&dir).unwrap()[0].cwd, "/old");
+        let db = rusqlite::Connection::open(dir.join(".codex-global-state.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO settings VALUES ('global','remote-projects',?1)",
+            [r#"[{"hostId":"a","remotePath":"/current"}]"#],
+        )
+        .unwrap();
+        assert_eq!(load(&dir).unwrap()[0].cwd, "/current");
+        db.execute("UPDATE settings SET value='[]'", []).unwrap();
+        assert!(load(&dir).unwrap().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn desktop_label_or_private_alias() {
         let mut h = json!({"hostId":"a","hostname":"alice@server","displayName":"dev-linux"});
