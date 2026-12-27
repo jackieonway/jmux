@@ -69,21 +69,40 @@ await run(
     p.setDefaultTimeout(5500);
     await p.clock.install();
     p.on("pageerror", (e) => errors.push(e.name));
-    const workspace = p.getByLabel("远程工作区");
-    const cards = p.locator(".remote-project .task-card");
+    const detail = p.locator(".remote-detail");
+    const back = button(p, "返回会话列表");
     const attach = button(p, "接入控制"),
       exit = button(p, "退出控制"),
       refresh = button(p, "刷新");
     const editor = p.getByLabel("消息", { exact: true });
-    const open = async () => {
-      await workspace.selectOption("a");
-      await cards.click();
-      await p.getByText("只读 a", { exact: true }).waitFor();
+    const open = async (id) => {
+      // 两台主机上的同名工作区和同 ID 线程不能共享控制视图。
+      const host = "fixture-" + id;
+      const project = p.locator(".project.remote-project").filter({
+        has: p
+          .locator(".project-toggle .project-host")
+          .filter({ hasText: host }),
+      });
+      const toggle = project.locator(".project-toggle");
+      await toggle.waitFor();
+      if ((await toggle.getAttribute("aria-expanded")) !== "true")
+        await toggle.click();
+      await project.locator(".task-card").click();
+      await detail.getByText("只读 " + id, { exact: true }).waitFor();
+      assert(
+        (await p.locator(".scope-label .project-host").innerText()).includes(
+          host,
+        ),
+      );
     };
     const go = async () => {
       await p.goto(base + "/?case=" + state.requests.length + "#/codex");
-      await button(p, "远程").click();
-      await open();
+      await p.locator(".remote-project .project-toggle").first().waitFor();
+      assert.equal(
+        await p.locator(".project-source, .remote-project .task-card").count(),
+        0,
+      );
+      await open("a");
     };
     const active = async () => {
       await attach.click();
@@ -228,9 +247,8 @@ await run(
     assert(await button(p, "发送").isDisabled());
     mode = "";
     await reload();
-    await workspace.selectOption("b");
-    await cards.click();
-    await p.getByText("只读 b", { exact: true }).waitFor();
+    await back.click();
+    await open("b");
     await wait(() => activity("release").length === 1);
     assert.equal(activity("release")[0].attachment, "hidden-a");
     assert.equal(await editor.count(), 0);
@@ -245,9 +263,8 @@ await run(
     mode = "late";
     await attach.click();
     await wait(() => !!finish);
-    await workspace.selectOption("a");
-    await cards.click();
-    await p.getByText("只读 a", { exact: true }).waitFor();
+    await back.click();
+    await open("a");
     finish();
     await wait(() => activity("release").length === 3);
     assert.equal(await editor.count(), 0);
@@ -288,6 +305,9 @@ await run(
         ].includes(url),
       ),
     );
+    assert(
+      !state.requests.some((url) => url.startsWith("/api/jmux/codex-tasks/")),
+    );
     assert.deepEqual(errors, []);
     console.log(
       "远程显式接入、追加、中断、审批、单选多选与文字、可见刷新、未知锁定、旧快照、释放、权限、版本和撤销通过",
@@ -315,8 +335,8 @@ await run(
       return {
         workspaces: ["a", "b"].map((id) => ({
           id,
-          host: "fixture",
-          label: id,
+          host: "fixture-" + id,
+          label: "同名应用",
           available: true,
           writable,
         })),

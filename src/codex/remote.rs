@@ -120,7 +120,8 @@ fn remote_status(status: &Value) -> &'static str {
     match status["type"].as_str().or_else(|| status.as_str()) {
         Some("active") if waiting => "waiting",
         Some("active") => "active",
-        Some("idle" | "notLoaded") => "idle",
+        Some("idle") => "idle",
+        Some("notLoaded") => "notLoaded",
         Some("systemError") => "systemError",
         _ => "unknown",
     }
@@ -245,6 +246,7 @@ mod tests {
         let page = json!({"data":[{"cwd":"/repo/other","id":id,"preview":"private"},
             {"cwd":"/repo","id":id,"name":"A","status":{"type":"active","activeFlags":["waitingOnApproval"]},"other":"private"},
             {"cwd":"/repo","id":id},{"cwd":"/repo","id":"invalid"}]});
+        assert_eq!(remote_status(&json!({"type":"notLoaded"})), "notLoaded");
         let a = rows(&page, "a", "/repo").unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].public["status"], "waiting");

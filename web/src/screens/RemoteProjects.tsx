@@ -1,78 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Translate } from "../app/shell";
-import { Badge, Icon } from "../design/kit";
-import { Segments } from "../design/sessionControls";
-import { label, status, useFilter } from "../features/filter";
+import { Icon } from "../design/kit";
+import { mergeTasks } from "../features/tasks";
 import { read, type Server } from "../transport/read";
 import { RemoteControl, RemoteMessages, messages } from "./RemoteControl";
 import "./remote-projects.css";
 
 const base = "/api/jmux/codex-remote";
-type Workspace = {
+export type Workspace = {
   id: string;
   label: string;
   host: string;
   available: boolean;
   writable?: boolean;
 };
-type Thread = { id: string; title: string; status: string; updatedAt: number };
-
-export function ProjectSource({
-  t,
-  remote,
-  toggle,
-  options,
-  value,
-  select,
-  disabled,
-}: {
-  t: Translate;
-  remote: boolean;
-  toggle: () => void;
-  options: Map<string, string>;
-  value: string;
-  select: (value: string) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <div className="project-source">
-      <Segments
-        label={t("项目来源", "Project source")}
-        options={[t("本地", "Local"), t("远程", "Remote")]}
-        selected={Number(remote)}
-        select={(index) => {
-          if (index !== Number(remote)) toggle();
-        }}
-        disabled={disabled}
-      />
-      <label>
-        <Icon name="folder" size={17} />
-        <span>{t("工作区", "Workspace")}</span>
-        <select
-          aria-label={
-            remote
-              ? t("远程工作区", "Remote workspace")
-              : t("本地工作区", "Local workspace")
-          }
-          disabled={disabled || !options.size}
-          value={value}
-          onChange={(e) => select(e.target.value)}
-        >
-          <option value="">
-            {remote
-              ? t("选择工作区", "Choose workspace")
-              : t("全部工作区", "All workspaces")}
-          </option>
-          {[...options].map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-      </label>
-    </div>
-  );
-}
+type Thread = { id: string; title?: string; status?: string; updatedAt?: number };
 
 // 仅将已列出的标识作为单个路径段使用。主机、目录、标题与消息正文只作显示。
 function validId(id: unknown) {
@@ -144,208 +86,145 @@ function useRemote<T, U>(
   return result?.key === key ? result : undefined;
 }
 
-export function RemoteProjects({
-  t,
-  local,
-  server,
-}: {
-  t: Translate;
-  local: () => void;
-  server: Server;
-}) {
-  const [version, refresh] = useState(0);
-  const [selected, choose] = useState("");
-  const [thread, open] = useState<Thread>();
-  const [control, setControl] = useState(false);
-  const directory = useRemote(base, version, workspaces);
-  const options = new Map(
-    (directory?.data || []).map((w) => [
-      w.id,
-      [w.label, w.host, !w.available && t("未连接", "Disconnected")]
-        .filter(Boolean)
-        .join(" · "),
-    ]),
+type Page = { open: boolean; data?: ReturnType<typeof threads>; failed?: boolean };
+export type RemoteSelection = { workspace: Workspace; thread: Thread };
+
+export function useRemoteProjects(enabled: boolean) {
+  const [version, reload] = useState(0);
+  const directory = useRemote(enabled ? base : undefined, version, workspaces);
+  const [pages, setPages] = useState(new Map<string, Page>());
+  const requests = useRef(new Map<string, AbortController>());
+  const projects = directory?.data ?? [];
+
+  function setPage(id: string, page: Page) {
+    setPages(previous => new Map(previous).set(id, page));
+  }
+
+  // 列出桌面上的授权项目不建立 SSH 连接。只有展开项目才读取会话。
+  function load(project: Workspace) {
+    const id = project.id;
+    requests.current.get(id)?.abort();
+    setPage(id, { open: true });
+    if (!project.available) return;
+    const c = new AbortController();
+    requests.current.set(id, c);
+    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
+    read<Parameters<typeof threads>[0]>(base + "/" + encodeURIComponent(id), signal)
+      .then(threads)
+      .then(data => {
+        if (!c.signal.aborted) setPage(id, { open: true, data });
+      })
+      .catch(() => {
+        if (!c.signal.aborted) setPage(id, { open: true, failed: true });
+      })
+      .finally(() => {
+        if (requests.current.get(id) === c) requests.current.delete(id);
+      });
+  }
+
+  function toggle(project: Workspace) {
+    const page = pages.get(project.id);
+    if (!page?.open) return load(project);
+    requests.current.get(project.id)?.abort();
+    setPage(project.id, { ...page, open: false });
+  }
+
+  useEffect(() => {
+    if (!enabled) setPages(new Map());
+    if (directory?.data) {
+      for (const p of directory.data) if (pages.get(p.id)?.open) load(p);
+    }
+    return () => {
+      for (const c of requests.current.values()) c.abort();
+      requests.current.clear();
+    };
+  }, [enabled, directory?.data]);
+
+  const tasks = projects.flatMap(workspace => {
+    const list = pages.get(workspace.id)?.data?.threads ?? [];
+    // 各工作区独立合并，相同线程标识也不会跨主机或并入本地数据。
+    return mergeTasks(list, []).map((row) => ({
+      ...row,
+      projectPath: workspace.label,
+      alias: workspace.host,
+      remote: workspace,
+    }));
+  });
+  return {
+    projects, tasks, pages, toggle, load,
+    failed: directory?.failed,
+    loading: enabled && !directory,
+    refresh: () => {
+      setPages(old => new Map([...old].filter(([, p]) => p.open).map(([id]) => [id, { open: true }])));
+      reload(n => n + 1);
+    },
+  };
+}
+
+export function ProjectName({ name, host, t }: { name: string; host?: string; t: Translate }) {
+  const tone = host && Array.from(host).reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) >>> 0, 0) % 3;
+  return (
+    <span className="project-identity">
+      <span className="project-folder" aria-hidden>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round">
+          <path d="M2.5 7a3 3 0 0 1 3-3h4l2.5 2.5h6.5a3 3 0 0 1 3 3V17a3 3 0 0 1-3 3h-13a3 3 0 0 1-3-3zM3 10h18"/>
+        </svg>
+        {host && <svg className="project-globe" data-tone={tone} viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.45">
+          <circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="2.7" ry="6.5"/><path d="M2 8h12"/>
+        </svg>}
+      </span>
+      <span className="sr-only">{host ? t("远程项目", "Remote project") : t("本地项目", "Local project")}</span>
+      <bdi className="project-name truncate">{name}</bdi>
+      {host && <bdi className="project-host truncate">{host}</bdi>}
+    </span>
   );
-  const workspace = directory?.data?.find((w) => w.id === selected);
-  const path = workspace?.available
-    ? base + "/" + encodeURIComponent(workspace.id)
-    : undefined;
-  const list = useRemote(path, version, threads);
-  const current = list?.data?.threads.find((row) => row.id === thread?.id);
-  const detail = path && current ? path + "/" + encodeURIComponent(current.id) : undefined;
+}
+
+export function RemoteDetail({ selection, server, t, back }: {
+  selection: RemoteSelection; server: Server; t: Translate; back: () => void;
+}) {
+  const { workspace, thread } = selection;
+  const [version, refresh] = useState(0);
+  const [control, setControl] = useState(false);
+  const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id);
   const timeline = useRemote(detail, version, messages);
-  const allowed = workspace?.writable === true && server.capabilities.taskWrite === true;
-  const controlling = !!(control && allowed && detail);
+  const allowed = workspace.writable === true && server.capabilities.taskWrite === true;
+  const controlling = control && allowed;
   useEffect(() => { if (!allowed) setControl(false); }, [allowed]);
-  const retry = () => refresh((n) => n + 1);
-  const failed = directory?.failed || list?.failed || timeline?.failed;
-  const busy = !directory || (path && !list) || (current && !timeline);
+  const retry = () => refresh(n => n + 1);
   return (
     <>
-      <header className="top">
-        {thread ? (
-          <button
-            type="button"
-            aria-label={t("返回会话列表", "Back to sessions")}
-            onClick={() => { setControl(false); open(undefined); }}
-          >
-            <Icon name="back" />
-          </button>
-        ) : (
-          <span className="logo">
-            <Icon name="code" />
-          </span>
-        )}
+      <header className="top compact">
+        <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
+          <Icon name="back" size={18} />
+        </button>
         <div className="min-w-0 flex-1">
-          <h1>
-            Codex{" "}
-            <span className="badge">{controlling ? t("远程控制", "Remote control") : t("远程只读", "Remote · Read only")}</span>
-          </h1>
-          {!controlling && <div className="scope-label truncate">
-            {current?.title ||
-              workspace?.host ||
-              t("远程工作区", "Remote workspace")}
-          </div>}
+          <h1 className="truncate">{thread.title || t("未命名会话", "Untitled session")}</h1>
+          <div className="scope-label">
+            <ProjectName name={workspace.label} host={workspace.host} t={t} />
+          </div>
         </div>
         {!controlling && <button type="button" aria-label={t("刷新", "Refresh")} onClick={retry}>
           <Icon name="refresh" />
         </button>}
       </header>
-      <ProjectSource
-        t={t}
-        remote
-        toggle={local}
-        options={options}
-        value={workspace?.id || ""}
-        select={(id) => {
-          setControl(false);
-          choose(id);
-          open(undefined);
-        }}
-      />
-      <section className="project remote-project">
-        {failed ? (
+      <section className="project remote-detail">
+        {timeline?.failed ? (
           <div role="alert">
-            <p>
-              {t(
-                "远程内容加载失败，请检查连接。",
-                "Could not load remote data. Check the connection.",
-              )}
-            </p>
-            <button type="button" onClick={retry}>
-              {t("重试", "Retry")}
-            </button>
+            <p>{t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}</p>
+            <button type="button" onClick={retry}>{t("重试", "Retry")}</button>
           </div>
-        ) : busy ? (
+        ) : !timeline?.data ? (
           <p role="status">{t("正在读取…", "Loading…")}</p>
-        ) : !options.size ? (
-          <p>
-            {t("没有可用的远程工作区。", "No remote workspaces are available.")}
-          </p>
-        ) : !workspace ? (
-          <p>
-            {t(
-              "选择远程工作区以查看会话。",
-              "Choose a remote workspace to view sessions.",
-            )}
-          </p>
-        ) : !workspace.available ? (
-          <p role="status">
-            {t(
-              "此主机未连接，请在连接恢复后刷新。",
-              "Host disconnected. Refresh after reconnecting.",
-            )}
-          </p>
-        ) : thread && !current ? (
-          <p>
-            {t(
-              "此会话已不在最近的列表中。",
-              "This session is no longer in the recent list.",
-            )}
-          </p>
-        ) : current ? (
-          <>
-            <h2 dir="auto">
-              {current.title || t("未命名会话", "Untitled session")}
-            </h2>
-            {controlling && detail ? (
-              <RemoteControl key={detail} url={detail + "/control"} server={server} t={t}
-                exit={() => {setControl(false); retry();}} />
-            ) : <>
-              {allowed && <button type="button" className="primary remote-attach"
-                onClick={() => setControl(true)}>{t("接入控制", "Attach control")}</button>}
-              {timeline?.data && <RemoteMessages data={timeline.data} t={t} />}
-            </>}
-          </>
-        ) : (
-          <>
-            <h2 dir="auto">{workspace.label}</h2>
-            {list?.data?.hasMore && (
-              <p className="sub">
-                {t("仅展示最近的会话。", "Showing recent sessions only.")}
-              </p>
-            )}
-            <RemoteThreads
-              key={workspace.id}
-              t={t}
-              rows={list?.data?.threads ?? []}
-              open={open}
-            />
-          </>
-        )}
+        ) : controlling ? (
+          <RemoteControl url={detail + "/control"} server={server} t={t}
+            exit={() => { setControl(false); retry(); }} />
+        ) : <>
+          {allowed && <button type="button" className="primary remote-attach"
+            onClick={() => setControl(true)}>{t("接入控制", "Attach control")}</button>}
+          <RemoteMessages data={timeline.data} t={t} />
+        </>}
       </section>
-    </>
-  );
-}
-
-function RemoteThreads({ t, rows, open }: {
-  t: Translate;
-  rows: Thread[];
-  open: (row: Thread) => void;
-}) {
-  const { controls, visible } = useFilter(rows, t, true);
-  const date = new Intl.DateTimeFormat(t("zh-CN", "en"), {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
-  return (
-    <>
-      {rows.length > 0 && controls}
-      {!visible.length && (
-        <p>{t("暂无会话", "No sessions yet")}</p>
-      )}
-      {visible.map((row) => {
-        const state = status(row.status);
-        const time = new Date(
-          row.updatedAt < 1e12 ? row.updatedAt * 1000 : row.updatedAt,
-        );
-        return (
-          <button
-            type="button"
-            className="task-card"
-            key={row.id}
-            onClick={() => open(row)}
-          >
-            <span className="row-title">
-              <span className="logo">
-                <Icon name="code" size={18} />
-              </span>
-              <strong dir="auto" className="truncate flex-1">
-                {row.title || t("未命名会话", "Untitled session")}
-              </strong>
-              <Icon name="next" size={16} />
-            </span>
-            <span className="row-foot">
-              <span>
-                {row.updatedAt > 0 && Number.isFinite(time.getTime())
-                  ? date.format(time)
-                  : "—"}
-              </span>
-              <Badge state={state}>{label(t)[state]}</Badge>
-            </span>
-          </button>
-        );
-      })}
     </>
   );
 }

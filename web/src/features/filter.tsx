@@ -51,7 +51,7 @@ export function useFilter<T extends Row>(
   const [query, setQuery] = useState(""),
     [filter, set] = useState("all");
   const q = query.trim().toLowerCase();
-  const matched = rows.filter((row) =>
+  const matches = (row: Row) =>
     [
       row.title,
       row.id,
@@ -59,8 +59,8 @@ export function useFilter<T extends Row>(
       row.alias,
       row.projectPath,
       row.branch,
-    ].some((v) => v?.toLowerCase().includes(q)),
-  );
+    ].some((v) => v?.toLowerCase().includes(q));
+  const matched = rows.filter(matches);
   const names = { all: t("全部", "All"), ...label(t) };
   const keys: (keyof typeof names)[] = ["all", "wait", "run", "ready"];
   if (task) {
@@ -106,6 +106,7 @@ export function useFilter<T extends Row>(
   );
   return {
     controls,
+    includeProject: (row: Row) => filter === "all" && matches(row),
     visible: matched.filter(
       (r) => archive || filter === "all" || status(r.status) === filter,
     ),

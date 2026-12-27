@@ -79,6 +79,28 @@ fn target(v: &Value) -> Option<Host> {
     })
 }
 
+// 只使用桌面提供的简短显示名。地址、重复名称和未知连接沿用原来的主机代号。
+fn host_label(hosts: &[Value], id: &str) -> String {
+    let label = hosts.iter().find(|v| v["hostId"] == id).and_then(|v| {
+        let label = name(v, "displayName")?.trim();
+        let (_, address) = name(v, "hostname")?.split_once('@')?;
+        (label.chars().count() <= 40
+            && label
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -_".contains(c))
+            && !label.eq_ignore_ascii_case(address)
+            && hosts
+                .iter()
+                .filter(|h| {
+                    name(h, "displayName").is_some_and(|s| s.trim().eq_ignore_ascii_case(label))
+                })
+                .count()
+                == 1)
+            .then(|| label.to_owned())
+    });
+    label.unwrap_or_else(|| format!("SSH · {}", &digest(json!(id))[..6]))
+}
+
 fn projects(data: &Value) -> Option<Vec<Workspace>> {
     let hosts = data["codex-managed-remote-connections"]
         .as_array()
@@ -121,7 +143,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                 let cwd = test_workspace.as_deref().unwrap_or(cwd);
                 Some(Workspace {
                     id: digest(json!(["workspace", id, cwd, target])),
-                    alias: format!("SSH · {}", &digest(json!(id))[..6]),
+                    alias: host_label(hosts, id),
                     cwd: cwd.into(),
                     label: label.chars().take(120).collect(),
                     host,
@@ -210,6 +232,27 @@ pub(crate) fn list_local() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_label_or_private_alias() {
+        let mut h = json!({"hostId":"a","hostname":"alice@server","displayName":"dev-linux"});
+        assert_eq!(host_label(&[h.clone()], "a"), "dev-linux");
+        assert!(host_label(
+            &[h.clone(), json!({"hostId":"b","displayName":"DEV-LINUX"})],
+            "a"
+        )
+        .starts_with("SSH · "));
+        for bad in [
+            "alice@server",
+            "server",
+            "192.0.2.1",
+            "a.example.org",
+            r"D:\private",
+            "   ",
+        ] {
+            h["displayName"] = json!(bad);
+            assert!(host_label(&[h.clone()], "a").starts_with("SSH · "));
+        }
+    }
     #[test]
     fn restrict_projects_and_rebind() {
         let h = json!({"hostId":"h","source":"codex-managed","hostname":"alice@example.org","sshPort":22,"identity":r"C:\Users\test\.ssh\k"});

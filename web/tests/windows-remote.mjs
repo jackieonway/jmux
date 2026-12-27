@@ -26,8 +26,27 @@ const thread = (title) => ({
 });
 const button = (p, name) => p.getByRole("button", { name, exact: true });
 const text = (p, name) => p.getByText(name, { exact: true });
-const heading = (p) => p.locator(".remote-project h2");
-const cards = (p) => p.locator(".remote-project .task-card");
+const project = (p, host, name = "应用") =>
+  p
+    .locator(".project.remote-project")
+    .filter({
+      has: p.locator(".project-toggle .project-name").filter({ hasText: name }),
+    })
+    .filter({
+      has: p.locator(".project-toggle .project-host").filter({ hasText: host }),
+    });
+const toggle = async (row, expand = true) => {
+  const control = row.locator(".project-toggle");
+  const expected = String(expand);
+  if ((await control.getAttribute("aria-expanded")) !== expected)
+    await control.click();
+  assert.equal(await control.getAttribute("aria-expanded"), expected);
+};
+const wait = async (check) => {
+  for (let i = 0; i < 200 && !check(); i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert(check());
+};
 const tiny = async (p) => {
   assert(
     await p
@@ -36,7 +55,7 @@ const tiny = async (p) => {
   );
   assert(
     await p
-      .locator(".project-source, .remote-project")
+      .locator(".project, .project-toggle, .remote-detail")
       .evaluateAll((items) =>
         items.every((el) => el.scrollWidth <= el.clientWidth),
       ),
@@ -52,148 +71,204 @@ await run(
     p.setDefaultTimeout(5500);
     await p.clock.install();
     await p.addInitScript(
-      (url) => {
+      ([url, detail]) => {
         const fetch = window.fetch;
         // 即使底层请求未能及时中止，切换后的页面也不能出现旧工作区的消息。
         window.fetch = (path, init) =>
-          fetch(path, path === url ? { ...init, signal: undefined } : init);
+          fetch(
+            path,
+            path === url || path === detail
+              ? { ...init, signal: undefined }
+              : init,
+          );
       },
-      pathA + "/" + id,
+      [pathA, pathA + "/" + id],
     );
-    const localSelect = p.getByLabel("本地工作区");
-    const remoteSelect = p.getByLabel("远程工作区");
+    const alpha = project(p, "alpha");
+    const beta = project(p, "beta");
+    const offline = project(p, "beta", "离线");
+    const localRows = p.locator(".project:not(.remote-project)");
+    const localApp = localRows.filter({
+      has: p.locator(".project-name").filter({ hasText: "应用" }),
+    });
+    const detail = p.locator(".remote-detail");
+    const back = button(p, "返回会话列表");
+    const search = p.getByRole("searchbox");
+    const go = async () => {
+      await p.goto(base + "/?case=" + state.requests.length + "#/codex");
+    };
     for (enabled of [undefined, false, "true"]) {
-      await p.goto(base + "/?case=" + String(enabled) + "#/codex");
+      await go();
       await text(p, "本地甲").waitFor();
-      assert.equal(await button(p, "远程").count(), 0);
-      assert.equal(await localSelect.count(), 0);
+      assert.equal(
+        await p
+          .locator(".remote-project,.project-source,.codex select")
+          .count(),
+        0,
+      );
     }
-    enabled = true;
-    await p.goto(base + "/?case=on#/codex");
-    await text(p, "按项目 · 未归档").waitFor();
-    assert.equal(await button(p, "本地").getAttribute("aria-pressed"), "true");
     assert(!state.requests.some((url) => url.startsWith(remote)));
-    assert.equal(await localSelect.locator("option").count(), 3);
-    await localSelect.selectOption({ label: "D:\\工作 甲" });
-    await text(p, "本地甲").waitFor();
-    assert.equal(await text(p, "本地乙").count(), 0);
-    await button(p, "全部 1").waitFor();
-    await localSelect.selectOption("");
-    await text(p, "本地乙").waitFor();
-    await tiny(p);
-    const start = state.requests.length;
-    await button(p, "远程").click();
-    await text(p, "选择远程工作区以查看会话。").waitFor();
-    assert.deepEqual(
-      state.requests.slice(start).filter((url) => url.startsWith("/api/")),
-      [remote],
-    );
+    enabled = true;
+    await go();
+    await alpha.waitFor();
+    await beta.waitFor();
+    await offline.waitFor();
+    await localApp.waitFor();
+    await button(p, "全部 2").waitFor();
+    assert.equal(await p.locator(".project").count(), 5);
     assert.equal(
-      await p
-        .locator(".session-more,.archive-scope,.task-swipe,.project-toggle")
-        .count(),
+      await p.locator('.project-toggle[aria-expanded="false"]').count(),
+      5,
+    );
+    assert.equal(await p.locator(".project-host").count(), 3);
+    assert.equal(await p.locator(".project-folder").count(), 5);
+    assert.equal(await localRows.locator(".project-globe").count(), 0);
+    assert.equal(await p.locator(".remote-project .project-globe").count(), 3);
+    assert.equal(await localApp.locator('.project-activity[data-state="run"]').count(), 1);
+    await search.fill("alpha");
+    assert.equal(await p.locator(".project").count(), 1);
+    await alpha.waitFor();
+    await search.fill("");
+    assert.equal(
+      await p.locator(".task-card,.project-source,.codex select").count(),
       0,
     );
-    for (const name of ["打开终端", "新建 Codex 任务", "更多操作", "刷新本地"])
-      assert.equal(await button(p, name).count(), 0);
-    await remoteSelect.selectOption("offline");
-    await text(p, "此主机未连接，请在连接恢复后刷新。").waitFor();
-    assert(!state.requests.some((url) => url.includes("/offline")));
-    assert.deepEqual(
-      (await remoteSelect.locator("option").allTextContents()).slice(1, 3),
-      ["应用 · alpha", "应用 · beta"],
-    );
-    await remoteSelect.selectOption(a);
-    await text(p, "仅展示最近的会话。").waitFor();
-    await text(p, "远程甲").waitFor();
+    assert.equal(await button(p, "本地").count(), 0);
+    assert.equal(await button(p, "远程").count(), 0);
+    assert.equal(await search.count(), 1);
+    await p.clock.fastForward(10000);
+    assert(!state.requests.some((url) => url.startsWith(remote + "/")));
     await tiny(p);
-    const search = p.locator(".remote-project input[type=search]");
-    await search.fill("乙");
-    assert.equal(await cards(p).count(), 0);
+    await toggle(localApp);
+    await text(p, "本地甲").waitFor();
+    assert.equal(await localApp.locator(".project-host").count(), 0);
+    assert(!state.requests.some((url) => url.startsWith(remote + "/")));
+    await toggle(alpha);
+    await text(p, "远程甲").waitFor();
+    await text(p, "仅展示最近的会话。").waitFor();
+    assert(!state.requests.some((url) => url.startsWith(remote + "/b")));
+    assert.equal(await alpha.locator(".session-more").count(), 0);
+    assert.equal(await search.count(), 1);
+    await button(p, "全部 3").waitFor();
     await search.fill("甲");
-    await button(p,"运行中 1").click();
-    assert.equal(await cards(p).count(), 1);
-    await cards(p).click();
-    await text(p, "仅展示最近的消息。").waitFor();
-    await text(p, "问题").waitFor();
-    const answer = p.locator(".remote-project article").last().locator("p");
+    await button(p, "运行中 2").click();
+    assert.equal(await p.locator(".task-card").count(), 2);
+    await text(p, "本地甲").waitFor();
+    await text(p, "远程甲").waitFor();
+    await search.fill("远程甲");
+    await button(p, "运行中 1").waitFor();
+    assert.equal(await p.locator(".task-card").count(), 1);
+    await search.fill("");
+    await button(p, "全部 3").click();
+    await toggle(alpha, false);
+    assert.equal(await alpha.locator(".task-card").count(), 0);
+    await toggle(alpha);
+    await text(p, "远程甲").waitFor();
+    await alpha.locator(".task-card").click();
+    await detail.getByText("仅展示最近的消息。").waitFor();
+    await detail.getByText("问题", { exact: true }).waitFor();
+    assert(
+      (await p.locator(".scope-label .project-host").innerText()).includes(
+        "alpha",
+      ),
+    );
+    const answer = detail.locator("article").last().locator("p");
     assert((await answer.textContent()).startsWith("回答 1\n<img"));
     assert.equal(
-      await p
-        .locator(
-          ".remote-project :is(a,img,script,textarea,input), #send, #msg, #interrupt",
-        )
+      await detail
+        .locator("a,img,script,textarea,input,#send,#msg,#interrupt")
         .count(),
       0,
     );
-    assert.equal(new URL(p.url()).hash, "#/codex");
+    for (const name of ["打开终端", "新建 Codex 任务", "更多操作", "接入控制"])
+      assert.equal(await button(detail, name).count(), 0);
+    assert(!new URL(p.url()).hash.includes("codex-task"));
     await tiny(p);
     revision = 2;
     await button(p, "刷新").click();
     await p.getByText(/回答 2/).waitFor();
-    await button(p, "返回会话列表").click();
+    await back.click();
+    await alpha.waitFor();
+    await toggle(alpha);
     await text(p, "远程甲").waitFor();
-    assert.equal(await p.locator(".remote-project article").count(), 0);
-    // 快速切回甲时，必须等待最新列表，不能恢复缓存的同 ID 会话。
-    mode = "hold";
-    await remoteSelect.selectOption("b");
-    await text(p, "正在读取…").waitFor();
-    await remoteSelect.selectOption(a);
-    for (let i = 0; i < 100 && !resumeList; i++) await p.waitForTimeout(10);
-    assert(resumeList);
-    assert.equal(await cards(p).count(), 0);
-    mode = "";
-    resumeList();
-    await text(p, "远程甲").waitFor();
+    assert.equal(await detail.count(), 0);
+
+    // 同 ID 会话切换主机，旧详情即使在新详情后返回也不得串入。
     mode = "delay";
     const late = p.waitForResponse((r) => r.url().endsWith(pathA + "/" + id));
-    await cards(p).click();
-    for (let i = 0; i < 100 && !release; i++) await p.waitForTimeout(10);
-    assert(release);
+    await alpha.locator(".task-card").click();
+    await wait(() => !!release);
     mode = "";
-    await remoteSelect.selectOption("b");
-    await text(p, "远程乙").waitFor();
-    await cards(p).click();
-    await text(p, "乙的回答").waitFor();
+    await back.click();
+    await toggle(beta);
+    await beta.locator(".task-card").click();
+    await detail.getByText("乙的回答").waitFor();
+    assert(
+      (await p.locator(".scope-label .project-host").innerText()).includes(
+        "beta",
+      ),
+    );
     release();
     await late;
     await p.waitForTimeout(80);
     assert.equal(await text(p, "甲的旧消息").count(), 0);
-    await text(p, "乙的回答").waitFor();
-    await remoteSelect.selectOption("");
-    assert.equal(await p.locator(".remote-project article").count(), 0);
+    await detail.getByText("乙的回答").waitFor();
+    await back.click();
+    await toggle(offline);
+    await text(offline, "此主机未连接，请在连接恢复后刷新。").waitFor();
+    assert(!state.requests.some((url) => url.includes("/offline")));
+    const start = state.requests.length;
+    await button(p, "已归档").click();
+    await p.locator(".archive-summary").waitFor();
+    assert.equal(await p.locator(".remote-project,.project-host").count(), 0);
+    await p.clock.fastForward(9000);
+    assert(!state.requests.slice(start).some((url) => url.startsWith(remote)));
+
+    // 未完成的工作区在收起后不能再显示卡片，也不能遮挡其他项目。
+    mode = "hold";
+    await go();
+    await toggle(alpha);
+    await wait(() => !!resumeList);
+    await toggle(alpha, false);
+    await toggle(beta);
+    await text(p, "远程乙").waitFor();
+    const lateList = p.waitForResponse((r) => r.url().endsWith(pathA));
+    resumeList();
+    await lateList;
+    await p.waitForTimeout(80);
+    assert.equal(await alpha.locator(".task-card").count(), 0);
+    await text(p, "远程乙").waitFor();
+
     mode = "error";
-    await remoteSelect.selectOption(a);
-    await button(p, "重试").waitFor();
+    await go();
+    await toggle(alpha);
+    await button(alpha, "重试").waitFor();
     assert(!(await p.locator("body").innerText()).includes("private"));
+    await toggle(localApp);
+    await text(p, "本地甲").waitFor();
     mode = "empty";
-    await button(p, "重试").click();
-    await text(p, "暂无会话").waitFor();
+    await button(alpha, "重试").click();
+    await alpha.getByText(/暂无会话/).waitFor();
     mode = "malformed";
-    await button(p, "刷新").click();
-    await button(p, "重试").waitFor();
-    assert.equal(await cards(p).count(), 0);
+    await go();
+    await toggle(alpha);
+    await button(alpha, "重试").waitFor();
+    assert.equal(await alpha.locator(".task-card").count(), 0);
     mode = "";
     directory = [];
-    await button(p, "刷新").click();
-    await text(p, "没有可用的远程工作区。").waitFor();
-    assert(await remoteSelect.isDisabled());
-    await p.clock.fastForward(18000);
-    assert(
-      state.requests
-        .slice(start)
-        .filter((url) => url.startsWith("/api/"))
-        .every((url) => url === remote || url.startsWith(remote + "/")),
-    );
-    assert.deepEqual(state.writes, []);
-    await button(p, "本地").click();
+    await go();
+    await localApp.waitFor();
+    assert.equal(await p.locator(".remote-project").count(), 0);
+    await toggle(localApp);
     await text(p, "本地甲").waitFor();
-    assert.equal(await localSelect.inputValue(), "");
-    assert.equal(await heading(p).count(), 0);
+    directory = [{ ...workspaces[0], label: "部署服务".repeat(22), host: "dev-team-".repeat(4) }];
+    await p.emulateMedia({ colorScheme: "dark" });
+    await go();
+    await p.locator(".project-globe").waitFor();
+    await tiny(p);
+    const hostWidth = await p.locator(".project-host").evaluate(el => el.clientWidth);
+    assert(hostWidth > 0);
     directory = workspaces;
-    await button(p, "远程").click();
-    await text(p, "选择远程工作区以查看会话。").waitFor();
-    assert.equal(await remoteSelect.inputValue(), "");
     await p.close();
 
     online = false;
@@ -201,20 +276,29 @@ await run(
       locale: "en-US",
       viewport: { width: 320, height: 740 },
     });
-    en.setDefaultTimeout(5000);
+    en.setDefaultTimeout(5500);
     await en.goto(base + "/#/codex");
-    await text(en, "Offline").waitFor();
-    await button(en, "Remote").click();
-    await en.getByLabel("Remote workspace").selectOption("b");
-    await cards(en).click();
-    await text(en, "Remote · Read only").waitFor();
+    const english = project(en, "beta");
+    await toggle(english);
+    await english.locator(".task-card").click();
+    await en
+      .locator(".scope-label .project-host")
+      .filter({ hasText: "beta" })
+      .waitFor();
     await text(en, "乙的回答").waitFor();
     await tiny(en);
     await button(en, "Back to sessions").click();
+    await toggle(english);
     await text(en, "远程乙").waitFor();
     assert.deepEqual(state.writes, []);
+    assert(
+      !state.requests.some(
+        (url) =>
+          url.startsWith(local + "/") && !url.startsWith(local + "/catalog"),
+      ),
+    );
     console.log(
-      "能力缺省关闭、本地筛选、双主机同名项目、只读详情、延迟返回、刷新、异常及中英文 320 像素检查通过",
+      "统一项目列表、按需读取、双主机同名、共同筛选、远程只读、切换迟到、归档隔离、重试及中英文 320 像素通过",
     );
   },
   (url, req, res, state) => {
@@ -237,7 +321,20 @@ await run(
       };
     if (url === local)
       return {
-        tasks: [{ id, title: "本地甲", cwd: "D:\\工作 甲", status: "active" }],
+        tasks: [
+          { id, title: "本地甲", cwd: "D:\\工作 甲\\应用", status: "active" },
+        ],
+      };
+    if (url === local + "/catalog" && req.url.includes("archived=true"))
+      return {
+        tasks: [
+          {
+            id: "archive",
+            title: "本地归档",
+            cwd: "C:\\归档",
+            status: "notLoaded",
+          },
+        ],
       };
     if (url === local + "/catalog")
       return {
@@ -254,12 +351,11 @@ await run(
     assert.equal(req.method, "GET");
     assert.equal(req.headers["x-jmux-view"], undefined);
     if (url === remote) return { workspaces: directory };
-    if (mode === "hold" && (url === pathA || url === remote + "/b")) {
-      if (url === pathA)
-        resumeList = () =>
-          res.end(
-            JSON.stringify({ threads: [thread("远程甲")], hasMore: false }),
-          );
+    if (mode === "hold" && url === pathA) {
+      resumeList = () =>
+        res.end(
+          JSON.stringify({ threads: [thread("远程甲")], hasMore: false }),
+        );
       return false;
     }
     if (url === pathA) {
