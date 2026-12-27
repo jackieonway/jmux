@@ -2,6 +2,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import os
+import json
 from pathlib import Path
 import socket
 import subprocess
@@ -97,6 +98,12 @@ def capture(h,name):
 def check_tray(binary,tmp):
     env=env_for(tmp)
     port=free_port()
+    codex=Path(tmp)/".codex"
+    codex.mkdir()
+    remote={"remote-projects":[{"hostId":h,"remotePath":"/project"} for h in ("first","second")],
+            "codex-managed-remote-connections":[dict(hostId=h,hostname="user@"+h+".invalid",displayName=h,
+            source="codex-managed",sshPort=22,identity=r"C:\fixture\test") for h in ("first","second")]}
+    (codex/".codex-global-state.json").write_text(json.dumps(remote),encoding="utf8")
     subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test","--rp-id","jmux.test",
                     "--workspace-mode","account","--port",port],env=env,cwd=tmp,check=True,capture_output=True)
     proc=start(binary,env,"tray","--autostart")
@@ -112,6 +119,17 @@ def check_tray(binary,tmp):
         user.GetNextDlgTabItem.argtypes=[w.HWND,w.HWND,w.BOOL]
         assert user.GetNextDlgTabItem(h,user.GetDlgItem(h,103),False)==user.GetDlgItem(h,104)
         capture(h,"tray")
+        invoke(h,401)
+        wait(lambda:"first" in text(h,410))
+        invoke(h,405)
+        wait(lambda:"只读" in text(h,410))
+        assert user.SendMessageW(user.GetDlgItem(h,403),0x186,1,0)==1
+        invoke(h,406)
+        wait(lambda:"second" in text(h,410) and "允许控制" in text(h,410))
+        capture(h,"projects")
+        invoke(h,111)
+        wait(lambda:port in text(h,105))
+        assert "JMUX_CODEX_REMOTE" not in (Path(tmp)/"JMux/data/jmux.env").read_text(encoding="utf8")
         assert user.PostMessageW(h,0x10,0,0)
         wait(lambda:not user.IsWindowVisible(h))
         assert proc.poll() is None

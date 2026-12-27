@@ -1,6 +1,7 @@
 //! 同一服务进程内的 Win32 桌面入口。窗口线程只接收本机事件，网络服务仍由 Tokio 驱动。
 mod autostart;
 mod pairing;
+mod projects;
 mod settings;
 use crate::{config, state::AppState, windows_data};
 pub use settings::{capture_environment, restart_if_requested};
@@ -400,9 +401,11 @@ fn page(hwnd: HWND, height: i32) {
     }
 }
 fn home(hwnd: HWND) {
-    page(hwnd, 378);
-    button(hwnd, SETTINGS, "访问设置", [24, 204, 152, 36]);
-    button(hwnd, PAIR, "配对新设备", [190, 204, 246, 36]);
+    page(hwnd, 422);
+    button(hwnd, projects::PROJECTS, "管理项目授权", [24, 172, 190, 36]);
+    button(hwnd, projects::DESKTOP, "打开共享桌面", [226, 172, 210, 36]);
+    button(hwnd, SETTINGS, "访问设置", [24, 220, 190, 36]);
+    button(hwnd, PAIR, "配对新设备", [226, 220, 210, 36]);
     control(
         hwnd,
         TITLE,
@@ -412,18 +415,18 @@ fn home(hwnd: HWND) {
         0,
     );
     control(hwnd, STATUS, w!("STATIC"), "", [24, 62, 420, 45], 0);
-    control(hwnd, TERMINALS, w!("STATIC"), "", [24, 112, 420, 24], 0);
+    control(hwnd, TERMINALS, w!("STATIC"), "", [24, 103, 420, 24], 0);
     control(
         hwnd,
         VERSION,
         w!("STATIC"),
         &format!("Windows x64    ·    v{}", config::RUNNING_VERSION),
-        [24, 151, 420, 20],
+        [24, 138, 420, 26],
         0,
     );
-    button(hwnd, STARTUP, "登录后自动启动", [24, 273, 152, 36]);
-    button(hwnd, MINIMIZE, "收起到托盘", [190, 273, 132, 36]);
-    button(hwnd, EXIT, "退出", [336, 273, 100, 36]);
+    button(hwnd, STARTUP, "登录后自动启动", [24, 304, 152, 36]);
+    button(hwnd, MINIMIZE, "收起到托盘", [190, 304, 132, 36]);
+    button(hwnd, EXIT, "退出", [336, 304, 100, 36]);
     refresh(hwnd);
 }
 fn dispatch(hwnd: HWND) {
@@ -517,6 +520,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             _ => {}
         },
         WM_COMMAND => match wparam & 0xffff {
+            projects::PROJECTS => projects::open(hwnd),
+            projects::DESKTOP => projects::desktop(hwnd),
+            projects::SAVE => projects::save(hwnd),
+            projects::LIST if (wparam >> 16) as u32 == LBN_SELCHANGE => projects::select(hwnd),
+            id if (projects::LEVEL..=projects::LEVEL + 2).contains(&id) => {
+                projects::change(hwnd, id - projects::LEVEL)
+            }
             SETTINGS => settings::open(hwnd),
             PAIR => pairing::open(hwnd),
             BACK => home(hwnd),

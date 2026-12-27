@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-pub(crate) use catalog::{enabled, list_local};
+pub(crate) use catalog::{choices, enabled, list_local, Choice};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Duration};

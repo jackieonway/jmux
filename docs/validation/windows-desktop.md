@@ -64,3 +64,13 @@ Windows 11，2026-12-27。使用官方本机 Codex 控制端、临时账号和�
 | 配对生命周期 | PASS（隔离）。使用同版测试 exe 的 `tray_fixture`，Python 本机 TLS 夹具与正式 Axum 路由、Win32 配对页和 Chrome 完成注册。刷新、取消、模拟锁屏均清除旧码，`tray_cancel_and_consume` 验证过期、挑战撤销及重复消费拒绝 |
 
 原生程序独立端口的回环访问超时，直接网络链路未通过。未修改防火墙。隔离测试通过内存转发请求，非正式 exe 的 TCP 验收。此项必须在 D11 独立 exe 校验与 D13 真机重新验证。
+
+## D07
+
+2026-12-27。
+
+| 条件 | 结果及证据 |
+| --- | --- |
+| 原生端点 | PASS。`tests/windows_desktop.py` 通过内置 CLI、重复启动、非桌面管道拒绝，`desktop_` 过滤组退出 0。未接管当前用户桌面或在途轮次 |
+| 远端和授权 | PASS。`tests/windows_remote_control.py` 用官方本机控制服务和隔离代理通过追加、中断、审批、提问和历史续写四组，含撤权及过期拒绝。`project_permissions_are_explicit` 和 `codex::remote` 过滤组退出 0。`tests/windows_tray.py` 区分同名目录，取消后配置未变 |
+| Web | PASS。windows-projects、windows-remote-control、windows-remote-parity 和 windows-remote 均通过。合成窗口见 `target/windows-desktop/d07/`。未连接真实 SSH，实测留 D14 |

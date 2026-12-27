@@ -66,7 +66,8 @@ pub fn restart_if_requested() {
 }
 
 pub(super) fn input(hwnd: HWND, id: usize) -> String {
-    let mut buf = vec![0u16; 8192];
+    let len = unsafe { GetWindowTextLengthW(GetDlgItem(hwnd, id as i32)) };
+    let mut buf = vec![0u16; len as usize + 1];
     // SAFETY: GetDlgItemTextW 以 UTF-16 码元计数。
     let n = unsafe { GetDlgItemTextW(hwnd, id as i32, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n as usize])

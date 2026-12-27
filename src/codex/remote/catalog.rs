@@ -197,6 +197,10 @@ fn sqlite_projects(home: &Path, path: &Path) -> Option<Vec<Workspace>> {
 
 pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
     let mut found = desktop(home)?;
+    append_extra(&mut found)?;
+    Some(found)
+}
+fn append_extra(found: &mut Vec<Workspace>) -> Option<()> {
     // 额外根必须由主机指定来源，再按独立标识授权。桌面已有授权不向上扩展。
     if let Ok(raw) = std::env::var("JMUX_CODEX_REMOTE_ROOTS") {
         let roots: Vec<Value> = serde_json::from_str(&raw).ok()?;
@@ -228,7 +232,50 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
             });
         }
     }
-    Some(found)
+    Some(())
+}
+
+#[derive(Clone)]
+pub(crate) struct Choice {
+    pub id: String,
+    pub host: String,
+    pub path: String,
+    pub available: bool,
+    pub extra: bool,
+    pub level: usize,
+}
+
+/// 桌面设置只读取本地目录清单，绝不触发 SSH 或远端探测。
+pub(crate) fn choices() -> Option<Vec<Choice>> {
+    let client = super::super::CodexTasks::new();
+    let home = client.socket_path.parent()?.parent()?;
+    let mut rows = desktop(home)?;
+    let count = rows.len();
+    append_extra(&mut rows)?;
+    let raw = std::env::var("JMUX_CODEX_REMOTE_CONTROL").unwrap_or_default();
+    let controls = allowlist(&raw).unwrap_or_default();
+    Some(
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let level = if !readable(&row.id) {
+                    0
+                } else if controls.contains(row.id.as_str()) {
+                    2
+                } else {
+                    1
+                };
+                Choice {
+                    id: row.id,
+                    host: row.alias,
+                    path: row.cwd,
+                    available: row.host.is_some(),
+                    extra: i >= count,
+                    level,
+                }
+            })
+            .collect(),
+    )
 }
 
 fn desktop(home: &Path) -> Option<Vec<Workspace>> {
