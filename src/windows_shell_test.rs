@@ -312,7 +312,9 @@ async fn tray_fixture() {
         .as_deref()
         .unwrap()
         .starts_with("https://localhost:"));
-    let _lock = windows_tray::claim(true, &[]).unwrap().unwrap();
+    let _lock = windows_tray::claim(true, &["--native".into()])
+        .unwrap()
+        .unwrap();
     let db = db::Db::open(&config::database_path()).unwrap();
     let state = Arc::new(AppState::new(db, config));
     let app = build_router(state.clone()).layer(Extension(ConnectInfo(SocketAddr::from((

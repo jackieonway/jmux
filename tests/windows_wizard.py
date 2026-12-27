@@ -96,7 +96,7 @@ def run(binary,tmp,certs):
     thread=threading.Thread(target=proxy.serve_forever,daemon=True)
     thread.start()
     origin="https://localhost:"+str(proxy.server_port)
-    proc=start(binary,env,"tray")
+    proc=start(binary,env,"tray","--native")
     h=None
     local=None
     try:

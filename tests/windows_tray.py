@@ -19,7 +19,7 @@ user.IsWindowVisible.argtypes = [w.HWND]
 user.SendMessageW.argtypes = [w.HWND,w.UINT,w.WPARAM,w.LPARAM]
 enum_proc = c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
 
-def windows(pid):
+def windows(pid, prefix="JMux.Desktop."):
     found=[]
     @enum_proc
     def visit(h,_):
@@ -28,7 +28,7 @@ def windows(pid):
         if owner.value == pid:
             buf=c.create_unicode_buffer(256)
             user.GetClassNameW(w.HWND(h),buf,len(buf))
-            if buf.value.startswith("JMux.Desktop."):
+            if buf.value.startswith(prefix):
                 found.append(h)
         return True
     user.EnumWindows(visit,0)
@@ -106,7 +106,7 @@ def check_tray(binary,tmp):
     (codex/".codex-global-state.json").write_text(json.dumps(remote),encoding="utf8")
     subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test","--rp-id","jmux.test",
                     "--workspace-mode","account","--port",port],env=env,cwd=tmp,check=True,capture_output=True)
-    proc=start(binary,env,"tray","--autostart")
+    proc=start(binary,env,"tray","--native","--autostart")
     try:
         h=wait(lambda:windows(proc.pid))[0]
         wait(lambda:port in text(h,105))

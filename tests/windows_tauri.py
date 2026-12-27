@@ -1,0 +1,167 @@
+"""仅使用隔离进程的 UI Automation 元素。不向桌面全局发送按键，不打开调试端口。"""
+from windows_tray import capture, env_for, free_port, invoke, start, user, wait, windows
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+AUTOMATION = r"""
+$ErrorActionPreference="Stop"
+$ProgressPreference="SilentlyContinue"
+[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$element=[System.Windows.Automation.AutomationElement]
+$all=[System.Windows.Automation.Condition]::TrueCondition
+$scope=[System.Windows.Automation.TreeScope]::Descendants
+$invoke=[System.Windows.Automation.InvokePattern]::Pattern
+$button=[System.Windows.Automation.ControlType]::Button
+while($null -ne ($line=[Console]::ReadLine())){
+  $r=ConvertFrom-Json $line
+  $ok=$false
+  for($attempt=0;$attempt -lt 60;$attempt++){
+    try {
+      $win=$element::FromHandle([IntPtr][long]$r.hwnd)
+      if($win.Current.ProcessId -ne $r.pid -or $win.Current.ClassName -ne "Tauri Window"){break}
+      $items=$win.FindAll($scope,$all)
+      $target=$null
+      foreach($item in $items){
+        if($item.Current.Name -eq $r.name){
+          if(!$r.click){$target=$item;break}
+          if($item.Current.ControlType -eq $button -and $item.Current.IsEnabled){$target=$item}
+        }
+      }
+      if($target){$ok=$true;break}
+    }catch{}
+    Start-Sleep -Milliseconds 100
+  }
+  if($ok -and $r.click){
+    try{$target.GetCurrentPattern($invoke).Invoke()}catch{$ok=$false}
+  }
+  if($ok){[Console]::WriteLine("ok")}else{[Console]::WriteLine("missing")}
+}
+"""
+
+class Screen:
+    def __init__(self, proc):
+        self.proc = proc
+        self.driver = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             base64.b64encode(AUTOMATION.encode("utf-16le")).decode("ascii")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def close(self):
+        self.driver.stdin.close()
+        try:
+            self.driver.wait(4)
+        except subprocess.TimeoutExpired:
+            self.driver.terminate()
+            self.driver.wait(5)
+
+    def handle(self):
+        assert self.proc.poll() is None
+        return wait(lambda: windows(self.proc.pid, "Tauri Window"), 20)[0]
+
+    def find(self, name, click=False):
+        payload = dict(pid=self.proc.pid, hwnd=self.handle(), name=name, click=click)
+        self.driver.stdin.write(json.dumps(payload)+"\n")
+        self.driver.stdin.flush()
+        assert self.driver.stdout.readline().strip()=="ok", name
+
+    def click(self, name):
+        self.find(name, True)
+
+    def snap(self, name):
+        time.sleep(.45)
+        capture(self.handle(), "tauri-"+name)
+
+    def hide(self):
+        self.click("关闭")
+        wait(lambda: not windows(self.proc.pid, "Tauri Window"))
+
+    def show(self):
+        invoke(windows(self.proc.pid)[0],101)
+        self.find("本机服务运行中")
+
+    def cycle(self):
+        self.hide()
+        self.show()
+        self.click("配对设备")
+        self.click("取消配对")
+        self.click("暂停访问")
+        self.click("确认")
+        self.click("恢复访问")
+        self.click("确认")
+        self.find("本机服务运行中")
+
+
+def verify(binary,tmp,configured):
+    env=env_for(tmp)
+    env.update(COMPUTERNAME="Test-PC",WINDIR=os.environ["SystemRoot"])
+    if configured:
+        subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test",
+                        "--rp-id","jmux.test","--port",free_port(),"--workspace-mode","account"],
+                       cwd=tmp,env=env,check=True,capture_output=True)
+    proc=start(binary,env,"tray")
+    screen=Screen(proc)
+    try:
+        h=wait(lambda:windows(proc.pid))[0]
+        if not configured:
+            screen.find("首次配置")
+            screen.find("保存并启动")
+            assert not (Path(tmp)/"JMux/data/jmux.env").exists()
+            print("首次向导通过",flush=True)
+            return
+        screen.find("本机服务运行中")
+        screen.snap("overview")
+        screen.click("切换主题")
+        screen.snap("dark")
+        screen.click("切换主题")
+        screen.click("工作区")
+        screen.find("此电脑")
+        screen.find(Path(tmp).anchor+" Windows 驱动器")
+        screen.snap("drives")
+        screen.click("设备管理")
+        screen.find("还没有配对设备")
+        screen.click("网络接入")
+        screen.find("手机入口")
+        screen.click("访问权限")
+        screen.find("全局只读")
+        screen.click("偏好设置")
+        screen.click("导出报告")
+        report=wait(lambda:next((Path(tmp)/"JMux/data").glob("diagnostics-*.json"),None))
+        assert set(json.loads(report.read_text(encoding="utf8")))=={"version","webRevision","protocol","time","platform","paused","devices"}
+        screen.click("退出 JMux")
+        screen.click("取消")
+        screen.click("概览")
+        screen.hide()
+        print("六页、盘符、诊断、取消退出、关闭收起通过",flush=True)
+        subprocess.run([binary,"tray"],cwd=tmp,env=env,timeout=12,check=True,capture_output=True)
+        screen.find("本机服务运行中")
+        assert windows(proc.pid)==[h] and len(windows(proc.pid,"Tauri Window"))==1
+        screen.cycle()
+        screen.click("偏好设置")
+        screen.click("退出 JMux")
+        screen.click("确认")
+        assert proc.wait(12)==0
+        print("重复启动唤回、配对取消、暂停恢复和确认退出通过",flush=True)
+    finally:
+        screen.close()
+        if proc.poll() is None:
+            if windows(proc.pid):
+                invoke(windows(proc.pid)[0],102)
+            try:
+                proc.wait(8)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(5)
+        time.sleep(2)
+
+if __name__=="__main__":
+    for configured in [False,True]:
+        with tempfile.TemporaryDirectory(prefix="jmux-tauri-") as tmp:
+            verify(str(Path(sys.argv[1]).resolve()),tmp,configured)

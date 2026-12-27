@@ -96,3 +96,7 @@ Win11 构建机已检测系统 WebView2。WSL2 在 web/ 使用 npm ci --offline 
 ## T02
 
 在 Windows 11 x64 26300 用 MSVC Rust 1.97、系统 WebView2、Tauri 2.13.1、独立 Cargo 缓存离线构建。Windows 测试程序按 windows_tray:: 筛选并在独立控制台运行成功，含本机来源白名单与非法操作拒绝。使用独立用户目录和临时端口，原生 Tauri 窗口实际显示概览与空终端列表，空配置进入首次向导，辅助功能接口读回，正常退出。调试端口探测未连通，改用系统 UI Automation 和仅测试窗口的 PrintWindow。WSL2 格式、严格 Clippy 与 67 项测试通过。手机路由无管理命令，网络访问仍由原服务鉴权，不提供远程 Tauri 调用权限。
+
+## T03
+
+Win11 26300、175% 缩放、WebView2 142.0.3595.94。MSVC debug 版运行 python.exe -X utf8 tests/windows_tauri.py target/debug/jmux.exe。辅助功能接口按本次 PID 与 Tauri 窗口句柄定位。实际完成空目录首次配置入口、隔离配置重开、六页、切换主题、当前账号 C 和 D 盘列表、导出诊断字段检查、取消退出、关闭收起、重复启动唤回、取消在途配对、暂停和恢复、正常退出。合成截图在 target/windows-desktop/t03/tauri-{overview,dark,drives}.png。对照原稿 1090×758 逻辑尺寸，空数据时无虚构在线状态。tests/windows_tray.py 显式验证兼容窗口和控制台互斥。cargo fmt --check 通过，单独检查已有 include 测试文件发现旧行格式差异，按范围仅对齐本次修改。旧证书向导夹具已指定兼容模式，未重跑真实扫码，真实代理和双设备仍留 D13。
