@@ -39,7 +39,8 @@ export function NewSession({
   const available = (cli:string) => localAvailable(cli) || (cli === "codex" && allowRemote);
   const [selection, select] = useState<Selection>();
   const remote = selection?.remote;
-  const home = useLocalHome(localAllowed, windows);
+  const account = windows && server.capabilities.workspaceMode === "account";
+  const home = useLocalHome(localAllowed && !account, windows);
   const { claudeChat, fileRead } = server.capabilities;
   const codexControl = server.capabilities.codexControl && server.capabilities.taskModels;
   const [created, finish] = useState<{id: string; kind: string; workspaceId?: string}>();
@@ -218,7 +219,7 @@ export function NewSession({
       : form.permission === "full" ? t("完全访问 · 跳过沙箱与审批", "Full access · bypass sandbox and approvals") : t("CLI 默认权限", "CLI defaults");
   return (
     <main className="launch-workspace p-4">
-      {browsing && <NewDirectory t={t} windows={windows} local={local} remote={remoteAllowed}
+      {browsing && <NewDirectory t={t} account={account} windows={windows} local={local} remote={remoteAllowed}
         initialRemote={!!remote || needsRemote} initialPath={remote ? undefined : cwd} home={home}
         choose={next => { selectTarget(next); menu.back(); }} close={menu.back}/>}
       {!allowed && (
