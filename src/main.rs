@@ -396,6 +396,16 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/codex-remote/summary/{workspace}",
             get(codex::remote::summary),
         )
+        .route(
+            "/codex-remote/{workspace}/{thread}/{resource}",
+            get(codex::remote::resource)
+                .post(codex::remote::resource)
+                .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/codex-remote/{workspace}/{thread}/prompts/{prompt}",
+            post(codex::remote::prompt),
+        )
         .route("/codex-remote/{workspace}", get(codex::remote::threads))
         .route(
             "/codex-remote/{workspace}/{thread}",

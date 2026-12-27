@@ -66,3 +66,12 @@ export function childPath(
     ? name
     : (directory === "/" ? "" : directory) + "/" + name;
 }
+
+// 远端文件操作只接受当前会话工作目录内的路径，服务端仍须按句柄校验。
+export function inWorkspace(cwd: string | undefined, path: string | undefined) {
+  if (!cwd || !path || /[\x00-\x1f\x7f]/.test(path)) return false;
+  if (windowsPath(cwd)) return windowsPath(path) && !!windowsTarget(cwd, path, cwd, true);
+  const root = cwd.replace(/\/+$/, "") || "/";
+  return root.startsWith("/") && !/[\\]/.test(path) && !path.split("/").includes("..") &&
+    (path === root || path.startsWith(root === "/" ? "/" : root + "/"));
+}

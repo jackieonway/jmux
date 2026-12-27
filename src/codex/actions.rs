@@ -295,26 +295,55 @@ impl Runtime {
         }
         let question = self.check_question_reply(body, text).await?;
         let (method, permit) = self.prepare(body, permit).await?;
-        let bucket = crate::uploads::bucket(&self.thread);
-        let mut files = crate::uploads::Staged::create(&bucket, &images)?;
-        let image_paths = files.0.clone();
-        let stored = files.add_files(&bucket, &attachments)?;
         if !text.trim().is_empty() {
             input.push(json!({"type":"text","text":text,"text_elements":[]}));
         }
-        for path in &image_paths {
-            input.push(json!({"type":"localImage","path":path}));
-        }
-        if !stored.is_empty() {
-            let manifest = stored
-                .iter()
-                .map(|(name, path)| format!("{}: {}", name, path.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            input.push(
+        #[cfg(windows)]
+        let remote = self.remote.is_some();
+        #[cfg(not(windows))]
+        let remote = false;
+        let files = if remote {
+            #[cfg(windows)]
+            {
+                for image in &images {
+                    let mime = crate::transcript::sniff_raster_media_type(&image.bytes)
+                        .ok_or_else(invalid)?;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+                    input.push(
+                        json!({"type":"image","url":format!("data:{mime};base64,{encoded}")}),
+                    );
+                }
+                if !attachments.is_empty() {
+                    let stored = super::remote::files::upload(self, &permit, &attachments).await?;
+                    let manifest = stored
+                        .iter()
+                        .map(|(n, p)| format!("{n}: {p}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    input.push(json!({"type":"text","text":format!("用户上传的附件（请按需读取）：\n{manifest}"),"text_elements":[]}));
+                }
+            }
+            crate::uploads::Staged::default()
+        } else {
+            let bucket = crate::uploads::bucket(&self.thread);
+            let mut files = crate::uploads::Staged::create(&bucket, &images)?;
+            let image_paths = files.0.clone();
+            let stored = files.add_files(&bucket, &attachments)?;
+            for path in &image_paths {
+                input.push(json!({"type":"localImage","path":path}));
+            }
+            if !stored.is_empty() {
+                let manifest = stored
+                    .iter()
+                    .map(|(name, path)| format!("{}: {}", name, path.display()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                input.push(
                 json!({"type":"text","text":format!("用户上传的附件（请按需读取）：\n{manifest}"),"text_elements":[]}),
             );
-        }
+            }
+            files
+        };
         let mut params = json!({"threadId":self.thread,"input":input});
         if let Some((model, effort)) = options {
             if method != "turn/start" {
@@ -328,8 +357,16 @@ impl Runtime {
         if method == "turn/steer" {
             params["expectedTurnId"] = body["expectedTurnId"].clone();
         }
+        #[cfg(windows)]
+        let selected = (params["model"].clone(), params["effort"].clone());
         self.dispatch_staged(method, params, Some(permit), files, question)
             .await?;
+        #[cfg(windows)]
+        if let Some(scope) = &self.remote {
+            if selected.0.is_string() {
+                scope.selected(selected.0, selected.1);
+            }
+        }
         Ok(Value::Null)
     }
 }

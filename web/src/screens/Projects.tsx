@@ -267,7 +267,9 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                 onClick={() => {
                   if (suppressClick.current) return;
                   if (workspace) {
-                    openDetail({ workspace, thread: row });
+                    if (workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
+                      go("codex-remote/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(row.id));
+                    else openDetail({ workspace, thread: row });
                   } else if (archiveMode) reveal(row.id);
                   else go("codex-task/" + encodeURIComponent(row.id));
                 }}

@@ -1,6 +1,7 @@
 import { payload, Rejected } from "../features/input";
 import type { Server } from "./read";
 import { compatible } from "./version";
+import type { RemoteBinding } from "./remoteTask";
 export type Message = {
   type: string;
   id: string;
@@ -18,6 +19,7 @@ export type Message = {
   images?: { kind: string; index: number }[];
 };
 export type View = {
+  remote?: RemoteBinding;
   id: string;
   title?: string;
   cwd?: string;
@@ -47,12 +49,31 @@ export const binding = (v: View) =>
   ]);
 const endpoint = (id: string) =>
   "/api/jmux/codex-tasks/" + encodeURIComponent(id);
+export const taskBase = (view: Pick<View, "id" | "remote">) =>
+  view.remote?.base ?? endpoint(view.id);
 export const headers = (server: Server) => ({
   "Content-Type": "application/json",
   "X-JMux-Protocol": "2",
   "X-JMux-Assets": server.assetRevision,
   "X-JMux-Boot": server.bootId,
 });
+export function taskPost(
+  server: Server,
+  view: Pick<View, "id" | "attachment" | "remote">,
+  suffix: string,
+  data: object,
+  signal?: AbortSignal,
+) {
+  const init: RequestInit = {
+    method: "POST",
+    headers: { ...headers(server), ...(view.remote ? { "X-JMux-View": view.attachment } : {}) },
+    signal,
+    cache: "no-store",
+    redirect: "error",
+    body: payload({...data, attachment: view.attachment, revision: view.remote?.revision, operationId: crypto.randomUUID()}),
+  };
+  return view.remote ? view.remote.write(suffix, init) : fetch(endpoint(view.id) + suffix, init);
+}
 export async function mutate(
   server: Server,
   v: View,
@@ -61,24 +82,11 @@ export async function mutate(
   signal: AbortSignal,
   extra: object = {},
 ) {
-  const response = await fetch(
-    endpoint(v.id) + (stop ? "/interrupt" : "/messages"),
-    {
-      method: "POST",
-      headers: headers(server),
-      signal,
-      redirect: "error",
-      body: payload({
-        attachment: v.attachment,
-        expectedTurnId: v.activeTurnId,
-        operationId: crypto.randomUUID(),
-        ...(stop
-          ? {}
-          : { ...extra, text, lastStoredTurnId: v.lastStoredTurnId }),
-      }),
-    },
-  );
-  if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
+  const response = await taskPost(server, v, stop ? "/interrupt" : "/messages", {
+    expectedTurnId: v.activeTurnId,
+    ...(stop ? {} : { ...extra, text, lastStoredTurnId: v.lastStoredTurnId }),
+  }, signal);
+  if (!v.remote && response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
   if (response.status === 409 && (await response.json()).code === "MODEL_UNAVAILABLE")
     throw new Rejected("MODEL_UNAVAILABLE");
   if ([400, 413, 422].includes(response.status)) throw new Rejected();
@@ -161,7 +169,7 @@ export function follow(
         !(v.lastStoredTurnId === null || typeof v.lastStoredTurnId === "string")
       )
         throw Error();
-      return v;
+      return { ...v, remote: undefined };
     }
     function confirmed(v: View) {
       pending = false;

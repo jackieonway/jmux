@@ -18,6 +18,7 @@ const icons = ["terminal", "code", "pulse", "settings"] as const;
 export type Translate = (zh: string, en: string) => string;
 export function Shell({ server }: { server: Server }) {
   const [drafts] = useState(() => new Map<string, Draft>());
+  const [remoteDrafts] = useState(() => new Map<string, Draft>());
   const [claudeDrafts] = useState(() => new Map<string, ClaudeDraft>());
   const { route, go, back, panel } = useNavigation();
   const [zh, setZh] = useState(() => {
@@ -56,7 +57,7 @@ export function Shell({ server }: { server: Server }) {
   };
   useEffect(() => {
     if (!supported(route.name)) go("list",true);
-  }, [taskRead,mirrorRead,route.name]);
+  }, [taskRead,mirrorRead,server.capabilities.remoteCodex,route.name]);
   const primary = isTab(route.name);
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -162,7 +163,9 @@ export function Shell({ server }: { server: Server }) {
           terminal={route.name === "terminal"}
         />
       ) : route.name === "codex-remote" && route.thread ? (
-        <CreatedRemote key={server.bootId+route.id+route.thread} server={server} t={t} ws={route.id} id={route.thread} back={()=>go("codex",true)} />
+        <CreatedRemote key={JSON.stringify([server.bootId,route.id,route.thread])}
+          server={server} t={t} ws={route.id} id={route.thread} back={()=>go("codex",true)}
+          menu={{ open: panel, back, panel: route.panel }} drafts={remoteDrafts} go={go} />
       ) : route.name === "codex-task" ? (
         <Conversation
           drafts={drafts}

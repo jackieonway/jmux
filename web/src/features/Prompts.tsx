@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Panel } from "../design/kit";
 import type { Overlay } from "./Tools";
 import type { Translate } from "../app/shell";
-import { binding, headers, mutate, type View } from "../transport/task";
+import { binding, taskPost, mutate, type View } from "../transport/task";
 import type { Server } from "../transport/read";
 type Option = { label: string; description?: string };
 type Question = {
@@ -232,24 +232,12 @@ ${JSON.stringify(replies)}
         report(t("已受理，等待同步", "Accepted · awaiting sync"));
         return;
       }
-      const response = await fetch(
-        `/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/prompts/${encodeURIComponent(p.token)}`,
-        {
-          method: "POST",
-          headers: headers(server),
-          cache: "no-store",
-          redirect: "error",
-          signal: controller.signal,
-          body: JSON.stringify({
-            answer,
-            expectedTurnId: view.activeTurnId,
-            lastStoredTurnId: view.lastStoredTurnId,
-            attachment: view.attachment,
-            operationId: crypto.randomUUID(),
-          }),
-        },
-      );
-      if (response.status === 401)
+      const response = await taskPost(server, view, "/prompts/" + encodeURIComponent(p.token), {
+        answer,
+        expectedTurnId: view.activeTurnId,
+        lastStoredTurnId: view.lastStoredTurnId,
+      }, controller.signal);
+      if (!view.remote && response.status === 401)
         window.dispatchEvent(new Event("jmux:revoked"));
       if (response.status !== 204) throw Error();
       report(t("已受理，等待同步", "Accepted · awaiting sync"));

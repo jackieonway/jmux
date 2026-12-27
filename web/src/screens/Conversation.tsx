@@ -9,13 +9,15 @@ import { Suggestions } from "../features/Suggestions";
 import { blockedTaskCommand, prepare, Rejected, type Extras } from "../features/input";
 import { AttachmentPicker, Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
 import { TaskHistory } from "../features/Timeline";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { followRemote } from "../transport/remoteTask";
 import type { Server } from "../transport/read";
 import {
   binding,
   headers,
   follow,
   mutate,
+  taskPost,
   type Phase,
   type View,
 } from "../transport/task";
@@ -30,7 +32,9 @@ export function Conversation({
   drafts,
   menu,
   go,
+  remote,
 }: {
+  remote?: { workspace: string; platform?: string; host: string; label: string; scope: ReactNode };
   id: string;
   t: Translate;
   server: Server;
@@ -40,19 +44,21 @@ export function Conversation({
   drafts: Map<string, Draft>;
 }) {
   const { codexControl, fileRead, notifications } = server.capabilities;
+  const windows = (remote ? remote.platform : server.platform) === "windows";
+  const draftKey = remote ? JSON.stringify([remote.workspace,id]) : id;
   const [view, show] = useState<View>(),
     [phase, set] = useState<Phase>("sync"),
     [draft, edit] = useState<Draft>(
-      () => drafts.get(id) ?? { text: "", target: "", unknown: false },
+      () => drafts.get(draftKey) ?? { text: "", target: "", unknown: false },
     );
   // 外部进程的运行证据仅供展示。详情仍可阅读及起草，不能据此接管或派发。
   const externalRunning = view?.externalRunning === true;
   const taskWrite = !externalRunning && server.capabilities.taskWrite === true;
   const taskModels = !externalRunning && server.capabilities.taskModels;
-  const taskTerminal = !externalRunning && server.capabilities.taskTerminal;
+  const taskTerminal = !remote && !externalRunning && server.capabilities.taskTerminal;
   const taskGoal = !externalRunning && server.capabilities.taskGoal;
-  const storedGoal = server.platform === "windows" && view?.status === "notLoaded";
-  const canReadGoal = server.capabilities.taskGoal && (server.platform === "windows" || view?.status !== "notLoaded");
+  const storedGoal = windows && view?.status === "notLoaded";
+  const canReadGoal = server.capabilities.taskGoal && (windows || view?.status !== "notLoaded");
   const approval = !externalRunning && server.capabilities.approval;
   const [acked, setAcked] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOptions>();
@@ -110,7 +116,9 @@ export function Conversation({
     if (!taskGoal || !taskWrite || !view || goalBusy || phase !== "live") return;
     setGoalBusy(true); setGoalError("");
     try {
-      const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, objective, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+      const response = await taskPost(server, view, "/commands", {
+        command, objective, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId,
+      });
       if (!response.ok) throw Error();
       const { result } = await response.json();
       const saved = result?.goal;
@@ -137,24 +145,27 @@ export function Conversation({
     flight = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!codexControl) {
+    if (remote ? !server.capabilities.remoteCodex || !server.capabilities.taskWrite : !codexControl) {
       show(undefined);
       set("changed");
       return;
     }
-    const stop = follow(server, id, (next, v) => {
+    const publish = (next: Phase, v?: View | null) => {
       lock.current = next !== "live";
       set(next);
       if (v !== undefined) show(v ?? undefined);
-    });
+    };
+    const stop = remote
+      ? followRemote(server, remote.workspace, id, path => go(path, true), publish)
+      : follow(server, id, publish);
     return () => {
       stop();
       flight.current?.abort();
     };
-  }, [server, id]);
+  }, [server, id, remote?.workspace]);
   const previousTurn = useRef<{attachment:string; turn:string} | null>(null);
   useEffect(() => {
-    if (phase !== "live" || !view) return;
+    if (remote || phase !== "live" || !view) return;
     const previous = previousTurn.current;
     if (previous && previous.attachment === view.attachment && !view.activeTurnId && view.lastStoredTurnId === previous.turn) {
       let enabled = false;
@@ -215,7 +226,7 @@ export function Conversation({
         running &&
         view.activeTurnId === view.lastStoredTurnId));
   function save(value: Draft) {
-    drafts.set(id, value);
+    drafts.set(draftKey, value);
     edit(value);
   }
   const frozen = result === "pending" || draft.unknown;
@@ -253,7 +264,7 @@ export function Conversation({
         !confirm(
           t("中断指定轮次？", "Interrupt turn?") +
             " " +
-            id +
+            (remote ? remote.host + " · " + remote.label + " / " + id : id) +
             " / " +
             view.activeTurnId,
         )
@@ -263,7 +274,7 @@ export function Conversation({
     const c = new AbortController();
     flight.current = c;
     report("pending");
-    drafts.set(id, { ...draft, unknown: true });
+    drafts.set(draftKey, { ...draft, unknown: true });
     try {
       const extra = stop ? {} : await prepare(draft);
       if (
@@ -330,15 +341,18 @@ export function Conversation({
     changed: t("请刷新页面", "Refresh required"),
   }[phase];
   return (
-    <section className="detail conversation" data-phase={phase}>
+    <section className={"detail conversation" + (remote ? " remote-detail" : "")} data-phase={phase}>
       <header className="top compact">
-        <button aria-label={t("返回", "Back")} onClick={back}>
+        <button aria-label={remote ? t("返回会话列表", "Back to sessions") : t("返回", "Back")} onClick={back}>
           <Icon name="back" size={18} />
         </button>
         <span className="logo">
           <Icon name="code" size={16} />
         </span>
-        <h1 className="truncate flex-1">{view?.title || id}</h1>
+        {remote ? <div className="min-w-0 flex-1">
+          <h1 className="truncate">{view?.title || remote.label}</h1>
+          <div className="scope-label">{remote.scope}</div>
+        </div> : <h1 className="truncate flex-1">{view?.title || id}</h1>}
         {taskTerminal && <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>}
       </header>
       {opening && <small role="status">{t("正在连接当前会话的终端…", "Connecting to this thread…")}</small>}
@@ -350,6 +364,7 @@ export function Conversation({
       {view ? (
         <TaskHistory
           key={view.attachment}
+          remote={view.remote}
           messages={view.messages}
           attachment={view.attachment}
           id={id}

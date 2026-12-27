@@ -674,7 +674,7 @@ pub async fn session_detail(
     json_response(StatusCode::OK, &Value::Object(response))
 }
 
-pub(super) fn secure_image_response(media: &str, bytes: Vec<u8>, cache_control: &str) -> Response {
+pub(crate) fn secure_image_response(media: &str, bytes: Vec<u8>, cache_control: &str) -> Response {
     let mut response = bytes_response(StatusCode::OK, media, bytes);
     let headers = response.headers_mut();
     if let Ok(value) = "inline".parse() {

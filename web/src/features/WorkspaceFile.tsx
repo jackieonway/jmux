@@ -1,20 +1,19 @@
 import { createContext, useContext, useLayoutEffect, useEffect, useRef, useState } from "react";
-import { leaf } from "./workspacePath";
+import { inWorkspace, leaf } from "./workspacePath";
 import type { Translate } from "../app/shell";
+import { taskBase, type View } from "../transport/task";
 import { Panel } from "../design/kit";
 
 export const DownloadEnabled = createContext(false);
 
-export type FileContext = {
+export type FileContext = Pick<View, "remote"> & {
   id: string;
   attachment: string;
   cwd?: string;
   claudeBase?: string;
 };
-function endpoint({ claudeBase, id }: FileContext) {
-  return claudeBase
-    ? `${claudeBase}/files`
-    : `/api/jmux/codex-tasks/${encodeURIComponent(id)}/file`;
+function endpoint(view: FileContext) {
+  return view.claudeBase ? view.claudeBase + "/files" : taskBase(view) + "/file";
 }
 async function request(
   view: FileContext,
@@ -24,6 +23,7 @@ async function request(
   stream = false,
 ) {
   const { attachment, cwd, claudeBase } = view;
+  if (view.remote && (ticket || stream || !inWorkspace(cwd,path))) throw Error();
   const url = endpoint(view);
   const response = await fetch(url, {
     method: "POST",
@@ -32,9 +32,11 @@ async function request(
     redirect: "error",
     headers: {
       "Content-Type": "application/json",
+      ...view.remote?.headers,
       ...(claudeBase ? {} : { "X-JMux-View": attachment }),
     },
     body: JSON.stringify({
+      revision: view.remote?.revision,
       kind: "file",
       attachment,
       expectedRoot: cwd,
@@ -270,7 +272,7 @@ export function FileDownloads({
   t: Translate;
   size?: number;
 }) {
-  if (!useContext(DownloadEnabled) || size === undefined) return null;
+  if (!useContext(DownloadEnabled) || view.remote || size === undefined) return null;
   return (
     <>
       <div className="file-actions download-actions">
@@ -303,7 +305,7 @@ type Preview = {
   failed?: boolean;
 };
 export function usePreview(
-  { id, attachment, cwd, claudeBase }: FileContext,
+  { id, attachment, cwd, claudeBase, remote }: FileContext,
   path: string,
 ) {
   const [value, set] = useState<Preview>({});
@@ -312,7 +314,7 @@ export function usePreview(
     let image: string | undefined;
     set({});
     if (!path) return;
-    request({ id, attachment, cwd, claudeBase }, path, c.signal)
+    request({ id, attachment, cwd, claudeBase, remote }, path, c.signal)
       .then(async (response) => {
         const header = response.headers.get("x-jmux-download-size");
         const size = header !== null && /^\d+$/.test(header) && Number.isSafeInteger(Number(header)) ? Number(header) : undefined;

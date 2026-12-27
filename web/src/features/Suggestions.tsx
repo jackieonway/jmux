@@ -1,7 +1,7 @@
-import { childPath, slash, windowsPath, windowsTarget } from "./workspacePath";
+import { inWorkspace, childPath, slash, windowsPath, windowsTarget } from "./workspacePath";
 import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
-import { headers, type View } from "../transport/task";
+import { headers, taskBase, type View } from "../transport/task";
 import type { Server } from "../transport/read";
 
 type Skill = { id: string; name: string; description?: string };
@@ -23,7 +23,7 @@ export function Suggestions({
   t,
   pick,
 }: {
-  view: Pick<View, "id" | "cwd"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
+  view: Pick<View, "id" | "cwd" | "remote"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
   references?: {start:number}[];
   initial?: {cli: string; server: Server; rootId?:string; directoryId?:string};
   commands?: boolean;
@@ -64,7 +64,7 @@ export function Suggestions({
   }, [trigger, directory, needle]);
   useEffect(() => {
     if (trigger !== "@" && trigger !== "$" && !(trigger === "/" && initialCli === "claude")) return;
-    if (trigger === "@" && (!directory || (windows && initialCli && (!initial?.rootId || !initial.directoryId)))) {
+    if (trigger === "@" && (!directory || (view.remote && !inWorkspace(view.cwd,directory)) || (windows && initialCli && (!initial?.rootId || !initial.directoryId)))) {
       setError(true);
       setEntries([]);
       setMore(false);
@@ -79,11 +79,12 @@ export function Suggestions({
     if (trigger === "@") setEntries([]);
     else setSkills([]);
     const base =
-      initialCli ? "/api/providers/initial" : view.claudeBase ?? `/api/jmux/codex-tasks/${encodeURIComponent(view.id)}`;
+      initialCli ? "/api/providers/initial" : view.claudeBase ?? taskBase(view);
     const timer = setTimeout(
       async () => {
         try {
           const body = {
+            revision: view.remote?.revision,
             expectedRoot: view.cwd,
             cli: initialCli,
             rootId: initial?.rootId,
@@ -104,6 +105,7 @@ export function Suggestions({
               redirect: "error",
               headers: {
                 "Content-Type": "application/json",
+                ...view.remote?.headers,
                 ...(server ? headers(server) : {}),
                 ...(view.attachment ? { "X-JMux-View": view.attachment } : {}),
               },
@@ -173,7 +175,7 @@ export function Suggestions({
             .flatMap((e) => {
               if (!directory || !e.name) return [];
               const path = childPath(directory,e.path || e.name,view.cwd || "/",e.kind==="file");
-              if (!path) return [];
+              if (!path || (view.remote && !inWorkspace(view.cwd,path))) return [];
               const label = e.path ? (windows ? slash(e.path) : e.path) : windows ? e.name : path.slice(1);
               return [{
                 label: label + (e.kind === "directory" ? "/" : ""),

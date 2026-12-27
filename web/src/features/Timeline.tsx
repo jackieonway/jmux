@@ -9,11 +9,11 @@ import {
   type ReactNode,
 } from "react";
 import Markdown, {defaultUrlTransform} from "react-markdown";
-import { leaf, parentPath, windowsPath, windowsTarget } from "./workspacePath";
+import { inWorkspace, leaf, parentPath, windowsPath, windowsTarget } from "./workspacePath";
 import gfm from "remark-gfm";
 import { Icon, Panel } from "../design/kit";
 import type { Translate } from "../app/shell";
-import type { Message } from "../transport/task";
+import { taskBase, type View, type Message } from "../transport/task";
 import { read } from "../transport/read";
 export type Turn = {
   id: string;
@@ -277,10 +277,10 @@ function localPath(href: string, base: string, cwd = base): string | undefined {
     return path;
   } catch { return; }
 }
-function DocumentViewer({ id, attachment, cwd, claudeBase, path, open, close, t }: {
+function DocumentViewer({ id, attachment, cwd, claudeBase, remote, path, open, close, t }: Pick<View, "remote"> & {
   id:string; attachment:string; cwd:string; claudeBase?:string; path:string; open:(path:string)=>void; close:()=>void; t:Translate;
 }) {
-  const view={id,attachment,cwd,claudeBase};
+  const view={id,attachment,cwd,claudeBase,remote};
   const {image,content,failed,pdf,size,unavailable}=usePreview(view,path);
   const parent = parentPath(path,cwd) ?? cwd;
   return <Panel label={t("文档预览", "Document preview")} close={close} sheet>
@@ -293,7 +293,7 @@ function DocumentViewer({ id, attachment, cwd, claudeBase, path, open, close, t 
           : pdf ? <PdfPreview file={pdf} t={t}/> : content !== undefined && /\.html?$/i.test(path) ? <HtmlPreview content={content} t={t}/> : image ? <ZoomImage src={image} name={leaf(path)} t={t}/> : content === undefined ? <p>{t("加载中…", "Loading…")}</p> : content.length < 300000 && /\.(md|markdown|mdx)$/i.test(path) ? <div className="markdown document-content"><Markdown urlTransform={documentUrl} skipHtml remarkPlugins={[gfm]} components={{img:()=>null, pre:({children})=><Block t={t}>{children}</Block>, a:({href,children}) => {
         if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
         const target = href && localPath(href,parent,cwd);
-        return target ? <button type="button" className="document-link" onClick={() => open(target)}>{children}</button> : <>{children}</>;
+        return target && (!remote || inWorkspace(cwd,target)) ? <button type="button" className="document-link" onClick={() => open(target)}>{children}</button> : <>{children}</>;
       }}}>{content}</Markdown></div> : <pre className="document-content document-text">{content}</pre>}
     </div>
   </Panel>;
@@ -359,6 +359,7 @@ function Body({
   attachment,
   provider,
   openDocument,
+  remote,
   cwd,
 }: {
   block: TimelineBlock;
@@ -366,6 +367,7 @@ function Body({
   attachment?: string;
   provider: string;
   openDocument?: (path:string) => void;
+  remote?: boolean;
   cwd?: string;
 }) {
   const [copied, note] = useState<boolean>();
@@ -399,7 +401,9 @@ function Body({
         <details>
           <summary><span>{row.tool}</span></summary>
           {row.body && <pre className="tool-output">{row.body}</pre>}
-          {row.agents?.map(agent => <a className="agent-link" key={agent.id} href={"/#/codex-task/" + encodeURIComponent(agent.id)}>{agent.name}{agent.status ? ` · ${agent.status}` : ""} →</a>)}
+          {row.agents?.map(agent => remote
+            ? <span className="agent-link" key={agent.id}>{agent.name}{agent.status ? ` · ${agent.status}` : ""}</span>
+            : <a className="agent-link" key={agent.id} href={"/#/codex-task/" + encodeURIComponent(agent.id)}>{agent.name}{agent.status ? ` · ${agent.status}` : ""} →</a>)}
           {pictures}
         </details>
       ) : (
@@ -445,7 +449,7 @@ function Body({
                       </a>
                     );
                     const target = href && cwd && localPath(href,cwd);
-                    return target && openDocument ? <button type="button" className="document-link" onClick={() => openDocument(target)}>{children}</button> : <>{children}</>;
+                    return target && openDocument && (!remote || inWorkspace(cwd,target)) ? <button type="button" className="document-link" onClick={() => openDocument(target)}>{children}</button> : <>{children}</>;
                   },
                   pre: ({ children }) => <Block t={t}>{children}</Block>,
                 }}
@@ -469,7 +473,8 @@ export function Timeline({
   earlier,
   hidden = false,
   documentContext,
-}: {
+  remote,
+}: Pick<View, "remote"> & {
   rows: Entry[];
   t: Translate;
   provider: string;
@@ -592,13 +597,14 @@ export function Timeline({
               t={t}
               provider={provider}
               attachment={attachment}
+              remote={!!remote}
               cwd={documentContext?.cwd}
               openDocument={documentContext ? setDocumentPath : undefined}
             />
           ))}
         </div>
       </main>
-      {documentContext && documentPath && <DocumentViewer {...documentContext} path={documentPath} open={setDocumentPath} close={() => setDocumentPath("")} t={t} />}
+      {documentContext && documentPath && <DocumentViewer {...documentContext} remote={remote} path={documentPath} open={setDocumentPath} close={() => setDocumentPath("")} t={t} />}
       {!hidden && news && (
         <button
           className="latest"
@@ -615,6 +621,7 @@ export function Timeline({
   );
 }
 export function TaskHistory({
+  remote,
   fileRead,
   messages,
   attachment,
@@ -622,7 +629,7 @@ export function TaskHistory({
   next,
   t,
   cwd,
-}: {
+}: Pick<View, "remote"> & {
   fileRead: boolean;
   messages: Message[];
   attachment: string;
@@ -636,7 +643,7 @@ export function TaskHistory({
     nextCursor?: string | null;
   }>();
   const cursor = older ? older.nextCursor : next;
-  const base = "/api/jmux/codex-tasks/" + encodeURIComponent(id);
+  const base = taskBase({id,remote});
   const [c] = useState(() => new AbortController());
   useEffect(() => () => c.abort(), [c]);
   const items = new Map(
@@ -650,6 +657,7 @@ export function TaskHistory({
   return (
     <Timeline
       t={t}
+      remote={remote}
       provider="Codex"
       rows={[...items.values()]}
       attachment={attachment}

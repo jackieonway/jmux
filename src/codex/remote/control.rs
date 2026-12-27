@@ -18,6 +18,9 @@ pub(in crate::codex) struct Scope {
     id: String,
     cwd: String,
     home: PathBuf,
+    options: Mutex<(Value, Value)>,
+    // 只有本连接刚新建的空白会话可能暂未进入账号目录，首次索引后立即丢弃凭据。
+    unindexed: Mutex<Option<(i64, String)>>,
 }
 
 impl Scope {
@@ -31,6 +34,8 @@ impl Scope {
         }
         Ok(Self {
             id: p.id.clone(),
+            options: Mutex::default(),
+            unindexed: Mutex::default(),
             cwd: cwd.to_owned(),
             home: client
                 .socket_path
@@ -40,6 +45,10 @@ impl Scope {
                 .to_owned(),
         })
     }
+    pub(in crate::codex) fn selected(&self, model: Value, effort: Value) {
+        *self.options.lock().unwrap() = (model, effort);
+    }
+
     // 绑定视图与真正写入连接前复核最新桌面项目映射。
     pub(in crate::codex) fn verify(&self) -> Result<(), AppError> {
         if catalog::readable(&self.id)
@@ -57,9 +66,16 @@ impl Scope {
             "includedThreadIds":[rt.thread],"limit":1,"modelProviders":[]});
         let page = rt.call("thread/list", params).await?;
         let row = &page["data"][0];
-        if row["id"] != rt.thread || row["cwd"] != self.cwd {
+        let pending = if row["id"] == rt.thread && row["cwd"] == self.cwd {
+            self.unindexed.lock().unwrap().take();
+            false
+        } else if page["data"].as_array().is_some_and(Vec::is_empty)
+            && self.unindexed.lock().unwrap().is_some()
+        {
+            true
+        } else {
             return Err(stale());
-        }
+        };
         if row["status"]["type"] == "notLoaded" && rt.subscribed.get().is_none() {
             return Ok(row.clone());
         }
@@ -73,6 +89,29 @@ impl Scope {
         if t["id"] != rt.thread || t["cwd"] != self.cwd || t["status"]["type"] == "notLoaded" {
             return Err(stale());
         }
+        if pending
+            && !self
+                .unindexed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(time, provider)| {
+                    t["createdAt"] == *time
+                        && t["modelProvider"] == *provider
+                        && matches!(t["status"]["type"].as_str(), Some("active" | "idle"))
+                })
+        {
+            return Err(stale());
+        }
+        let mut t = t;
+        let (model, effort) = self.options.lock().unwrap().clone();
+        if t["model"].is_null() {
+            t["model"] = model;
+        }
+        if t["reasoningEffort"].is_null() {
+            t["reasoningEffort"] = effort;
+        }
+        t["historyMode"] = json!("legacy");
         Ok(t)
     }
 }
@@ -150,13 +189,21 @@ async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {
             if thread["id"] != rt.thread || thread["cwd"] != before["cwd"] {
                 return Err(stale());
             }
+            if let Some(scope) = &rt.remote {
+                scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
+            }
             Ok(())
         })
         .await
         .map(|_| ())
 }
 
-async fn snapshot(rt: &Runtime, session: &Session, view: &str) -> Result<Value, AppError> {
+async fn snapshot(
+    rt: &Runtime,
+    session: &Session,
+    view: &str,
+    key: &str,
+) -> Result<Value, AppError> {
     // resume 的回复和补发的审批可能交错。只重新读取快照，不重复接入或派发。
     for _ in 0..3 {
         let rev = rt.revision();
@@ -165,8 +212,13 @@ async fn snapshot(rt: &Runtime, session: &Session, view: &str) -> Result<Value, 
                 "thread/turns/list",
                 json!({"threadId":rt.thread,"limit":20,"sortDirection":"desc","itemsView":"full"}),
             )
-            .await?;
+            .await;
+        let page = match page {
+            Err(e) if e.code.as_deref() == Some("UNMATERIALIZED") => json!({"data":[]}),
+            result => result?,
+        };
         let mut result = messages(&page)?;
+        let timeline = Value::Array(crate::codex::history::entries(&page, true)?);
         let latest = &page["data"][0];
         let thread = rt.current().await?;
         rt.verify(session, view)?;
@@ -200,6 +252,27 @@ async fn snapshot(rt: &Runtime, session: &Session, view: &str) -> Result<Value, 
         result["revision"] = json!(rev);
         result["canSend"] = json!(ready);
         result["canInterrupt"] = json!(ready && active);
+        let question = if s.prompts.is_empty() && latest["status"] != "interrupted" {
+            crate::codex::history::pending_questions(&timeline, &latest["id"])
+                .filter(|q| q["token"].as_str() != s.answered_question.as_deref())
+        } else {
+            None
+        };
+        let interruption = if latest["status"] == "interrupted" {
+            Some("interrupted")
+        } else if active && s.interrupt.as_deref() == latest["id"].as_str() {
+            Some("requested")
+        } else {
+            None
+        };
+        result["view"] = json!({
+            "id":key,"title":thread["name"],"cwd":thread["cwd"],"status":thread["status"]["type"],
+            "activeFlags":thread["status"]["activeFlags"],"attachment":view,"revision":rev,
+            "activeTurnId":result["activeTurnId"],"lastStoredTurnId":latest["id"],
+            "actions":if ready {vec!["send","interrupt"]} else {vec![]},
+            "messages":timeline, "nextCursor":page["nextCursor"],"prompts":result["prompts"],
+            "asyncQuestion":question,"interruption":interruption
+        });
         return Ok(result);
     }
     Err(stale())
@@ -306,12 +379,12 @@ async fn handle(
                 Ok(json!(view))
             })
             .await?;
-        return snapshot(rt, session, token.as_str().ok_or_else(stale)?).await;
+        return snapshot(rt, session, token.as_str().ok_or_else(stale)?, key).await;
     }
     let view = body["attachment"].as_str().ok_or_else(bad_request)?;
     rt.verify(session, view)?;
     match action {
-        "refresh" => snapshot(rt, session, view).await,
+        "refresh" => snapshot(rt, session, view, key).await,
         "release" => {
             rt.release(view);
             Ok(json!({"ok":true}))
@@ -359,3 +432,6 @@ pub(crate) async fn control(
         Err(_) => AppError::new(504, "OUTCOME_UNKNOWN", "请刷新并核对任务状态。").into_response(),
     }
 }
+
+mod conversation;
+pub(crate) use conversation::{prompt, resource};

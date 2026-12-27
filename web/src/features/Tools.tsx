@@ -1,5 +1,5 @@
 import { ReferenceTags, useDraftReferences } from "./references";
-import {childPath, leaf, parentPath, windowsPath} from "./workspacePath";
+import {inWorkspace, childPath, leaf, parentPath, windowsPath} from "./workspacePath";
 import {HtmlPreview,PdfPreview} from "./RichPreview";
 import {DownloadEnabled, Download, FileDownloads, usePreview, ZoomImage} from "./WorkspaceFile";
 import { inInstalledWindow } from "../app/displayMode";
@@ -8,7 +8,7 @@ import { useContext, useEffect, useState, useRef } from "react";
 import { Panel, Icon } from "../design/kit";
 import { validFiles, type Extras } from "./input";
 import type { Translate } from "../app/shell";
-import { headers, type View } from "../transport/task";
+import { taskBase, taskPost, type View } from "../transport/task";
 import type { Server } from "../transport/read";
 import { Suggestions } from "./Suggestions";
 export type Overlay = {
@@ -16,7 +16,7 @@ export type Overlay = {
   open: (key: string) => void;
   back: () => void;
 };
-export type ToolView = Pick<View, "id"|"cwd"|"attachment"|"activeTurnId"|"lastStoredTurnId"> & {
+export type ToolView = Pick<View, "id"|"remote"|"cwd"|"attachment"|"activeTurnId"|"lastStoredTurnId"> & {
   claudeBase?:string;
   fileRead?:boolean;
   objective?:string;
@@ -88,7 +88,7 @@ export async function resource(
   signal: AbortSignal,
   body?: object,
 ) {
-  const base = v.claudeBase ?? "/api/jmux/codex-tasks/" + encodeURIComponent(v.id);
+  const base = v.claudeBase ?? taskBase(v);
   if (v.claudeBase && (url === "files" || url === "file")) {
     const params = body as {directory?:string;path?:string;page?:number};
     body = {expectedRoot:v.cwd,path:params.path ?? params.directory,page:params.page,kind:url === "file" ? "file" : undefined};
@@ -100,10 +100,11 @@ export async function resource(
       redirect: "error",
       cache: "no-store",
       headers: {
+        ...v.remote?.headers,
         ...(v.claudeBase ? {} : {"X-JMux-View": v.attachment}),
         "Content-Type": "application/json",
       },
-      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+      ...(body ? { method: "POST", body: JSON.stringify({...body,revision:v.remote?.revision}) } : {}),
     },
   );
   if (res.status === 401 && !signal.aborted)
@@ -128,12 +129,14 @@ function Files({
     [error, fail] = useState(false),
     [path, setPath] = useState("");
   const download = useContext(DownloadEnabled);
-  const parent=parentPath(directory,view.cwd!);
+  const above = parentPath(directory,view.cwd!);
+  const parent = !view.remote || inWorkspace(view.cwd,above) ? above : undefined;
   const {image,content,failed,pdf,size,unavailable} = usePreview(view,path);
   useEffect(() => {
     const c = new AbortController();
     fail(false);
     show(undefined);
+    if (view.remote && !inWorkspace(view.cwd,directory)) { fail(true); return; }
     resource("files", view, c.signal, {
       attachment: view.attachment,
       expectedRoot: view.cwd,
@@ -202,7 +205,7 @@ function Files({
               {e.name}
               {e.kind === "directory" ? "/" : ""}
             </button>
-            {download && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
+            {download && !view.remote && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
             </div>
           );
         })}
@@ -308,7 +311,10 @@ function Options({
               await view.execute("goal", references.expanded.trim());
               setGoalSaved(true); setCommandState(t("目标已设置：", "Goal set: ") + objective.trim()); return;
             }
-            const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command:"goal", objective:references.expanded.trim(), attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+            const response = await taskPost(server, view, "/commands", {
+              command:"goal", objective:references.expanded.trim(), expectedTurnId:view.activeTurnId,
+              lastStoredTurnId:view.lastStoredTurnId,
+            });
             if (!response.ok) throw Error();
             const result = await response.json();
             const saved = result.result?.goal;
@@ -326,15 +332,21 @@ function Options({
             try { await view.execute!(key); setCommandState(t("已提交，请查看会话或终端。", "Submitted. Check the conversation or terminal.")); }
             catch { setCommandState(t("命令未确认，请检查终端。", "Check terminal for command status.")); setCommandLocked(false); }
           }}><strong>/{key}</strong><small>{description}</small></button>)}
-        {!view.claudeBase && ([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked || (command === "clear" && server.platform === "windows" && !server.capabilities.terminalWrite)} onClick={async () => {
+        {!view.claudeBase && ([ ["compact", t("压缩上下文", "Compact context"), t("压缩当前对话历史，减少上下文占用。", "Compress the current thread context.")], ["review", t("审查未提交更改", "Review changes"), t("让 Codex 审查工作区未提交的更改。", "Review uncommitted workspace changes.")], ["clear", t("新建空白会话", "Start a fresh thread"), t("为当前工作目录新建会话，不删除原会话。", "Create a fresh thread in this directory; the original is retained.")] ] as const).filter(([command]) => !initialCommand || initialCommand === command).map(([command, label, description]) => <button type="button" key={command} disabled={!!view.activeTurnId || commandLocked || (command === "clear" && !view.remote && server.platform === "windows" && !server.capabilities.terminalWrite)} onClick={async () => {
           if (!confirm(label + "？\n" + description)) return;
           setCommandLocked(true); setCreatedThread("");
           setCommandState(t("提交中", "Submitting"));
           try {
-            const response = await fetch(`/api/jmux/codex-tasks/${encodeURIComponent(view.id)}/commands`, {method:"POST", headers:headers(server), body:JSON.stringify({command, attachment:view.attachment, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId, operationId:crypto.randomUUID()})});
+            const response = await taskPost(server, view, "/commands", {
+              command, expectedTurnId:view.activeTurnId, lastStoredTurnId:view.lastStoredTurnId,
+            });
             if (!response.ok) throw Error();
             const result = await response.json();
-            if (command === "clear" && typeof result.threadId === "string") setCreatedThread(result.threadId);
+            if (command === "clear") {
+              if (typeof result.threadId !== "string" || !result.threadId) throw Error();
+              if (view.remote) view.remote.open(result.threadId);
+              else setCreatedThread(result.threadId);
+            }
             setCommandLocked(false);
             setCommandState(t("命令已受理，请查看会话。", "Command accepted; check the thread."));
           } catch { setCommandState(t("命令结果未知，请先核对会话。", "Command outcome unknown; check the thread.")); }

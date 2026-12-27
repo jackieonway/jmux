@@ -86,7 +86,7 @@ fn parent(base: &str, path: &str) -> Option<String> {
 fn changed() -> AppError {
     AppError::new(409, "WORKSPACE_CHANGED", "请重新选择工作目录。")
 }
-async fn identity(
+pub(super) async fn identity(
     client: &mut Connection,
     project: &Workspace,
     path: &str,
@@ -394,6 +394,7 @@ async fn launch_task(
         return Err(stale());
     }
     let key = digest(json!(["thread", project.id, id]));
+    scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
     let rt = client.attach(id, session.user.id, scope);
     let _ = rt.subscribed.set(());
     let view = rt.bind(session)?;

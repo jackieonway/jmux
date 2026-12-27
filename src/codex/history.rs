@@ -108,7 +108,7 @@ fn project_unanswered_async_questions_only_for_latest_turn() {
     assert!(pending_questions(&json!(rows), &json!("a")).is_none());
 }
 
-fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
+pub(super) fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError> {
     let mut seen = HashSet::new();
     let mut list = Vec::new();
     for row in page["data"].as_array().ok_or_else(stale)?.iter().rev() {

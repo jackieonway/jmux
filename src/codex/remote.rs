@@ -1,7 +1,9 @@
 //! Windows 桌面远程项目。浏览和控制分开授权，不复用本地任务与终端标识。
 mod control;
+pub(super) mod files;
 mod folders;
 pub(crate) use control::control;
+pub(crate) use control::{prompt, resource};
 pub(super) use control::{Registry, Scope};
 pub(crate) use folders::{directories, models, start};
 mod catalog;

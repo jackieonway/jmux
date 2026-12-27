@@ -351,6 +351,31 @@ impl Runtime {
     ) -> Option<(&'static str, Vec<u8>)> {
         let thread = self.current().await.ok()?;
         #[cfg(windows)]
+        if let Some(scope) = &self.remote {
+            scope.verify().ok()?;
+            let item = self.item(true, turn, id).await?;
+            let (_, _, source) = sources(&item)
+                .into_iter()
+                .find(|s| s.0 == kind && s.1 == index)?;
+            let data = if let Some((mime, encoded)) = tool_image_from_data_url(&source) {
+                decode_tool_image(&mime, &encoded)?
+            } else {
+                let path = if kind == "recorded" {
+                    item["path"].as_str()?
+                } else {
+                    source.as_ref()
+                };
+                if path.is_empty() {
+                    return None;
+                }
+                super::remote::files::image(self, path).await?
+            };
+            if data.len() as u64 > MAX || !uploads::decodable(&data) {
+                return None;
+            }
+            return Some((sniff_raster_media_type(&data)?, data));
+        }
+        #[cfg(windows)]
         let _pin = self.verify_workspace().ok()?;
         let item = self
             .item(thread["historyMode"] == "legacy", turn, id)

@@ -42,7 +42,7 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"platform":if self.windows(){"windows"}else{"linux"},"path":writable.then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"writable":writable})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"platform":if self.windows(){"windows"}else{"linux"},"path":writable.then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"writable":writable})
     }
 }
 

@@ -1,0 +1,275 @@
+//! 共享本地会话的操作语义，视图只在该远程工作区的连接上解析。
+use super::*;
+use crate::routes::query_params;
+use axum::http::{Method, StatusCode, Uri};
+
+pub(crate) async fn resource(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((ws, key, resource)): Path<(String, String, String)>,
+    method: Method,
+    uri: Uri,
+    raw: Bytes,
+) -> Response {
+    let body = match (method, resource.as_str()) {
+        (Method::GET, "models" | "skills" | "goal" | "history" | "item-image") => {
+            let mut body =
+                json!({"attachment":headers.get("x-jmux-view").and_then(|s|s.to_str().ok())});
+            for (k, v) in query_params(&uri) {
+                if matches!(k.as_str(), "cursor" | "item" | "index" | "kind") {
+                    body[k] = json!(v);
+                }
+            }
+            body
+        }
+        (Method::POST, "commands" | "files" | "file" | "messages" | "interrupt") => {
+            match crate::routes::parse_json_body(&raw) {
+                Ok(b) => b,
+                Err(e) => return e.into_response(),
+            }
+        }
+        _ => return denied().into_response(),
+    };
+    run(state, headers, ws, key, &resource, body).await
+}
+
+pub(crate) async fn prompt(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((ws, key, token)): Path<(String, String, String)>,
+    raw: Bytes,
+) -> Response {
+    let mut body = match crate::routes::parse_json_body(&raw) {
+        Ok(b) if b.is_object() => b,
+        _ => return bad_request().into_response(),
+    };
+    body["token"] = json!(token);
+    run(state, headers, ws, key, "answer", body).await
+}
+
+async fn run(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    ws: String,
+    key: String,
+    kind: &str,
+    body: Value,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let work = async {
+        let device = session.credential_id.as_deref().ok_or_else(denied)?;
+        if !valid_id(&ws) || !valid_id(&key) || !can_read_tasks(&state, session.user.id) {
+            return Err(denied());
+        }
+        let target = catalog::authorized(&state)
+            .await?
+            .into_iter()
+            .find(|p| p.id == ws && p.writable())
+            .ok_or_else(denied)?;
+        let slot = state
+            .codex
+            .remote
+            .slot((session.user.id, ws.clone(), key.clone()), false)?;
+        let rt = slot.get().ok_or_else(stale)?;
+        let view = body["attachment"].as_str().ok_or_else(bad_request)?;
+        let verify = || {
+            rt.verify(&session, view)?;
+            rt.remote.as_ref().ok_or_else(stale)?.verify()
+        };
+        verify()?;
+        let response = match kind {
+            "models" | "skills" => Json(rt.options(kind).await?).into_response(),
+            "goal" => Json(public_goal(rt.goal().await?, &key)).into_response(),
+            "history" => {
+                let cursor = body["cursor"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .ok_or_else(bad_request)?;
+                rt.current().await?;
+                Json(rt.page(true, Some(cursor)).await?).into_response()
+            }
+            "item-image" => {
+                let (turn, item) = body["item"]
+                    .as_str()
+                    .filter(|s| s.len() <= 400)
+                    .and_then(|s| s.split_once('/'))
+                    .ok_or_else(bad_request)?;
+                let index = body["index"]
+                    .as_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|i| *i < 12000)
+                    .ok_or_else(bad_request)?;
+                let (mime, data) = rt
+                    .image(
+                        turn,
+                        item,
+                        body["kind"].as_str().ok_or_else(bad_request)?,
+                        index,
+                    )
+                    .await
+                    .ok_or_else(denied)?;
+                crate::routes::phone::secure_image_response(mime, data, "private, no-store")
+            }
+            "file" | "files" => {
+                let value = files::files(rt, &body, kind == "file").await?;
+                if kind == "file" {
+                    files::preview_response(value)?
+                } else {
+                    Json(value).into_response()
+                }
+            }
+            "messages" | "interrupt" | "answer" | "commands" => {
+                let permit = Permit {
+                    session: session.clone(),
+                    state: state.clone(),
+                    view: view.into(),
+                    revision: body["revision"].as_u64().ok_or_else(bad_request)?,
+                    cap: if kind == "answer" {
+                        Capability::Approval
+                    } else {
+                        Capability::Task
+                    },
+                };
+                let result = rt
+                    .writes
+                    .run(device, kind, &body, async {
+                        permit.verify(rt)?;
+                        match kind {
+                            "messages" => {
+                                let snap = rt.snapshot.lock().unwrap();
+                                if snap.interrupt.is_some()
+                                    && snap.interrupt.as_deref() == body["expectedTurnId"].as_str()
+                                {
+                                    return Err(stale());
+                                }
+                                drop(snap);
+                            }
+                            "interrupt" => return rt.interrupt(&body, permit).await,
+                            "answer" => {
+                                return rt
+                                    .answer_for(
+                                        body["token"].as_str().ok_or_else(bad_request)?,
+                                        &body,
+                                        permit,
+                                    )
+                                    .await
+                            }
+                            "commands" => {
+                                return match body["command"].as_str() {
+                                    Some(
+                                        "goal" | "goal_pause" | "goal_resume" | "goal_delete"
+                                        | "review" | "compact",
+                                    ) => {
+                                        let mut res = rt.command(&body, permit).await?;
+                                        if let Some(result) = res.get_mut("result") {
+                                            *result = public_goal(result.take(), &key);
+                                        }
+                                        Ok(res)
+                                    }
+                                    Some("clear") => fresh(rt, &target, &body, permit).await,
+                                    _ => Err(bad_request()),
+                                }
+                            }
+                            _ => return Err(bad_request()),
+                        }
+                        rt.send_message(&body, permit).await
+                    })
+                    .await?;
+                if kind == "commands" {
+                    Json(result).into_response()
+                } else {
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            }
+            _ => return Err(denied()),
+        };
+        verify()?;
+        Ok::<_, AppError>(response)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(45), work).await;
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    match result {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => {
+            AppError::new(504, "OUTCOME_UNKNOWN", "远程请求超时，请核对状态。").into_response()
+        }
+    }
+}
+
+fn public_goal(mut value: Value, key: &str) -> Value {
+    if value["goal"].is_object() {
+        value["goal"]["threadId"] = json!(key);
+    }
+    if value.get("reviewThreadId").is_some() {
+        value["reviewThreadId"] = json!(key);
+    }
+    value
+}
+
+// 新建空白会话只使用原目标重新建立的远程连接，禁止走 Windows 本机 start_task。
+async fn fresh(
+    rt: &Runtime,
+    project: &catalog::Workspace,
+    body: &Value,
+    permit: Permit,
+) -> Result<Value, AppError> {
+    let current = rt.current().await?;
+    if validate_turn(body, &current, &rt.latest().await?)? != "turn/start"
+        || !rt.snapshot.lock().unwrap().prompts.is_empty()
+    {
+        return Err(stale());
+    }
+    let cwd = current["cwd"].as_str().ok_or_else(stale)?;
+    let state = &permit.state;
+    let mut client = project.connect().await?;
+    folders::identity(&mut client, project, cwd).await?;
+    let scope = Scope::for_folder(&state.codex, project, cwd)?;
+    let reply = client
+        .create(json!({"cwd":cwd}), || {
+            scope.verify()?;
+            permit.verify(rt)
+        })
+        .await?;
+    let thread = &reply["thread"];
+    let id = thread["id"].as_str().ok_or_else(stale)?;
+    crate::codex::validate_thread_id(id)?;
+    if id == rt.thread || thread["cwd"] != cwd {
+        return Err(stale());
+    }
+    *scope.unindexed.lock().unwrap() = Some((
+        thread["createdAt"].as_i64().ok_or_else(stale)?,
+        thread["modelProvider"].as_str().ok_or_else(stale)?.into(),
+    ));
+    scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
+    let key = digest(json!(["thread", project.id, id]));
+    let owner = permit.session.user.id;
+    let next = client.attach(id, owner, scope);
+    let _ = next.subscribed.set(());
+    state
+        .codex
+        .remote
+        .register(owner, &project.id, &key, next.clone())?;
+    let view = next.bind(&permit.session)?;
+    let result = next
+        .dispatch(
+            "thread/name/set",
+            json!({"threadId":id,"name":"codex"}),
+            Some(Permit {
+                state: state.clone(),
+                session: permit.session.clone(),
+                view: view.clone(),
+                revision: next.revision(),
+                cap: Capability::Task,
+            }),
+        )
+        .await;
+    next.release(&view);
+    result?;
+    Ok(json!({"threadId":key}))
+}

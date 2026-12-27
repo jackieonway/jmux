@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { Translate } from "../app/shell";
+import { Conversation, type Draft } from "./Conversation";
+import type { Overlay } from "../features/Tools";
+import { DownloadEnabled } from "../features/WorkspaceFile";
 import { Icon } from "../design/kit";
 import { mergeTasks } from "../features/tasks";
 import { read, type Server } from "../transport/read";
@@ -14,6 +17,8 @@ export type Workspace = {
   hostKey?: string;
   available: boolean;
   writable?: boolean;
+  conversation?: boolean;
+  platform?: string;
 };
 type Thread = { id: string; title?: string; status?: string; updatedAt?: number };
 
@@ -255,7 +260,13 @@ export function ProjectName({ name, host, t }: { name: string; host?: string; t:
   );
 }
 
-export function RemoteDetail({ selection, server, t, back }: {
+type ConversationProps = {
+  drafts: Map<string, Draft>;
+  menu: Overlay;
+  go: (path: string, replace?: boolean) => void;
+};
+export function RemoteDetail({ selection, server, t, back, controls }: {
+  controls?: ConversationProps;
   selection: RemoteSelection; server: Server; t: Translate; back: () => void;
 }) {
   const { workspace, thread } = selection;
@@ -279,6 +290,13 @@ export function RemoteDetail({ selection, server, t, back }: {
       </div>
     </div>
   </>;
+  if (controlling && workspace.conversation === true && controls) {
+    return <DownloadEnabled.Provider value={false}>
+      <Conversation key={detail} id={thread.id} server={server} t={t} back={back} {...controls}
+        remote={{workspace:workspace.id, platform:workspace.platform, label:workspace.label, host:workspace.host,
+          scope:<ProjectName name={workspace.label} host={workspace.host} t={t}/>}} />
+    </DownloadEnabled.Provider>;
+  }
   if (controlling) return (
     <RemoteControl key={server.bootId + detail} url={detail + "/control"} server={server}
       heading={heading} id={thread.id} t={t} exit={() => leave(true)} />
@@ -309,7 +327,7 @@ export function RemoteDetail({ selection, server, t, back }: {
 }
 
 // 新建完成后直接进入远端会话。即使目录索引暂时未更新，也不转到本机。
-export function CreatedRemote({ server, t, ws, id, back }: {
+export function CreatedRemote({ server, t, ws, id, back, ...controls }: ConversationProps & {
   server: Server; t: Translate; ws: string; id: string; back: () => void;
 }) {
   const [version, retry] = useState(0);
@@ -320,5 +338,5 @@ export function CreatedRemote({ server, t, ws, id, back }: {
     {directory ? <button onClick={() => retry(n=>n+1)}>{t("远程工作区不可用，重试","Remote workspace unavailable. Retry")}</button>
       : <p role="status">{t("正在读取…","Loading…")}</p>}
   </section>;
-  return <RemoteDetail selection={{workspace, thread:{id,title:workspace.label}}} server={server} t={t} back={back}/>;
+  return <RemoteDetail selection={{workspace, thread:{id,title:workspace.label}}} controls={controls} server={server} t={t} back={back}/>;
 }

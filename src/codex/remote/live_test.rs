@@ -79,7 +79,11 @@ struct Phone {
 }
 impl Phone {
     async fn request(&self, path: &str, body: Value, expected: &[u16]) -> Value {
+        self.api(path, body, expected, "").await
+    }
+    async fn api(&self, path: &str, body: Value, expected: &[u16], attachment: &str) -> Value {
         let request = Request::builder()
+            .header("x-jmux-view", attachment)
             .method(if body.is_null() { "GET" } else { "POST" })
             .uri(path)
             .header("host", "127.0.0.1")
@@ -103,7 +107,7 @@ impl Phone {
         assert!(
             expected.contains(&status),
             "操作 {:?} 返回 {status}，错误码 {:?}，预期 {expected:?}",
-            body["action"],
+            path.rsplit('/').next(),
             value["code"]
         );
         value
@@ -240,6 +244,10 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(view["lastStoredTurnId"], active["id"]);
     assert!(view["messages"].is_array());
     assert!(view["hasMore"].is_boolean());
+    let base = format!("{project}/{key}");
+    assert_eq!(view["view"]["id"], key);
+    assert_eq!(view["view"]["attachment"], attachment);
+    assert!(view["view"]["messages"].is_array());
     let mut expected_id = active["id"].clone();
     let (code, _, _) = state.db.create_pairing_token(60_000);
     state
@@ -255,9 +263,88 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     other
         .post(json!({"action":"refresh","attachment":attachment}), &[409])
         .await;
+    // 空闲时设置目标会自动启动后续轮次。在由本地模型桩保持的运行轮次上验证目标，
+    // 避免用过期轮次提交下一项操作。
+    if mode == "steer" {
+        let token = attachment.as_str().unwrap();
+        for cmd in [
+            "goal",
+            "goal_edit",
+            "goal_pause",
+            "goal_resume",
+            "goal_delete",
+        ] {
+            view = phone.refresh(&attachment).await;
+            assert_eq!(view["activeTurnId"], active["id"]);
+            let mut body = action(&view, "command");
+            body["operationId"] = json!(Uuid::new_v4().to_string());
+            body["command"] = json!(if cmd == "goal_edit" { "goal" } else { cmd });
+            body["objective"] = json!(if cmd == "goal_edit" {
+                "edited"
+            } else {
+                "fixture goal"
+            });
+            phone
+                .request(&format!("{base}/commands"), body, &[200])
+                .await;
+            let goal = phone
+                .api(&format!("{base}/goal"), Value::Null, &[200], token)
+                .await;
+
+            if cmd == "goal_delete" {
+                assert!(goal["goal"].is_null());
+            } else {
+                assert_eq!(goal["goal"]["threadId"], key);
+            }
+        }
+        view = phone.refresh(&attachment).await;
+    }
     let end = if stored {
         assert_eq!(view["canSend"], true);
+        let token = attachment.as_str().unwrap();
+        let models = phone
+            .api(&format!("{base}/models"), Value::Null, &[200], token)
+            .await;
+        assert!(models["models"].is_array());
+        assert!(models["currentModel"].is_string());
+        let mut invalid = action(&view, "send");
+        invalid["operationId"] = json!(Uuid::new_v4().to_string());
+        invalid["model"] = json!("not-a-model");
+        invalid["text"] = json!("test");
+        let rejected = phone
+            .request(&format!("{base}/messages"), invalid, &[409])
+            .await;
+        assert_eq!(rejected["code"], "MODEL_UNAVAILABLE");
+        assert!(phone
+            .api(&format!("{base}/skills"), Value::Null, &[200], token)
+            .await["skills"]
+            .is_array());
+        other
+            .api(&format!("{base}/models"), Value::Null, &[409], token)
+            .await;
+        let root = crate::config::workspace_home();
+        let sample = root.join("fixture.txt");
+        fs::write(&sample, b"fixture preview").unwrap();
+        let mut files =
+            json!({"attachment":token,"expectedRoot":root,"directory":root,"path":sample,"page":0});
+        let list = phone
+            .request(&format!("{base}/files"), files.clone(), &[200])
+            .await;
+        assert!(list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "fixture.txt"));
+        let data = phone
+            .request(&format!("{base}/file"), files.clone(), &[200])
+            .await;
+        assert_eq!(data["content"], "fixture preview");
+        files["path"] = json!(root.join("..").join("outside"));
+        phone.request(&format!("{base}/file"), files, &[404]).await;
+        fs::remove_file(sample).unwrap();
         let mut send = action(&view, "send");
+        env::set_var("JMUX_UPLOAD", "1");
+        send["attachments"] = json!([{"name":"test.txt","data":"aGVsbG8="}]);
         send["text"] = json!("fixture-mobile-start");
         let mut stale = send.clone();
         stale["lastStoredTurnId"] = json!(Uuid::new_v4().to_string());
@@ -265,13 +352,14 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         let mut once = send.clone();
         once["operationId"] = json!(Uuid::new_v4().to_string());
         for _ in 0..2 {
-            assert_eq!(
-                phone.request(&phone.control, once.clone(), &[200]).await["ok"],
-                true
-            );
+            phone
+                .request(&format!("{base}/messages"), once.clone(), &[204])
+                .await;
         }
         once["text"] = json!("changed");
-        phone.request(&phone.control, once, &[409]).await;
+        phone
+            .request(&format!("{base}/messages"), once, &[409])
+            .await;
         expected_id = latest(client, id, "completed", Some(&active["id"])).await["id"].clone();
         phone.post(send, &[409]).await;
         "completed"
@@ -282,15 +370,19 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         let mut wrong = send.clone();
         wrong["expectedTurnId"] = json!(Uuid::new_v4().to_string());
         phone.post(wrong, &[409]).await;
-        assert_eq!(phone.post(send.clone(), &[200]).await["ok"], true);
+        send["operationId"] = json!(Uuid::new_v4().to_string());
+        phone
+            .request(&format!("{base}/messages"), send.clone(), &[204])
+            .await;
         assert_eq!(turn(client, id, "inProgress").await["id"], active["id"]);
         view = phone.refresh(&attachment).await;
         assert_eq!(view["activeTurnId"], active["id"]);
         assert_eq!(view["canInterrupt"], true);
-        assert_eq!(
-            phone.post(action(&view, "interrupt"), &[200]).await["ok"],
-            true
-        );
+        let mut stop = action(&view, "interrupt");
+        stop["operationId"] = json!(Uuid::new_v4().to_string());
+        phone
+            .request(&format!("{base}/interrupt"), stop, &[204])
+            .await;
         assert_eq!(turn(client, id, "interrupted").await["id"], active["id"]);
         phone.post(send, &[409]).await;
         "interrupted"
@@ -322,7 +414,14 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         env::set_var("JMUX_APPROVAL", "0");
         phone.post(response.clone(), &[403]).await;
         env::set_var("JMUX_APPROVAL", "1");
-        assert_eq!(phone.post(response.clone(), &[200]).await["ok"], true);
+        response["operationId"] = json!(Uuid::new_v4().to_string());
+        phone
+            .request(
+                &format!("{base}/prompts/{}", prompt["token"].as_str().unwrap()),
+                response.clone(),
+                &[204],
+            )
+            .await;
         assert_eq!(turn(client, id, expected).await["id"], active["id"]);
         phone.post(response, &[409]).await;
         expected
@@ -331,6 +430,27 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert!(final_view["activeTurnId"].is_null());
     assert_eq!(final_view["lastStoredTurnId"], expected_id);
     assert_eq!(final_view["canInterrupt"], false);
+    if stored {
+        let mut clear = action(&final_view, "command");
+        clear["operationId"] = json!(Uuid::new_v4().to_string());
+        clear["command"] = json!("clear");
+        let created = phone
+            .request(&format!("{base}/commands"), clear, &[200])
+            .await;
+        println!("isolated blank thread created");
+        let fresh = created["threadId"].as_str().unwrap();
+        assert_ne!(fresh, key);
+        let result = phone
+            .request(
+                &format!("{project}/{fresh}/control"),
+                json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
+                &[200],
+            )
+            .await;
+        println!("isolated blank thread attached");
+        assert_eq!(result["view"]["id"], fresh);
+        assert!(result["view"]["lastStoredTurnId"].is_null());
+    }
     assert_eq!(
         latest(client, id, end, stored.then_some(&active["id"])).await["id"],
         expected_id
@@ -359,7 +479,11 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             )
             .await;
         assert_eq!(dir["data"]["platform"], "windows");
-        assert_eq!(dir["data"]["entries"][0]["path"], json!(nested));
+        assert!(dir["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == json!(nested)));
         let selected = phone
             .request(
                 &format!(
