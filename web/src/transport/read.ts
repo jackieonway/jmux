@@ -7,6 +7,7 @@ export type Server = {
   assetRevision: string;
   capabilities: {
     contractVersion?: number;
+    workspaceMode?: "configured" | "account";
     taskRead?: boolean;
     taskTerminal?: boolean;
     taskModels?: boolean;

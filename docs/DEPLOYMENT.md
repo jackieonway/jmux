@@ -6,7 +6,9 @@
 
 Windows 验证版在 `doctor` 和启动时先查 `JMUX_CLI_PATH`（分号分隔的可信绝对目录），再查 PATH 和已知目录，含官方独立版 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`、旧版 `%LOCALAPPDATA%\OpenAI\Codex\bin`、`%APPDATA%\npm` 与用户的 `.local\bin`。同组优先 exe。npm 仅识别官方包名及对应入口。Claude Code 的 `bin/claude.exe` 直接运行，旧版 `cli.js` 交给 Node，忽略 cmd 和 ps1 脚本。版本检查不验证登录。保持 CLI 的用户配置目录，子进程不继承 JMux 私有变量。
 
-Windows 需要在本地固定磁盘上指定默认工作区。仅配置 `JMUX_WORKSPACE_HOME` 时仍是单根。需要更多目录时，在私有 `jmux.env` 中添加 `JMUX_WORKSPACE_ROOTS`，值为一行 JSON 字符串数组。也可用 `setup --workspace-roots` 传入相同 JSON。路径中的反斜杠需要按 JSON 规则转义。
+Windows 可在 `setup --no-service` 时指定 `--workspace-mode account`，写入 `JMUX_WORKSPACE_MODE=account`。账号模式允许省略主根启动并探测共享桌面，不会自动把用户主目录或盘根加入历史项目授权。无静态根时旧客户端须升级。单独配置附加根或盘符列表时仍需主根。
+
+使用 `--workspace-mode configured` 或沿用旧的静态根配置时，需要在本地固定磁盘上指定默认工作区。仅配置 `JMUX_WORKSPACE_HOME` 时仍是单根。需要更多目录时，在私有 `jmux.env` 中添加 `JMUX_WORKSPACE_ROOTS`，值为一行 JSON 字符串数组。也可用 `setup --workspace-roots` 传入相同 JSON。路径中的反斜杠需要按 JSON 规则转义。
 
 ```dotenv
 JMUX_WORKSPACE_HOME=C:\work

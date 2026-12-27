@@ -228,9 +228,48 @@ struct Root {
     id: String,
 }
 
-pub struct Roots(Vec<Root>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Account,
+    Configured,
+}
+
+/// 保留显式授权根列表供旧客户端和历史过滤，账号模式不隐式添加盘根。
+pub struct Roots(Vec<Root>, WorkspaceMode);
 
 impl Roots {
+    pub fn mode(&self) -> &'static str {
+        match self.1 {
+            WorkspaceMode::Account => "account",
+            WorkspaceMode::Configured => "configured",
+        }
+    }
+
+    pub fn from_config(env: &std::collections::HashMap<String, String>) -> Option<Self> {
+        let value = |key: &str| env.get(key).map(String::as_str);
+        let mode = match value("JMUX_WORKSPACE_MODE") {
+            Some("account") => WorkspaceMode::Account,
+            None | Some("configured") => WorkspaceMode::Configured,
+            _ => return None,
+        };
+        let home = value("JMUX_WORKSPACE_HOME");
+        let extra = value("JMUX_WORKSPACE_ROOTS");
+        if mode == WorkspaceMode::Account && home.is_none() {
+            // 不允许用孤立的附加根或通配符替代主根。
+            if !serde_json::from_str::<Vec<String>>(extra.unwrap_or("[]"))
+                .ok()?
+                .is_empty()
+                || value("JMUX_WORKSPACE_DRIVES").is_some_and(|s| !s.trim().is_empty())
+            {
+                return None;
+            }
+            return Some(Self(Vec::new(), mode));
+        }
+        let mut roots = Self::parse(home, extra)?.with_drives(value("JMUX_WORKSPACE_DRIVES"))?;
+        roots.1 = mode;
+        Some(roots)
+    }
+
     pub fn parse(home: Option<&str>, extra: Option<&str>) -> Option<Self> {
         let additional: Vec<String> = serde_json::from_str(extra.unwrap_or("[]")).ok()?;
         let mut roots = Vec::new();
@@ -245,7 +284,7 @@ impl Roots {
             }
             roots.push(Root { path, id });
         }
-        Some(Self(roots))
+        Some(Self(roots, WorkspaceMode::Configured))
     }
 
     fn with_drives(mut self, setting: Option<&str>) -> Option<Self> {
@@ -315,18 +354,7 @@ fn drives() -> Vec<String> {
 pub fn workspaces() -> Option<&'static Roots> {
     static ROOTS: std::sync::OnceLock<Option<Roots>> = std::sync::OnceLock::new();
     ROOTS
-        .get_or_init(|| {
-            let home = std::env::var("JMUX_WORKSPACE_HOME").ok()?;
-            let extra = std::env::var_os("JMUX_WORKSPACE_ROOTS");
-            Roots::parse(
-                Some(&home),
-                match &extra {
-                    Some(raw) => Some(raw.to_str()?),
-                    None => None,
-                },
-            )?
-            .with_drives(std::env::var("JMUX_WORKSPACE_DRIVES").ok().as_deref())
-        })
+        .get_or_init(|| Roots::from_config(&crate::config::env_map()))
         .as_ref()
 }
 
@@ -412,6 +440,37 @@ mod tests {
         assert!(open(Path::new(r"C:\work"), r"D:\work").is_none());
         assert!(open(Path::new(r"C:\work"), r"C:\work2").is_none());
     }
+    #[test]
+    fn workspace_mode_requires_explicit_opt_in() {
+        let mut env = std::collections::HashMap::new();
+        assert!(Roots::from_config(&env).is_none());
+        for mode in ["", "configured", "all", "Account"] {
+            env.insert("JMUX_WORKSPACE_MODE".into(), mode.into());
+            assert!(Roots::from_config(&env).is_none());
+        }
+        env.insert("JMUX_WORKSPACE_MODE".into(), "account".into());
+        let empty = Roots::from_config(&env).unwrap();
+        assert_eq!(empty.mode(), "account");
+        assert_eq!(empty.len(), 0);
+        assert!(empty.select(None).is_none());
+        env.insert("JMUX_WORKSPACE_DRIVES".into(), "*".into());
+        assert!(Roots::from_config(&env).is_none());
+        env.remove("JMUX_WORKSPACE_DRIVES");
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&path).unwrap();
+        env.insert("JMUX_WORKSPACE_HOME".into(), path.to_str().unwrap().into());
+        let account = Roots::from_config(&env).unwrap();
+        assert_eq!(account.len(), 1);
+        env.remove("JMUX_WORKSPACE_MODE");
+        let legacy = Roots::from_config(&env).unwrap();
+        assert_eq!(legacy.mode(), "configured");
+        assert_eq!(
+            account.select(None).unwrap().id,
+            legacy.select(None).unwrap().id
+        );
+        fs::remove_dir(path).unwrap();
+    }
+
     #[test]
     fn multiple_workspace_roots() {
         let parent = std::env::temp_dir().join(format!("jmux-{}", uuid::Uuid::new_v4()));

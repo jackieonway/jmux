@@ -39,7 +39,12 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     config = (data / "jmux.env").read_text(encoding="utf8")
     assert "JMUX_TERMINAL_WRITE=1" in config and str(project) in config
     assert b"127.0.0.1:3001" in run("status")
+    # 即使清空 PATH，已注册的 Codex 桌面包仍可提供 CLI。用不可运行的
+    # 本地入口隔离版本探测失败场景，避免意外调用用户的桌面包。
+    invalid_cli = root / "codex.exe"
+    invalid_cli.write_bytes(b"invalid fixture")
     missing = run("doctor", code=1)
+    invalid_cli.unlink()
     assert b"warn  codex" in missing and b"warn  claude" in missing
     node = shutil.which("node.exe")
     assert node
@@ -51,6 +56,35 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     env["PATH"]=tmp+os.pathsep+str(Path(node).parent)
     report = run("doctor", JMUX_READ_ONLY="1")
     assert b"skip" in report and b"false" in report
+    # 独立数据目录，不继承已配置的主根。无效模式不得写入或覆盖配置。
+    account = root / "account"
+    opts = dict(JMUX_DATA_DIR=str(account))
+    for mode in ("configured", "all", ""):
+        run(*setup[:-2], "--workspace-mode", mode, code=1, **opts)
+        assert not (account / "jmux.env").exists()
+    run(*setup[:-2], "--workspace-mode", "account", **opts)
+    saved_account = (account / "jmux.env").read_bytes()
+    assert b"JMUX_WORKSPACE_MODE=account" in saved_account and b"JMUX_WORKSPACE_HOME" not in saved_account
+    assert b"account" in run("doctor", **opts)
+    run("doctor", JMUX_WORKSPACE_MODE="configured", code=1, **opts)
+    run("setup", "--workspace-mode", "invalid", code=1, **opts)
+    assert (account / "jmux.env").read_bytes() == saved_account
+    assert b"configured" in report
+    assert b"JMUX_WORKSPACE_MODE" in run("start", JMUX_WORKSPACE_MODE="invalid", code=1, **opts)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    with subprocess.Popen([binary, "start", "--port", port], cwd=tmp,
+                          env={**env, **opts, "JMUX_CODEX_DESKTOP": "0"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as service:
+        try:
+            service.communicate(timeout=2)
+            raise AssertionError("无主根的账号模式提前退出")
+        except subprocess.TimeoutExpired:
+            service.terminate()
+            stdout, _ = service.communicate(timeout=5)
+            assert ("listening on http://127.0.0.1:" + port).encode() in stdout
+
     extra = root / "附加 项目"
     extra.mkdir()
     roots = json.dumps([str(extra)], ensure_ascii=False)

@@ -50,7 +50,9 @@ Windows 附件写入私有数据目录下的 uploads，按线程或会话标识�
 
 ### Windows 本地目录契约
 
-`GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
+Windows 的 `capabilities.workspaceMode` 返回 `configured` 或 `account`。CLI、启动校验、共享桌面和能力判断复用同一份策略。账号模式允许显式根集合为空，历史仍只使用已授权根，不能用账号模式绕过所有者和写权限检查。旧部署没有显式模式和工作区时保持无工作区能力。
+
+`GET /api/providers/fs/dir-suggestions` 的 Windows 静态目录选择使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
 
 ```json
 {"home":"C:\\work","current":"C:\\work","parent":null,"entries":[{"name":"项目","path":"C:\\work\\项目"}],"suggestions":["C:\\work\\项目"],"directoryId":"示例身份摘要","exact":true,"hasMore":false,"fullAccessEnabled":true}

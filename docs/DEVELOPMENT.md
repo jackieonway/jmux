@@ -37,6 +37,8 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 在原生 Windows 控制台使用 `cargo test --locked --bin jmux conpty::tests`，保持标准输入、输出和错误流连接控制台。夹具依赖 Node，包含持续输出、独立进程树、缩放与输入、宿主退出和失败清理。宿主重定向标准流时可能使 CLI 失去终端，驱动会拒绝启动。真实 CLI 的交互验收另行进行。
 
+账号模式在 Windows 原生运行 `cargo test --locked --bin jmux -j 1 -- windows_account_contract workspace_mode_requires_explicit_opt_in windows_contract --test-threads=1`。验证无主根启动、所有者权限、旧客户端行为和历史隔离。
+
 运行 `python -X utf8 tests/windows_setup.py target/release/jmux.exe` 验证私有数据目录、重复配置和错误退出码。运行 `cargo test --locked --bin jmux windows_` 验证进程表、启动限额和双设备协议。后者使用进程内 Axum Listener 做 WebSocket 握手，不经过系统 TCP。另运行 `node web/tests/windows-terminal.mjs` 测试模拟平台和目录响应。
 
 在 Windows 普通账号依次执行 `python -X utf8 tests/windows_control.py`、`python -X utf8 tests/windows_history.py` 和 `python -X utf8 tests/windows_tasks.py`。各脚本在临时工作区和 CODEX_HOME 启动独立官方控制端点及回环模型桩。最后一项分别测试写入开启、全局只读、仅终端写关闭、仅任务写关闭。

@@ -1001,6 +1001,15 @@ pub async fn dir_suggestions(
     let hidden = params.get("hidden").is_some_and(|v| v == "1");
     let query = params.get("q").map(String::as_str).unwrap_or("");
     #[cfg(windows)]
+    if roots.len() == 0 {
+        return AppError::new(
+            409,
+            "WORKSPACE_CLIENT_UPDATE",
+            "请刷新页面后重新选择工作目录。",
+        )
+        .into_response();
+    }
+    #[cfg(windows)]
     let result = roots.browse(
         params.get("rootId").map(String::as_str),
         prefix,
