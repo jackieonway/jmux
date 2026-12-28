@@ -42,14 +42,14 @@ pub fn restart_if_requested() {
     if !RESTART.load(Ordering::Acquire) {
         return;
     }
-    use std::os::windows::process::CommandExt;
     let restart = || -> io::Result<()> {
-        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        let mut cmd = std::process::Command::new(console_host()?);
         for key in LOADED.get().into_iter().flatten() {
             cmd.env_remove(key);
         }
-        cmd.arg("tray")
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
+        cmd.arg("--headless")
+            .arg(std::env::current_exe()?)
+            .arg("tray")
             .spawn()?;
         Ok(())
     };

@@ -8,7 +8,9 @@ const NAME: &str = "JMux";
 fn command() -> io::Result<String> {
     let exe = std::env::current_exe()?;
     let path = exe.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    Ok(format!("\"{path}\" tray --autostart"))
+    let host = console_host()?;
+    let host = host.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    Ok(format!(r#""{host}" --headless "{path}" tray --autostart"#))
 }
 
 fn read(key: &[u16]) -> io::Result<Option<String>> {
@@ -83,7 +85,14 @@ fn change(key: &str, cmd: &str, on: bool) -> io::Result<()> {
 fn tray_startup_owns_only_its_value() {
     let key = format!(r"Software\JMux-test-{}", uuid::Uuid::new_v4());
     let cmd = command().unwrap();
-    assert!(cmd.ends_with("\" tray --autostart"));
+    assert_eq!(
+        cmd,
+        format!(
+            r#""{}" --headless "{}" tray --autostart"#,
+            console_host().unwrap().display(),
+            std::env::current_exe().unwrap().display()
+        )
+    );
     change(&key, &cmd, true).unwrap();
     assert!(change(&key, "other", false).is_err());
     assert_eq!(read(&wide(&key)).unwrap().as_deref(), Some(cmd.as_str()));

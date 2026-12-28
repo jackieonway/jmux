@@ -109,6 +109,8 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 
 Windows 版本需要在 web 目录先构建手机资源，再执行 `npm run build:desktop`。在原生 Windows MSVC 工具链运行 `cargo build --locked -j 1`。默认管理窗口需要 WebView2，使用 `python.exe -X utf8 tests/windows_tauri.py target/debug/jmux.exe` 验证，详见[桌面构建说明](../web/desktop/README.md)。后续 Win32 兼容测试专门指定 `--native`。
 
+D 版起，安装快捷方式、登录自启、设置重启都通过系统目录的 `conhost.exe --headless` 启动，无需捆绑其他程序。用 `python.exe -X utf8 tests/windows_entry.py target/release/jmux.exe` 复验隔离快捷方式、保存重启和静默启动命令。该测试不会写入真实登录自启项。另在安装后从开始菜单观察首次配置与已配置界面，核对当前用户 Run 值，保留其他安装路径的登记。回退到 C 或更早版本前先关闭自启，回退后按原选择重新启用。
+
 原生运行 `python -X utf8 tests/windows_tray.py target/debug/jmux.exe`。用独立用户目录和临时端口检查托盘与控制台互斥、重复打开、关闭收起和托盘重建消息。可选 `JMUX_CAPTURE_DIR` 仅保存合成管理窗口，需安装 Pillow。运行 `tray_startup_owns_only_its_value` 测试时只创建测试专用空键，结束即移除。
 
 在隔离 Windows 测试环境运行 `python -X utf8 tests/windows_wizard.py target/debug/jmux.exe 临时证书目录`。该目录需包含临时 CA 的 `ca.pem`、为 localhost 签发的 `server.pem` 和对应 `server.key`。需本机 Chrome、Node 和 Playwright（可用 `JMUX_TEST_PLAYWRIGHT` 指定包位置）。额外传入由 `cargo test --no-run` 生成的测试 exe 可分别验证向导和隔离协议。此模式下临时代理经标准流将 HTTP 请求送入 Axum 内存监听器，正式程序不编入夹具。报告中应区别真实监听与隔离协议。严禁保存配对页截图、测试密钥及浏览器凭据。
@@ -128,7 +130,7 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。
+仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。A 保留旧控制台入口，B 和 C 直接进入托盘，D 使用无可见控制台的系统宿主。打包 D 时须选择对应程序和两套 Web 资源，传 `-Candidate D -ExpectedSha256 <程序摘要>` 核对经资源复验的同一构建。
 
 脚本使用当前用户权限，在用户程序目录写入一个 exe 和启动快捷方式。运行中的控制台持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。Windows 11 已执行隔离安装演练。Windows 10 仍待验，详见[候选报告](validation/windows-x64.md)。
 

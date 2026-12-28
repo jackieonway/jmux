@@ -1,0 +1,407 @@
+{
+  "date": "2026-12-28",
+  "units": {
+    "memory": "bytes",
+    "cpu_pct": "percent of 32 logical processors",
+    "disk": "logical bytes"
+  },
+  "candidate": {
+    "os": 26300,
+    "cpus": 32,
+    "sha256": "c42bae720dcd7ce07e2a0e379b4c32bd4d51365c25186f3c69f2e9ab396fedf8",
+    "size": 22773248,
+    "smoke": false
+  },
+  "samples": [
+    {
+      "run": 1,
+      "start": {
+        "handles": 255,
+        "threads": 36,
+        "children": [
+          "conhost.exe"
+        ],
+        "gdi": 14,
+        "user": 21,
+        "files": 3,
+        "bytes": 432416,
+        "dumps": 0,
+        "pma": 0,
+        "cache": 0,
+        "private_ws": 3522560,
+        "webview_ws": 0
+      },
+      "tray": {
+        "count": 300,
+        "seconds": 300.029,
+        "main": {
+          "median": 3481600.0,
+          "p95": 3522560,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        },
+        "webview": {
+          "median": 0.0,
+          "p95": 0,
+          "cpu_seconds": 0,
+          "cpu_pct": 0.0
+        },
+        "total": {
+          "median": 3481600.0,
+          "p95": 3522560,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        }
+      },
+      "settings": {
+        "count": 300,
+        "seconds": 300.028,
+        "main": {
+          "median": 5718016.0,
+          "p95": 5820416,
+          "cpu_seconds": 0.234375,
+          "cpu_pct": 0.002441
+        },
+        "webview": {
+          "median": 115724288.0,
+          "p95": 122126336,
+          "cpu_seconds": 6.046875,
+          "cpu_pct": 0.062982
+        },
+        "total": {
+          "median": 121440256.0,
+          "p95": 127946752,
+          "cpu_seconds": 6.28125,
+          "cpu_pct": 0.065424
+        }
+      },
+      "cycles": [
+        {
+          "handles": 385,
+          "threads": 44,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 19,
+          "user": 29,
+          "files": 209,
+          "bytes": 8806845,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 7385245,
+          "private_ws": 5730304,
+          "webview_ws": 0
+        },
+        {
+          "handles": 696,
+          "threads": 52,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 86,
+          "files": 230,
+          "bytes": 9172780,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 7541060,
+          "private_ws": 33402880,
+          "webview_ws": 0
+        },
+        {
+          "handles": 696,
+          "threads": 52,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 86,
+          "files": 231,
+          "bytes": 9383137,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 7545417,
+          "private_ws": 34000896,
+          "webview_ws": 0
+        },
+        {
+          "handles": 692,
+          "threads": 49,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 85,
+          "files": 230,
+          "bytes": 8282336,
+          "dumps": 0,
+          "pma": 0,
+          "cache": 6238616,
+          "private_ws": 34025472,
+          "webview_ws": 0
+        }
+      ],
+      "stopped_bytes": 9113057
+    },
+    {
+      "run": 2,
+      "start": {
+        "handles": 255,
+        "threads": 36,
+        "children": [
+          "conhost.exe"
+        ],
+        "gdi": 14,
+        "user": 21,
+        "files": 3,
+        "bytes": 432416,
+        "dumps": 0,
+        "pma": 0,
+        "cache": 0,
+        "private_ws": 3641344,
+        "webview_ws": 0
+      },
+      "tray": {
+        "count": 300,
+        "seconds": 300.032,
+        "main": {
+          "median": 3600384.0,
+          "p95": 3641344,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        },
+        "webview": {
+          "median": 0.0,
+          "p95": 0,
+          "cpu_seconds": 0,
+          "cpu_pct": 0.0
+        },
+        "total": {
+          "median": 3600384.0,
+          "p95": 3641344,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        }
+      },
+      "settings": {
+        "count": 300,
+        "seconds": 300.032,
+        "main": {
+          "median": 5795840.0,
+          "p95": 5894144,
+          "cpu_seconds": 0.203125,
+          "cpu_pct": 0.002116
+        },
+        "webview": {
+          "median": 119152640.0,
+          "p95": 125181952,
+          "cpu_seconds": 6.109375,
+          "cpu_pct": 0.063633
+        },
+        "total": {
+          "median": 124973056.0,
+          "p95": 131076096,
+          "cpu_seconds": 6.3125,
+          "cpu_pct": 0.065748
+        }
+      },
+      "cycles": [
+        {
+          "handles": 385,
+          "threads": 44,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 19,
+          "user": 29,
+          "files": 202,
+          "bytes": 8477001,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 7055401,
+          "private_ws": 5763072,
+          "webview_ws": 0
+        },
+        {
+          "handles": 698,
+          "threads": 53,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 86,
+          "files": 222,
+          "bytes": 7532397,
+          "dumps": 0,
+          "pma": 0,
+          "cache": 5900677,
+          "private_ws": 33738752,
+          "webview_ws": 0
+        },
+        {
+          "handles": 702,
+          "threads": 53,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 87,
+          "files": 222,
+          "bytes": 7742373,
+          "dumps": 0,
+          "pma": 0,
+          "cache": 5904653,
+          "private_ws": 34103296,
+          "webview_ws": 0
+        },
+        {
+          "handles": 698,
+          "threads": 51,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 86,
+          "files": 223,
+          "bytes": 9262917,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 7219197,
+          "private_ws": 34566144,
+          "webview_ws": 0
+        }
+      ],
+      "stopped_bytes": 10093640
+    },
+    {
+      "run": 3,
+      "start": {
+        "handles": 255,
+        "threads": 36,
+        "children": [
+          "conhost.exe"
+        ],
+        "gdi": 14,
+        "user": 21,
+        "files": 3,
+        "bytes": 432416,
+        "dumps": 0,
+        "pma": 0,
+        "cache": 0,
+        "private_ws": 3563520,
+        "webview_ws": 0
+      },
+      "tray": {
+        "count": 300,
+        "seconds": 300.034,
+        "main": {
+          "median": 3522560.0,
+          "p95": 3584000,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        },
+        "webview": {
+          "median": 0.0,
+          "p95": 0,
+          "cpu_seconds": 0,
+          "cpu_pct": 0.0
+        },
+        "total": {
+          "median": 3522560.0,
+          "p95": 3584000,
+          "cpu_seconds": 0.0,
+          "cpu_pct": 0.0
+        }
+      },
+      "settings": {
+        "count": 300,
+        "seconds": 300.035,
+        "main": {
+          "median": 5836800.0,
+          "p95": 5890048,
+          "cpu_seconds": 0.171875,
+          "cpu_pct": 0.00179
+        },
+        "webview": {
+          "median": 116924416.0,
+          "p95": 121217024,
+          "cpu_seconds": 5.421875,
+          "cpu_pct": 0.056471
+        },
+        "total": {
+          "median": 122755072.0,
+          "p95": 127107072,
+          "cpu_seconds": 5.59375,
+          "cpu_pct": 0.058261
+        }
+      },
+      "cycles": [
+        {
+          "handles": 389,
+          "threads": 44,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 19,
+          "user": 30,
+          "files": 239,
+          "bytes": 10519099,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 9097499,
+          "private_ws": 5840896,
+          "webview_ws": 0
+        },
+        {
+          "handles": 699,
+          "threads": 50,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 87,
+          "files": 260,
+          "bytes": 10885127,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 9253407,
+          "private_ws": 33349632,
+          "webview_ws": 0
+        },
+        {
+          "handles": 699,
+          "threads": 50,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 87,
+          "files": 260,
+          "bytes": 11094651,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 9256931,
+          "private_ws": 33554432,
+          "webview_ws": 0
+        },
+        {
+          "handles": 699,
+          "threads": 49,
+          "children": [
+            "conhost.exe"
+          ],
+          "gdi": 189,
+          "user": 87,
+          "files": 260,
+          "bytes": 11304327,
+          "dumps": 0,
+          "pma": 1310720,
+          "cache": 9260607,
+          "private_ws": 33660928,
+          "webview_ws": 0
+        }
+      ],
+      "stopped_bytes": 12135048
+    }
+  ]
+}

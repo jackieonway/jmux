@@ -73,6 +73,25 @@ pub struct Instance {
     _running: OwnedHandle,
 }
 
+// Windows Terminal 接管后，隐藏 GetConsoleWindow 返回的句柄并不能关闭外层窗口。
+// 桌面入口在创建控制台时就不显示窗口，同时保留 ConPTY 所需的原生标准句柄。
+fn console_host() -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: 提供完整的可写 UTF-16 缓冲区，成功时长度不包括结尾的 NUL。
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let dir = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    Ok(dir.join("conhost.exe"))
+}
+
 fn instance_key() -> io::Result<String> {
     let db = std::path::absolute(config::database_path())?;
     let path = db.canonicalize().unwrap_or(db);
