@@ -231,6 +231,7 @@ def measure(binary, tmp, smoke, baseline):
             result["cycles"].append(meter.snapshot(folder))
             print(json.dumps(dict(group=group+1, snapshot=result["cycles"][-1])), flush=True)
         invoke(h, 102)
+        screen.click("确认退出")
         assert proc.wait(12) == 0
         result["stopped_bytes"] = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
         return result

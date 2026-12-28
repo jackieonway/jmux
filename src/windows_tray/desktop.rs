@@ -12,6 +12,13 @@ const LABEL: &str = "management";
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static OPENING: AtomicBool = AtomicBool::new(false);
+// 管理页按需创建。在页面就绪前合并请求，已打开时直接通知，避免取消后轮询再次弹出。
+enum ExitSignal {
+    Idle,
+    Pending,
+    Ready(tauri::ipc::Channel<()>),
+}
+static EXIT_SIGNAL: Mutex<ExitSignal> = Mutex::new(ExitSignal::Idle);
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 fn trusted(url: &tauri::Url) -> bool {
@@ -21,11 +28,15 @@ fn trusted(url: &tauri::Url) -> bool {
 }
 
 #[tauri::command]
-async fn desktop(window: WebviewWindow, request: Request) -> Result<serde_json::Value, String> {
+async fn desktop(
+    window: WebviewWindow,
+    request: Request,
+    reviewed: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     if window.label() != LABEL || !window.url().is_ok_and(|url| trusted(&url)) {
         return Err("不允许从此页面管理本机。".into());
     }
-    commands::run(window, request).await
+    commands::run(window, request, reviewed).await
 }
 
 fn fallback() {
@@ -79,6 +90,26 @@ fn display(app: AppHandle) {
     });
 }
 
+pub(super) fn request_exit() -> bool {
+    if FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    let listener = {
+        let mut signal = EXIT_SIGNAL.lock().unwrap();
+        match &*signal {
+            ExitSignal::Ready(channel) => Some(channel.clone()),
+            _ => {
+                *signal = ExitSignal::Pending;
+                None
+            }
+        }
+    };
+    if let Some(channel) = listener {
+        let _ = channel.send(());
+    }
+    open()
+}
+
 pub(super) fn open() -> bool {
     if FAILED.load(Ordering::Acquire) {
         return false;
@@ -114,7 +145,10 @@ pub(super) fn open() -> bool {
                 RunEvent::WindowEvent {
                     event: WindowEvent::Destroyed,
                     ..
-                } => tickets::cancel(),
+                } => {
+                    *EXIT_SIGNAL.lock().unwrap() = ExitSignal::Idle;
+                    tickets::cancel()
+                }
                 RunEvent::ExitRequested {
                     code: None, api, ..
                 } => api.prevent_exit(),

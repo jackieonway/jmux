@@ -22,6 +22,10 @@ pub(super) enum Request {
     Startup,
     Export,
     OpenDesktop,
+    WatchExit {
+        channel: tauri::ipc::JavaScriptChannelId,
+    },
+    ExitList,
     Exit,
     Window {
         action: WindowAction,
@@ -173,8 +177,7 @@ fn service() -> Result<Arc<AppState>, String> {
 }
 fn submit(changes: settings::Updates) -> Result<Value, String> {
     settings::validate_save(&changes)?;
-    post(settings::restart);
-    Ok(json!("已保存，正在请求重启。"))
+    Ok(Value::Null)
 }
 fn sync_command(request: Request) -> Result<Value, String> {
     use Request::*;
@@ -199,7 +202,13 @@ fn sync_command(request: Request) -> Result<Value, String> {
                 .map(Value::String)
                 .map_err(|_| "无法保存诊断报告。".into())
         }
-        Exit => post(exit),
+        ExitList => {
+            return Ok(json!(match state() {
+                Some(s) => s.terminals.exit_list()?,
+                None => Vec::new(),
+            }))
+        }
+        Exit => {}
         Origin { origin, rp, port } => {
             let url = reqwest::Url::parse(&origin).map_err(|_| "手机入口必须为 HTTPS 地址。")?;
             if url.scheme() != "https"
@@ -275,7 +284,6 @@ fn sync_command(request: Request) -> Result<Value, String> {
             token,
         } => {
             tunnel::save_config(enabled, values, token)?;
-            post(settings::restart);
         }
         _ => return Err("无效管理操作。".into()),
     }
@@ -290,9 +298,53 @@ async fn browse(params: HashMap<String, String>) -> Result<Value, String> {
         .map_err(|e| e.message)
 }
 
-pub(super) async fn run(window: WebviewWindow, request: Request) -> Result<Value, String> {
+fn dispatch(request: Request, reviewed: Option<Vec<String>>) -> Result<Value, String> {
+    use Request::*;
+    let restart = matches!(
+        request,
+        Origin { .. } | Permission { .. } | Remote { .. } | Roots { .. } | Tunnel { .. }
+    );
+    if !restart && !matches!(request, Exit) {
+        return sync_command(request);
+    }
+    if let Some(service) = state() {
+        let expected = reviewed.ok_or("请先核对退出清单。")?;
+        service
+            .terminals
+            .finish_reviewed(&expected, || sync_command(request).map(|_| ()))?;
+    } else {
+        // 首次设置尚未启动服务，不存在终端。
+        if !matches!(request, Origin { .. } | Exit) {
+            return Err("本机服务尚未启动。".into());
+        }
+        sync_command(request)?;
+    }
+    if restart {
+        post(settings::restart_reviewed)
+    } else {
+        post(finish)
+    }
+    Ok(Value::Null)
+}
+
+pub(super) async fn run(
+    window: WebviewWindow,
+    request: Request,
+    reviewed: Option<Vec<String>>,
+) -> Result<Value, String> {
     use Request::*;
     match request {
+        WatchExit { channel } => {
+            let listener = channel.channel_on(window.as_ref().clone());
+            let old = std::mem::replace(
+                &mut *EXIT_SIGNAL.lock().unwrap(),
+                ExitSignal::Ready(listener.clone()),
+            );
+            if matches!(old, ExitSignal::Pending) {
+                listener.send(()).map_err(|_| "无法显示退出确认。")?;
+            }
+            return Ok(Value::Null);
+        }
         Window { action } => {
             use WindowAction::*;
             match action {
@@ -367,7 +419,7 @@ pub(super) async fn run(window: WebviewWindow, request: Request) -> Result<Value
         }
         _ => {}
     }
-    tokio::task::spawn_blocking(move || sync_command(request))
+    tokio::task::spawn_blocking(move || dispatch(request, reviewed))
         .await
         .map_err(|_| "管理操作失败。")?
 }

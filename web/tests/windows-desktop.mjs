@@ -71,18 +71,31 @@ try {
       },
     };
     window.calls = [];
+    window.terminals = ["codex · WinCheck · 1234", "claude · 工作区 · 5678"];
     window.__TAURI_INTERNALS__ = {
-      invoke: async (name, { request: r }) => {
+      transformCallback: () => 1,
+      invoke: async (name, { request: r, reviewed }) => {
         if (name !== "desktop") throw Error(name);
         window.calls.push(r);
         switch (r.op) {
           case "status":
             return structuredClone(data);
+          case "watchExit":
+            window.trayExit = r.channel.onmessage;
+            return;
+          case "exitList":
+            return [...window.terminals];
+          case "exit":
+            if (JSON.stringify(reviewed) !== JSON.stringify(window.terminals))
+              throw "终端清单已变化，请取消后重新核对。";
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            return;
           case "check":
             return;
           case "projects":
             return { roots: [], remote: [] };
           case "permission":
+            if (!reviewed || reviewed.length !== 2) throw "未核对重启终端";
             data.flags[r.index] = r.value;
             return;
           case "pause":
@@ -176,13 +189,51 @@ try {
   await page.getByText("Xiaomi 15").waitFor({ state: "detached" });
   await click("访问权限");
   await page.getByRole("switch", { name: "任务写入" }).click();
-  await click("确认");
+  await see("将结束 2 个专用终端");
+  await click("确认并重启");
   await page.getByRole("switch", { name: "任务写入", checked: true }).waitFor();
   await click("网络接入");
   await click("待检查");
   await see("已通过");
   await click("概览");
   await see("手机访问正常");
+  await click("偏好设置");
+  await click("退出 JMux");
+  await see("codex · WinCheck · 1234");
+  await see("claude · 工作区 · 5678");
+  await snap("exit-review");
+  await page.keyboard.press("Escape");
+  assert.equal(
+    await page.evaluate(
+      () => window.calls.filter((r) => r.op === "exit").length,
+    ),
+    0,
+  );
+  await page.evaluate(() => {
+    window.trayExit();
+  });
+  await see("将结束 2 个专用终端");
+  await page.evaluate(() => {
+    window.trayExit();
+    window.terminals.pop();
+  });
+  await click("确认退出");
+  await see("终端清单已变化");
+  assert.equal(await page.getByRole("dialog").count(), 1);
+  await click("取消");
+  await click("退出 JMux");
+  await see("将结束 1 个专用终端");
+  await btn("确认退出").evaluate((button) => {
+    button.click();
+    button.click();
+  });
+  await page.getByRole("dialog").waitFor({ state: "detached" });
+  assert.equal(
+    await page.evaluate(
+      () => window.calls.filter((r) => r.op === "exit").length,
+    ),
+    2,
+  );
   for (const [width, height] of [
     [1090, 758],
     [900, 640],
@@ -213,6 +264,34 @@ try {
       );
     }
   }
+  await page.setViewportSize({ width: 660, height: 480 });
+  await page.evaluate(() => {
+    window.terminals = Array.from(
+      { length: 16 },
+      (_, i) =>
+        "codex · " + "项目".repeat(32) + " · " + String(i).padStart(36, "0"),
+    );
+  });
+  await page.getByRole("switch", { name: "关闭时收起到托盘" }).click();
+  await click("关闭");
+  await see("将结束 16 个专用终端");
+  const list = page.locator("dialog ul");
+  assert.equal(await list.locator("li").count(), 16);
+  assert(
+    await list.evaluate(
+      (el) =>
+        el.scrollHeight > el.clientHeight && el.scrollWidth === el.clientWidth,
+    ),
+  );
+  await list.locator("li").last().scrollIntoViewIfNeeded();
+  assert(
+    await btn("确认退出").evaluate(
+      (el) => el.getBoundingClientRect().bottom <= innerHeight,
+    ),
+  );
+  await snap("exit-long");
+  await click("取消");
+  await page.getByRole("dialog").waitFor({ state: "detached" });
   assert.deepEqual(errors, []);
   console.log("桌面独立入口、六页交互、目录身份、确认及三种窗口尺寸通过");
 } finally {

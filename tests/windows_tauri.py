@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -142,6 +143,9 @@ def verify(binary,tmp,configured):
         if not configured:
             screen.find("首次配置")
             screen.find("保存并启动")
+            invoke(h,102)
+            screen.click("确认退出")
+            assert proc.wait(12)==0
             assert not (Path(tmp)/"JMux/data/jmux.env").exists()
             print("首次向导通过",flush=True)
             return
@@ -175,7 +179,9 @@ def verify(binary,tmp,configured):
         screen.cycle()
         screen.click("偏好设置")
         screen.click("退出 JMux")
-        screen.click("确认")
+        screen.find("没有正在运行的专用终端。")
+        assert not windows(proc.pid,"#32770")
+        screen.click("确认退出")
         assert proc.wait(12)==0
         print("重复启动唤回、配对取消、暂停恢复和确认退出通过",flush=True)
     finally:
@@ -190,7 +196,62 @@ def verify(binary,tmp,configured):
                 proc.wait(5)
         time.sleep(2)
 
+def verify_exit(test_exe, tmp):
+    env = env_for(tmp)
+    env.update(WINDIR=os.environ["SystemRoot"], JMUX_TEST_EXIT="1", JMUX_TEST_NODE=shutil.which("node.exe"),
+               PUBLIC_ORIGIN="https://jmux.test", RP_ID="jmux.test",
+               JMUX_WORKSPACE_MODE="account",COMPUTERNAME="Test-PC")
+    proc = start(test_exe, env, "--ignored", "--exact",
+                 "windows_sessions::tests::exit_window_fixture", "--test-threads=1")
+    screen = Screen(proc)
+    try:
+        screen.find("本机服务运行中")
+        terminal_id = (Path(tmp) / "terminal.id").read_text()
+        screen.click("偏好设置")
+        screen.click("首次配置")
+        screen.click("保存并启动")
+        screen.find("codex · WinCheck · " + terminal_id)
+        screen.find("确认并重启")
+        screen.click("取消")
+        assert not (Path(tmp) / "JMux/data/jmux.env").exists()
+        screen.click("退出 JMux")
+        screen.find("将结束 1 个专用终端")
+        assert not windows(proc.pid, "#32770")
+        screen.find("codex · WinCheck · " + terminal_id)
+        screen.snap("exit-review")
+        screen.click("取消")
+        for marker in ["cancel", "rename"]:
+            if marker == "rename":
+                h = windows(proc.pid)[0]
+                invoke(h, 102)
+                screen.find("将结束 1 个专用终端")
+                invoke(h, 102)
+                assert not windows(proc.pid, "#32770")
+            (Path(tmp) / marker).touch()
+            wait(lambda: (Path(tmp) / (marker+".ok")).is_file())
+        screen.click("确认退出")
+        screen.find("终端清单已变化，请取消后重新核对。")
+        assert proc.poll() is None and not windows(proc.pid, "#32770")
+        screen.click("取消")
+        screen.click("退出 JMux")
+        screen.find("将结束 1 个专用终端")
+        screen.find("codex · Renamed · " + terminal_id)
+        screen.click("确认退出")
+        assert proc.wait(15) == 0
+        print("真实 ConPTY 取消后回显、重复托盘请求、改名拒绝与单次确认退出通过",flush=True)
+    finally:
+        screen.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(8)
+        time.sleep(2)
+
+
 if __name__=="__main__":
     for configured in [False,True]:
         with profile("jmux-tauri-") as tmp:
             verify(str(Path(sys.argv[1]).resolve()),tmp,configured)
+
+    if len(sys.argv)>2:
+        with profile("jmux-tauri-exit-") as tmp:
+            verify_exit(str(Path(sys.argv[2]).resolve()),tmp)

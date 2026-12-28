@@ -331,6 +331,11 @@ pub(super) fn save(hwnd: HWND) {
     apply(hwnd, SAVE, values);
 }
 
+pub(super) fn restart_reviewed(h: HWND) {
+    RESTART.store(true, Ordering::Release);
+    finish(h);
+}
+
 pub(super) fn restart(h: HWND) {
     RESTART.store(true, Ordering::Release);
     exit(h);

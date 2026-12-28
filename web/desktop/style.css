@@ -1034,3 +1034,23 @@ section .row,
   color: var(--accent);
   font-size: 13px;
 }
+
+.exit-list {
+  margin-top: 18px;
+}
+.exit-list ul {
+  margin-top: 8px;
+  max-height: min(35vh, 260px);
+  overflow: auto;
+  padding: 0 14px;
+  background: var(--light);
+  border-radius: 10px;
+}
+.exit-list li {
+  padding: 10px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.exit-list li + li {
+  border-top: 1px solid var(--line);
+}

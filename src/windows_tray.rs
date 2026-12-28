@@ -507,6 +507,10 @@ fn exit(hwnd: HWND) {
             return;
         }
     }
+    finish(hwnd);
+}
+fn finish(hwnd: HWND) {
+    // 只在窗口线程执行，终端清单已经核对，避免再次弹出原生确认框。
     unsafe {
         DestroyWindow(hwnd);
     }
@@ -583,7 +587,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 settings::origin_changed(hwnd)
             }
             OPEN => show(hwnd),
-            EXIT => exit(hwnd),
+            EXIT => {
+                if host().native || !desktop::request_exit() {
+                    exit(hwnd)
+                }
+            }
             STARTUP => {
                 if let Err(e) = autostart::toggle() {
                     MessageBoxW(

@@ -61,8 +61,13 @@ def free_port():
         return str(sock.getsockname()[1])
 
 def start(binary,env,*args):
+    # Windows Terminal 接管后再隐藏 GetConsoleWindow 已经太晚。
+    # 创建时就隐藏独立控制台，保留 ConPTY 所需的原生标准句柄。
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
     return subprocess.Popen([binary,*args],env=env,cwd=env["TEMP"],
-                            creationflags=subprocess.CREATE_NEW_CONSOLE)
+                            creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=info)
 
 def capture(h,name):
     # PrintWindow 只绘制当前测试进程的合成窗口，不采集桌面或其他应用。

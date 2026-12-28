@@ -33,6 +33,7 @@ import "./style.css";
 import { Workspace } from "./workspace";
 import {
   command,
+  watchExit,
   type Device,
   type Snapshot,
   type Request,
@@ -65,7 +66,25 @@ const permissions = [
   ["全局只读", "开启后优先于所有写入权限。"],
   ["自动打开共享桌面", "登录自启时也打开 Codex 共享桌面。"],
 ];
-type Popup = { title: string; body: ReactNode; request?: Request };
+type Popup = {
+  title: string;
+  body: ReactNode;
+  request?: Request;
+  reviewed?: string[];
+};
+const exitPopup = (): Popup => ({
+  title: "退出 JMux",
+  body: "手机连接将断开。请先保存工作，结束的专用终端无法恢复。",
+  request: { op: "exit" },
+});
+function needsReview(request?: Request) {
+  return (
+    !!request &&
+    ["exit", "origin", "permission", "remote", "roots", "tunnel"].includes(
+      request.op,
+    )
+  );
+}
 function Dialog({
   title,
   children,
@@ -80,7 +99,14 @@ function Dialog({
     ref.current?.showModal();
   }, []);
   return (
-    <dialog aria-label={title} ref={ref} onCancel={close}>
+    <dialog
+      aria-label={title}
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+    >
       <section>
         <div className="flex items-center justify-between mb-4">
           <h2>{title}</h2>
@@ -321,6 +347,9 @@ function App() {
     const timer = setInterval(() => {
       if (!document.hidden) void reload();
     }, 5000);
+    void watchExit(() => show((current) => current ?? exitPopup())).catch((e) =>
+      fail(String(e)),
+    );
     return () => clearInterval(timer);
   }, [reload]);
   useEffect(() => {
@@ -346,21 +375,46 @@ function App() {
       fail("");
     }
   };
-  const exit = () =>
-    confirm("退出 JMux", "将断开手机连接并结束专用终端。请先保存工作。", {
-      op: "exit",
-    });
+  const exit = () => {
+    fail("");
+    show((current) => current ?? exitPopup());
+  };
+  const review = needsReview(popup?.request);
+  useEffect(() => {
+    const request = popup?.request;
+    if (!needsReview(request)) return;
+    let active = true;
+    command<string[]>({ op: "exitList" })
+      .then((reviewed) => {
+        if (active)
+          show((current) =>
+            current?.request === request && current
+              ? { ...current, reviewed }
+              : current,
+          );
+      })
+      .catch((e) => {
+        if (active) fail(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [popup?.request]);
   useEffect(() => {
     if (status !== "已通过") return;
     const expire = setTimeout(() => check("待检查"), 60000);
     return () => clearTimeout(expire);
   }, [status]);
+  const pending = useRef(false);
   async function perform(request: Request) {
-    if (busy) return;
+    if (pending.current) return;
+    const reviewed = popup?.request === request ? popup.reviewed : undefined;
+    if (data?.ready && needsReview(request) && !reviewed) return;
+    pending.current = true;
     lock(true);
     fail("");
     try {
-      const result = await command<string>(request);
+      const result = await command<string>(request, reviewed);
       if (request.op === "check") check("已通过");
       if (request.op === "pause") check("待检查");
       show(undefined);
@@ -371,6 +425,7 @@ function App() {
       if (request.op === "check") check("检查失败");
       fail(String(e));
     } finally {
+      pending.current = false;
       lock(false);
     }
   }
@@ -832,6 +887,25 @@ function App() {
         {(popup || editing) && (
           <Dialog title={popup?.title ?? "编辑入口"} close={close}>
             {popup?.body ?? form}
+            {review && !popup?.reviewed && !error && (
+              <p role="status">正在核对终端…</p>
+            )}
+            {review &&
+              popup?.reviewed &&
+              (popup.reviewed.length ? (
+                <div className="exit-list">
+                  <b>{`将结束 ${popup.reviewed.length} 个专用终端`}</b>
+                  <ul>
+                    {popup.reviewed.map((item) => (
+                      <li key={item}>
+                        <bdi>{item}</bdi>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="mt-3">没有正在运行的专用终端。</p>
+              ))}
             {error && <p role="alert">{error}</p>}
             {popup?.request && (
               <div className="actions">
@@ -839,7 +913,7 @@ function App() {
                   取消
                 </button>
                 <button
-                  disabled={busy}
+                  disabled={busy || (review && !popup.reviewed)}
                   className={
                     ["pause", "exit", "revoke"].includes(popup.request.op)
                       ? "destructive"
@@ -847,7 +921,11 @@ function App() {
                   }
                   onClick={() => perform(popup.request!)}
                 >
-                  确认
+                  {popup.request.op === "exit"
+                    ? "确认退出"
+                    : review
+                      ? "确认并重启"
+                      : "确认"}
                 </button>
               </div>
             )}

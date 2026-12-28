@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Device = { id: string; name: string; added: string };
 export type Session = { title: string; provider: string; cwd: string };
@@ -63,8 +63,10 @@ export type Request =
         | "export"
         | "startup"
         | "openDesktop"
+        | "exitList"
         | "exit";
     }
+  | { op: "watchExit"; channel: Channel<void> }
   | { op: "window"; action: "minimize" | "maximize" | "close" | "drag" }
   | { op: "pause"; paused: boolean }
   | { op: "revoke"; id: string }
@@ -74,6 +76,13 @@ export type Request =
   | { op: "origin"; origin: string; rp: string; port: number }
   | { op: "permission"; index: number; value: boolean }
   | { op: "tunnel"; enabled: boolean; values: string[]; token: string };
-export function command<T = void>(request: Request): Promise<T> {
-  return invoke<T>("desktop", { request });
+export function command<T = void>(
+  request: Request,
+  reviewed?: string[],
+): Promise<T> {
+  return invoke<T>("desktop", { request, reviewed });
+}
+
+export function watchExit(onExit: () => void) {
+  return command({ op: "watchExit", channel: new Channel<void>(onExit) });
 }

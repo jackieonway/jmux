@@ -171,38 +171,82 @@ fn failed() -> AppError {
 }
 
 impl Sessions {
-    // 暂停新建，已有连接保持可用。创建中的进程须先完成或失败，再列出确认清单。
-    pub fn confirm_exit(&self, confirm: impl FnOnce(&[String]) -> bool) -> bool {
-        let list = {
-            let entries = self.0.lock().unwrap();
-            if entries.values().any(Option::is_none) {
-                eprintln!("有终端正在启动，请稍后再次按 Ctrl+C。");
-                return false;
-            }
+    // 快照和冻结新建都在 reserve_id 的同一把锁下完成。不能把启动中的名额当成空清单。
+    fn exit_snapshot(&self, freeze: bool) -> Result<Vec<String>, String> {
+        let entries = self.0.lock().unwrap();
+        if self.1.load(Ordering::Acquire) {
+            return Err("正在处理退出，请勿重复操作。".into());
+        }
+        if entries.values().any(Option::is_none) {
+            return Err("有终端正在启动，请稍后重试。".into());
+        }
+        let mut list: Vec<_> = entries
+            .values()
+            .flatten()
+            .map(|term| {
+                let meta = term.info.lock().unwrap();
+                format!(
+                    "{} · {} · {}",
+                    meta["provider"].as_str().unwrap_or(""),
+                    meta["title"].as_str().unwrap_or(""),
+                    meta["id"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        list.sort_unstable();
+        if freeze {
             self.1.store(true, Ordering::Release);
-            entries
-                .values()
-                .flatten()
-                .map(|term| {
-                    let meta = term.info.lock().unwrap();
-                    format!(
-                        "{} · {} · {}",
-                        meta["provider"].as_str().unwrap_or(""),
-                        meta["title"].as_str().unwrap_or(""),
-                        meta["id"].as_str().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        if !list.is_empty() && !confirm(&list) {
+        }
+        Ok(list)
+    }
+
+    pub fn exit_list(&self) -> Result<Vec<String>, String> {
+        self.exit_snapshot(false)
+    }
+
+    fn stop_when(&self, check: impl FnOnce(&[String]) -> Result<(), String>) -> Result<(), String> {
+        let list = self.exit_snapshot(true)?;
+        if let Err(e) = check(&list) {
             self.1.store(false, Ordering::Release);
-            return false;
+            return Err(e);
         }
         for term in self.0.lock().unwrap().values().flatten() {
             term.stop();
         }
-        true
+        Ok(())
     }
+
+    pub fn finish_reviewed(
+        &self,
+        expected: &[String],
+        apply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.stop_when(|current| {
+            if current != expected {
+                return Err("终端清单已变化，请取消后重新核对。".into());
+            }
+            apply()
+        })
+    }
+
+    pub fn confirm_exit(&self, confirm: impl FnOnce(&[String]) -> bool) -> bool {
+        match self.stop_when(|titles| {
+            if titles.is_empty() || confirm(titles) {
+                Ok(())
+            } else {
+                Err(String::new())
+            }
+        }) {
+            Ok(()) => true,
+            Err(message) => {
+                if !message.is_empty() {
+                    eprintln!("{message}");
+                }
+                false
+            }
+        }
+    }
+
     pub fn empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
@@ -427,6 +471,32 @@ mod tests {
         assert!(sessions.reserve(7).is_ok());
     }
     #[test]
+    fn reviewed_exit_rejects_pending_stale_and_repeated_requests() {
+        let sessions = Sessions::default();
+        let pending = sessions.reserve(1).unwrap();
+        assert!(sessions.exit_list().is_err());
+        assert!(sessions.finish_reviewed(&[], || panic!("pending")).is_err());
+        drop(pending);
+        assert!(sessions
+            .finish_reviewed(&["gone".into()], || panic!("stale"))
+            .is_err());
+        assert!(sessions
+            .finish_reviewed(&[], || Err("save failed".into()))
+            .is_err());
+        assert!(sessions.reserve(1).is_ok());
+        sessions
+            .finish_reviewed(&[], || {
+                assert!(sessions.reserve(1).is_err());
+                assert!(sessions
+                    .finish_reviewed(&[], || panic!("reentrant"))
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(sessions.finish_reviewed(&[], || panic!("repeat")).is_err());
+    }
+
+    #[test]
     fn bounded_replay() {
         let mut ring = Replay::default();
         for _ in 0..30000 {
@@ -443,6 +513,88 @@ mod tests {
             .ends_with("中\x1b[0m文\n"));
         ring.append(b"next");
         assert_eq!(ring.read(&mut pos).unwrap(), b"next");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "tests/windows_tauri.py 在独立控制台驱动真实管理窗口"]
+    async fn exit_window_fixture() {
+        use crate::{windows_data, windows_tray as tray};
+        use std::{env, fs, time::Duration};
+        assert_eq!(env::var("JMUX_TEST_EXIT").as_deref(), Ok("1"));
+        let root = env::temp_dir();
+        assert_eq!(root, env::current_dir().unwrap());
+        let cwd = root.join("sample");
+        fs::create_dir(&cwd).unwrap();
+        windows_data::prepare(true).unwrap();
+        tray::capture_environment();
+        let _lock = tray::claim(true, &[]).unwrap().unwrap();
+        let (app, _) = crate::tests::test_state();
+        let user = app.db.ensure_owner_user().id;
+        let dir = windows::page(&cwd, "", 0, false, "").unwrap();
+        let launch = Launch {
+            user,
+            name: "WinCheck".into(),
+            cli: "codex".into(),
+            root: cwd.clone(),
+            cwd: cwd.to_str().unwrap().into(),
+            directory_id: dir["directoryId"].as_str().unwrap().into(),
+            prompt: String::new(),
+            permission: "restricted".into(),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let node = provider_cli::Program {
+            exe: env::var_os("JMUX_TEST_NODE").unwrap().into(),
+            script: None,
+        };
+        let script="process.stdin.setRawMode(true);process.stdin.on('data',b=>process.stdout.write('REPLY-'+b));process.stdout.write('READY')";
+        let info = app
+            .terminals
+            .start(
+                app.terminals.reserve(user).unwrap(),
+                launch,
+                node,
+                vec!["-e".into(), script.into()],
+                None,
+            )
+            .unwrap();
+        let mut conn = app
+            .terminals
+            .connect(user, info["id"].as_str().unwrap())
+            .unwrap();
+        async fn expect(c: &mut Connection, text: &str) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut data = Vec::new();
+                while !String::from_utf8_lossy(&data).contains(text) {
+                    data.extend(c.read().await.unwrap());
+                }
+            })
+            .await
+            .unwrap();
+        }
+        expect(&mut conn, "READY").await;
+        fs::write(root.join("terminal.id"), info["id"].as_str().unwrap()).unwrap();
+        tray::ready(&app, "127.0.0.1:3001");
+        tokio::time::timeout(Duration::from_secs(90), async {
+            for marker in ["cancel", "rename"] {
+                while !root.join(marker).exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                if marker == "rename" {
+                    assert!(conn.rename("Renamed"))
+                }
+                assert!(conn.send(json!({"type":"input","data":marker}), Arc::new(|| true)));
+                expect(&mut conn, &format!("REPLY-{marker}")).await;
+                fs::write(root.join(format!("{marker}.ok")), b"ok").unwrap();
+            }
+            assert!(tray::wait_for_exit().await);
+            while !app.terminals.empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(conn.read().await.is_none());
     }
 
     #[tokio::test]
@@ -513,7 +665,14 @@ mod tests {
         }));
         let mut first = sessions.connect(1, &ids[0]).unwrap();
         assert!(sessions.connect(1, &ids[0]).is_none());
+        let before = sessions.exit_list().unwrap();
         assert!(first.rename("甲"));
+        assert!(sessions
+            .finish_reviewed(&before, || panic!("renamed"))
+            .is_err());
+        assert!(sessions
+            .finish_reviewed(&[], || panic!("not empty"))
+            .is_err());
         assert!(sessions.list(1).iter().any(|v| v["title"] == "甲"));
         let output = until(&mut first, "PID-").await;
         assert!(output.contains("中文"));
@@ -555,7 +714,9 @@ mod tests {
         assert_eq!(sessions.list(1).len(), 15);
         assert!(Sessions::default().list(1).is_empty());
         assert!(sessions.connect(1, &ids[1]).is_some());
-        assert!(sessions.confirm_exit(|list| list.len() >= 15));
+        let confirmed = sessions.exit_list().unwrap();
+        assert!(confirmed.len() >= 15);
+        sessions.finish_reviewed(&confirmed, || Ok(())).unwrap();
         assert!(sessions.reserve(1).is_err());
         tokio::time::timeout(Duration::from_secs(10), async {
             while !sessions.0.lock().unwrap().is_empty() {
