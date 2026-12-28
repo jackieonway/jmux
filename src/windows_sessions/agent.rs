@@ -125,7 +125,7 @@ fn allowed(value: &Value, id: &str) -> bool {
 async fn relay(pipe: &mut NamedPipeServer, sessions: &Sessions, ticket: &Ticket) -> io::Result<()> {
     let mut terminal = sessions
         .connect(ticket.owner, &ticket.session)
-        .ok_or(io::ErrorKind::NotConnected)?;
+        .map_err(|_| io::ErrorKind::NotConnected)?;
     pipe.write_u8(1).await?;
     let (mut input, mut output) = tokio::io::split(pipe);
     // read_exact 不可取消。把接收中的半帧保留到完整解析，输出不会打断它。

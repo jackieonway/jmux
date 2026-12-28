@@ -521,13 +521,14 @@ async fn dedicated_loop(
     }
     #[cfg(windows)]
     let connection = state.terminals.connect(session.user.id, id);
-    let Some(mut pipe) = connection else {
-        let _ = sender
-            .send(text_frame(
-                &json!({"type":"error","code":"SESSION_BUSY_OR_GONE"}),
-            ))
-            .await;
-        return;
+    let mut pipe = match connection {
+        Ok(pipe) => pipe,
+        Err(code) => {
+            let _ = sender
+                .send(text_frame(&json!({"type":"error","code":code})))
+                .await;
+            return;
+        }
     };
     if sender
         .send(text_frame(&json!({"type":"ready","sessionId":id})))
@@ -577,7 +578,13 @@ async fn dedicated_loop(
                 #[cfg(windows)]
                 {pipe.read().await}
             }=>{
-                let Some(bytes)=data else{break};
+                let Some(bytes)=data else{
+                    #[cfg(windows)]
+                    if session_active(&state, &token, sender).await {
+                        let _ = sender.send(text_frame(&json!({"type":"error","code":"SESSION_EXITED"}))).await;
+                    }
+                    break;
+                };
                 if sender.send(Message::Binary(bytes.into())).await.is_err(){break;}
             }
             frame=receiver.next()=>{

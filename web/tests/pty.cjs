@@ -96,7 +96,7 @@ open('done','w').close()
       await rival.goto(page.url());
       await btn(rival, "打开终端").click();
       await btn(rival, "连接").click();
-      await rival.getByText(/已断开或占用/).waitFor();
+      await rival.getByText(/终端正被其他页面占用/).waitFor();
       assert.equal(await rival.locator(".keys").count(), 0);
       await btn(page, "断开").click();
       await page.locator(".xterm").waitFor({ state: "detached" });

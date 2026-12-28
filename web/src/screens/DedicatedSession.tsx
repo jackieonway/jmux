@@ -3,7 +3,7 @@ import { ClaudeQuestion, readClaudeQuestion, answerQuestion, type QuestionScreen
 import { Suggestions } from "../features/Suggestions";
 import { KeyboardAssist } from "../features/KeyboardAssist";
 import { useEffect, useRef, useState } from "react";
-import { TerminalPane, loadTerminal } from "../features/Terminal";
+import { TerminalPane, loadTerminal, terminalProblem, problemText, type TerminalProblem } from "../features/Terminal";
 import { useClaudeModels, waitForGoal } from "../features/ClaudeTools";
 import { Icon } from "../design/kit";
 import { GoalBar, type Goal } from "../features/GoalBar";
@@ -57,6 +57,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
   const ctl=useRef(new AbortController());
   useEffect(()=>{const c=new AbortController();ctl.current=c;return ()=>c.abort();},[id]);
   const [disconnected, setDisconnected] = useState(false);
+  const [problem, setProblem] = useState<TerminalProblem>();
   const [rawPrompt, setRawPrompt] = useState(false);
   const [promptText, setPromptText] = useState("");
   const [connected, setConnected] = useState(false);
@@ -139,6 +140,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
   useEffect(() => {
     if (screen !== "chat" || !server.capabilities.claudeChat || !server.capabilities.terminalWrite || !emulator.current) return;
     setDisconnected(false);
+    setProblem(undefined);
     let cancelled = false;
     let ws: WebSocket | undefined;
     let term: InstanceType<Awaited<ReturnType<typeof loadTerminal>>> | undefined;
@@ -175,6 +177,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       timer = window.setTimeout(() => active.close(), 12000);
       active.onopen = () => active.send(JSON.stringify({ type: "init", mode: "dedicated", purpose: "claude", shellProtocolVersion: 2, bootId: server.bootId, assetRevision: server.assetRevision, sessionId: id }));
       active.onmessage = event => {
+        if (cancelled || socket.current !== active) return;
         if (event.data instanceof ArrayBuffer) {
           setInputReady(false); inputReadyRef.current = false;
           painting.current = true;
@@ -209,8 +212,14 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
         }
         try {
           const data = JSON.parse(event.data);
-          if (data.type === "error" && data.code === "TRANSCRIPT_UNAVAILABLE") {
-            setError(t("转录绑定已失效，请切换到原终端。","Transcript changed. Open the original terminal."));
+          const failure = data.type === "error" ? terminalProblem(data.code) : undefined;
+          if (failure || (data.type === "error" && data.code === "TRANSCRIPT_UNAVAILABLE")) {
+            if (failure) setProblem(failure);
+            else setError(t("转录绑定已失效，请切换到原终端。","Transcript changed. Open the original terminal."));
+            window.clearTimeout(timer);
+            ++frame;
+            cancelled = true;
+            setPromptOpen(false);
             active.onclose = null;
             active.close();
             setConnected(false); setInputReady(false); inputReadyRef.current=false;
@@ -448,7 +457,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
   const choosing = promptOpen && (!!question || choices.length > 0) && !rawPrompt;
   const binaryApproval = choices.length === 2 && choices[0].label === "Yes" && choices[1].label === "No" && /Do you want to proceed\?/i.test(promptText);
   const status = !server.capabilities.terminalWrite ? t("只读", "Read only")
-    : disconnected ? t("已断开", "Offline") : !connected ? t("连接中", "Connecting")
+    : disconnected || problem ? t("已断开", "Offline") : !connected ? t("连接中", "Connecting")
     : choosing ? t("等待确认", "Review") : uploading ? t("发送中", "Sending")
     : pending ? t("等待回执", "Pending") : !inputReady ? t("处理中", "Busy") : t("已同步 · 文本", "Live · Text");
   const header = <header className="top compact">
@@ -478,6 +487,10 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
     {!detail && !error && <p>{t("正在读取对话…", "Loading conversation…")}</p>}
     <KeyboardAssist t={t} />
     <footer>
+      {problem && <div role="alert" className="running">
+        {problemText(problem, t)}
+        {(problem === "busy" || problem === "unavailable") && <button type="button" onClick={() => setAttempt(n => n + 1)}>{t("重新连接", "Reconnect")}</button>}
+      </div>}
       {disconnected && <div className="running">{t("连接已断开，等待自动重连", "Disconnected, waiting to reconnect")}<button type="button" onClick={() => setAttempt(n => n + 1)}>{t("重新连接", "Reconnect")}</button></div>}
       {connected && !inputReady && <div className="running">
         <button type="button" aria-expanded={promptOpen} onClick={() => setPromptOpen(!promptOpen)}>{promptOpen ? t("收起提示", "Hide prompt") : t("查看并处理 Claude 提示", "Show Claude prompt")}</button>

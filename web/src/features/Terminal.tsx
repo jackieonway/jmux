@@ -4,6 +4,27 @@ import { useEffect, useState, useRef } from "react";
 import type { Mirror } from "../screens/Session";
 import type { Translate } from "../app/shell";
 import type { Server } from "../transport/read";
+export type TerminalProblem = "busy" | "gone" | "exited" | "unavailable";
+
+export function terminalProblem(code: unknown): TerminalProblem | undefined {
+  switch (code) {
+    case "SESSION_BUSY": return "busy";
+    case "SESSION_GONE": return "gone";
+    case "SESSION_EXITED": return "exited";
+    case "SESSION_BUSY_OR_GONE": // 旧版无法确定是占用还是进程退出。
+    case "SESSION_UNAVAILABLE": return "unavailable";
+  }
+}
+
+export function problemText(problem: TerminalProblem, t: Translate) {
+  switch (problem) {
+    case "busy": return t("终端正被其他页面占用，请先断开原连接。", "Terminal in use. Disconnect the other client first.");
+    case "gone": return t("终端已结束或不存在，请返回列表刷新。", "Terminal ended or unavailable. Refresh the list.");
+    case "exited": return t("终端进程已退出，请返回列表。", "Terminal process exited. Return to the list.");
+    case "unavailable": return t("连接失败，请在列表确认终端状态后重试。", "Connection failed. Check the terminal list and retry.");
+  }
+}
+
 interface Emulator {
   cols: number;
   rows: number;
@@ -65,7 +86,7 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
       | undefined
     >(undefined);
   const [attempt, start] = useState(mirror || autoConnect ? 1 : 0),
-    [status, set] = useState<"idle" | "connecting" | "ready" | "lost" | "unavailable">("idle"),
+    [status, set] = useState<"idle" | "connecting" | "ready" | "lost" | TerminalProblem>("idle"),
     [copied, notify] = useState<boolean>();
   const target = JSON.stringify(
     mirror?.source === "windows"
@@ -199,9 +220,10 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
           }
           try {
             const m = JSON.parse(e.data);
-            if (id && !ready && m.type === "error" && m.code === "SESSION_BUSY_OR_GONE") {
+            if (id && m.type === "error") {
+              const problem = terminalProblem(m.code);
               end();
-              set("unavailable");
+              if (problem) set(problem);
               return;
             }
             if (
@@ -278,7 +300,10 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
     switch (status) {
       case "ready": return t("已连接", "Connected");
       case "connecting": return t("连接中", "Connecting");
-      case "unavailable": return t("已断开或占用，请检查其他设备", "Disconnected or busy");
+      case "busy":
+      case "gone":
+      case "exited":
+      case "unavailable": return problemText(status, t);
       case "lost": return attempt && id
         ? t("已断开，请在列表检查终端是否仍在运行", "Disconnected. Check the terminal list.")
         : t("已断开", "Disconnected");
@@ -294,8 +319,8 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
         </small>
       )}
       <div role="status">
-        {allowed ? connectionLabel() : t("未启用终端控制", "Terminal control disabled")}
-        {allowed &&
+        <span>{allowed ? connectionLabel() : t("未启用终端控制", "Terminal control disabled")}</span>
+        {allowed && status !== "gone" && status !== "exited" &&
           (live || status === "connecting" ? (
             <button onClick={() => start(0)}>{t("断开", "Disconnect")}</button>
           ) : (

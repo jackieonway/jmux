@@ -37,6 +37,20 @@ await run(async ({browser,base}) => {
     await button(root).click();
     await button("项目 甲").click();
     await button("使用此目录").click();
+    if (cli === "claude") {
+      for (const [code, label] of [
+        ["CLI_NOT_FOUND", /主机未找到所选 CLI/],
+        ["PTY_START_FAILED", /终端启动失败/],
+        ["PTY_STARTUP_EXIT", /CLI 在启动时退出/],
+      ]) {
+        await page.route("**/api/providers/dedicated", r => r.fulfill({status:503,json:{code}}), {times:1});
+        await button("创建专用会话").click();
+        await button("确认创建").click();
+        await page.getByRole("alert").filter({hasText:label}).waitFor();
+        assert.equal(await page.getByLabel("名称").inputValue(), "test-claude");
+        assert.equal(await page.getByLabel("初始提示").inputValue(),"测试 & 引号");
+      }
+    }
     await page.getByLabel("权限").selectOption("full");
     await button("创建专用会话").click();
     await page.getByText(/工作区外/).waitFor();

@@ -228,7 +228,7 @@ async fn exercise() {
     let mut first = attach(&tx, &a, origin, &init).await.unwrap();
     wait_for(&mut first, "TTY-READY").await;
     let mut busy = attach(&tx, &b, origin, &init).await.unwrap();
-    wait_for(&mut busy, "SESSION_BUSY_OR_GONE").await;
+    wait_for(&mut busy, r#""SESSION_BUSY""#).await;
     send(&mut first, json!({"type":"probe"})).await;
     wait_for(&mut first, "alive").await;
     send(
@@ -283,7 +283,10 @@ async fn exercise() {
     while !state.terminals.list(user.id).is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await
     }
-    drop((first, second, busy));
+    wait_for(&mut second, "SESSION_EXITED").await;
+    let mut gone = attach(&tx, &renewed, origin, &init).await.unwrap();
+    wait_for(&mut gone, "SESSION_GONE").await;
+    drop((first, second, busy, gone));
     server.abort();
     let _ = server.await;
     drop((router, state));

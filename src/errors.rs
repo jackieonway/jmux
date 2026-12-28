@@ -6,6 +6,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
+/// 只有校验所有者和会话身份后才能报告占用。未授权和不存在返回相同结果。
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub enum TerminalAttachError {
+    #[serde(rename = "SESSION_BUSY")]
+    Busy,
+    #[serde(rename = "SESSION_GONE")]
+    Gone,
+    #[serde(rename = "SESSION_UNAVAILABLE")]
+    Unavailable,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppError {
     pub status: u16,

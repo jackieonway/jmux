@@ -188,7 +188,9 @@ export function NewSession({
           markStale(true);
           setLaunchError(t("目录已变化，请重新选择。","Folder changed. Select it again."));
         }
-        else if (reason.code === "CLI_NOT_FOUND" || reason.code === "PTY_START_FAILED") setLaunchError(t("启动失败，请检查主机控制台和所选 CLI。","Check the host console and CLI."));
+        else if (reason.code === "CLI_NOT_FOUND") setLaunchError(t("主机未找到所选 CLI，请检查安装路径。","Selected CLI not found. Check its installation path."));
+        else if (reason.code === "PTY_START_FAILED") setLaunchError(t("终端启动失败，请检查主机控制台和所选 CLI。","Terminal failed to start. Check the host console and CLI."));
+        else if (reason.code === "PTY_STARTUP_EXIT") setLaunchError(t("CLI 在启动时退出，请检查登录状态和网络连接。","CLI exited during startup. Check sign-in and network connectivity."));
         else if (reason.code !== "CLAUDE_STARTUP_EXIT") throw Error();
         locked.current=false;
         set(reason.code === "CLAUDE_STARTUP_EXIT" ? "exited" : "ready");

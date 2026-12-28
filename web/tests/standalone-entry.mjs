@@ -26,7 +26,14 @@ for (const platform of ["windows","linux","wsl"]) {
   const cwd = windows ? "D:\\工作区" : platform === "wsl" ? "/mnt/d/工作区" : "/home/demo/工作区";
   await run(async ({browser,base,state}) => {
     const frames = [];
-    let owner;
+    let owner, reject;
+    async function checkStatus(page, label) {
+      const bar = page.locator(".terminal-pane [role=status]");
+      const width = page.viewportSize().width;
+      assert(await bar.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (windows && process.env.JMUX_TERMINAL_CAPTURES)
+        await bar.screenshot({path:process.env.JMUX_TERMINAL_CAPTURES + "/" + label + "-" + width + ".png"});
+    }
     const inits = who => frames.filter(f => f.who === who && f.type === "init");
     async function viewer(who) {
       const page = await browser.newPage({locale:"zh-CN",viewport:{width:390,height:844}});
@@ -52,8 +59,8 @@ for (const platform of ["windows","linux","wsl"]) {
           assert.equal(frame.bootId,"demo");
           assert.equal(frame.assetRevision,state.revision);
           assert.equal(frame.shellProtocolVersion,2);
-          if (owner) {
-            ws.send(JSON.stringify({type:"error",code:"SESSION_BUSY_OR_GONE"}));
+          if (owner || reject) {
+            ws.send(JSON.stringify({type:"error",code:reject || "SESSION_BUSY"}));
             return;
           }
           owner = ws;
@@ -88,8 +95,12 @@ for (const platform of ["windows","linux","wsl"]) {
     const first = owner;
     const b = await viewer("b");
     await enter(b,codex.title);
-    await b.getByText(/已断开或占用/).waitFor();
+    await b.getByText(/终端正被其他页面占用/).waitFor();
     assert.equal(await b.locator(".keys,.xterm").count(),0);
+    for (const width of [320,393,390]) {
+      await b.setViewportSize({width,height:844});
+      await checkStatus(b,"busy");
+    }
     assert.equal(await b.evaluate(() => window.received),0);
     assert.equal(owner,first);
     assert.deepEqual(frames.filter(f=>f.who==="b").map(f=>f.type),["init"]);
@@ -105,6 +116,29 @@ for (const platform of ["windows","linux","wsl"]) {
     await connected(b);
     await btn(b,"返回").click();
     await card(b,codex.title).waitFor();
+    await until(() => !owner);
+    for (const [code, label, retry] of [
+      ["SESSION_BUSY_OR_GONE", /连接失败/, 1],
+      ["SESSION_UNAVAILABLE", /连接失败/, 1],
+      ["SESSION_GONE", /终端已结束或不存在/, 0],
+    ]) {
+      reject = code;
+      await enter(b,codex.title);
+      await b.getByText(label).waitFor();
+      await checkStatus(b,code);
+      assert.equal(await btn(b,"连接").count(), retry);
+      assert.equal(await b.locator(".keys,.xterm").count(),0);
+      await btn(b,"返回").click();
+      await card(b,codex.title).waitFor();
+    }
+    reject = undefined;
+    await enter(b,codex.title);
+    await connected(b);
+    owner.send(JSON.stringify({type:"error",code:"SESSION_EXITED"}));
+    await b.getByText(/终端进程已退出/).waitFor();
+    await checkStatus(b,"exited");
+    assert.equal(await btn(b,"连接").count(),0);
+    assert.equal(await b.locator(".keys,.xterm").count(),0);
     await until(() => !owner);
     await b.close();
     await a.reload();

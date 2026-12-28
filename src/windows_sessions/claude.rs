@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(skills["skills"][0]["name"], "demo");
         assert_eq!(skills["skills"][1]["name"], "global");
         let mut controller = state.terminals.connect(user.id, &a).unwrap();
-        assert!(state.terminals.connect(user.id, &a).is_none());
+        assert!(state.terminals.connect(user.id, &a).is_err());
         let mut screen = Vec::new();
         while !String::from_utf8_lossy(&screen).contains("shortcuts") {
             screen.extend(controller.read().await.unwrap());
@@ -505,7 +505,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         drop(controller);
-        assert!(state.terminals.connect(user.id, &a).is_some());
+        assert!(state.terminals.connect(user.id, &a).is_ok());
         assert_eq!(history()["total"], 102);
         assert_eq!(history()["messages"][99]["content"], "中文测试");
         let append = |mut row: Value| {
@@ -565,7 +565,7 @@ mod tests {
         fs::rename(&original, &old).unwrap();
         fs::copy(&old, &original).unwrap();
         assert!(state.terminals.history(user.id, &a, None).is_none());
-        assert!(state.terminals.connect(user.id, &a).is_some());
+        assert!(state.terminals.connect(user.id, &a).is_ok());
         assert_eq!(
             state.terminals.history(user.id, &b, None).unwrap()["total"],
             101

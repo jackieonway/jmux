@@ -108,7 +108,7 @@ async fn terminal_case(overlap: bool) {
         assert_eq!(a, b);
         assert_eq!(a["threadId"], id);
         let sid = a["id"].as_str().unwrap();
-        assert!(state.terminals.connect(other.id, sid).is_none());
+        assert!(state.terminals.connect(other.id, sid).is_err());
         let mut pipe = state.terminals.connect(owner.id, sid).unwrap();
         let mut output = Vec::new();
         tokio::time::timeout(Duration::from_secs(12), async {

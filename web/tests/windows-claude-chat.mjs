@@ -114,6 +114,13 @@ await run(async({browser,base,state})=>{
   assert.equal(await btn("文件").count(),0);
   assert(!state.requests.some(r=>r.endsWith("/files")));
   assert.deepEqual(state.writes,[basePath+"/goal"]);
+  active.send(JSON.stringify({type:"error",code:"SESSION_EXITED"}));
+  await p.getByText(/终端进程已退出/).waitFor();
+  const count = connections;
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  await p.waitForTimeout(1600);
+  assert.equal(connections, count);
+  assert.equal(await btn("重新连接").count(),0);
   console.log("模拟 Windows 中文、待确认草稿、重连、互斥、模型与强度回执、技能、提示变化、编号、单选、多选和目标通过");
 },(path,req,res,state)=>{
   if(path.endsWith("/capabilities"))return {platform:"windows",bootId:"test",assetRevision:state.revision,protocolVersion:2,

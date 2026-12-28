@@ -1,6 +1,10 @@
 //! Linux-only dedicated terminal. One independent broker owns a single PTY master for life.
 //! The HTTP service may restart; the broker never retargets a file descriptor or launches a shell.
-use crate::{config, errors::AppError, state::AppState};
+use crate::{
+    config,
+    errors::{AppError, TerminalAttachError},
+    state::AppState,
+};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::{
@@ -447,19 +451,37 @@ pub fn claude_image(
     }
 }
 
-pub async fn connect(state: &AppState, user: i64, id: &str) -> Option<tokio::net::UnixStream> {
+// Broker 只有在没有占用者时才回传会话的 v4 UUID。旧 broker 在占用时直接断开。
+const BUSY_REPLY: [u8; 16] = [0; 16];
+
+pub async fn connect(
+    state: &AppState,
+    user: i64,
+    id: &str,
+) -> Result<tokio::net::UnixStream, TerminalAttachError> {
     use tokio::io::AsyncReadExt;
-    let uuid = id.parse::<Uuid>().ok()?;
-    entry(state, user, uuid)?;
-    let mut pipe = tokio::net::UnixStream::connect(socket(uuid).ok()?)
+    use TerminalAttachError::*;
+    let uuid = id.parse::<Uuid>().map_err(|_| Gone)?;
+    entry(state, user, uuid).ok_or(Gone)?;
+    let path = socket(uuid).map_err(|_| Unavailable)?;
+    let mut pipe = tokio::net::UnixStream::connect(path)
         .await
-        .ok()?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Gone,
+            _ => Unavailable,
+        })?;
     let mut hello = [0u8; 16];
     tokio::time::timeout(Duration::from_secs(2), pipe.read_exact(&mut hello))
         .await
-        .ok()?
-        .ok()?;
-    (hello == *uuid.as_bytes()).then_some(pipe)
+        .map_err(|_| Unavailable)?
+        .map_err(|_| Unavailable)?;
+    if hello == BUSY_REPLY {
+        return Err(Busy);
+    }
+    if hello != *uuid.as_bytes() {
+        return Err(Unavailable);
+    }
+    Ok(pipe)
 }
 pub fn rename(state: &AppState, user: i64, id: &str, title: &str) -> bool {
     let Ok(uuid) = id.parse::<Uuid>() else {
@@ -744,10 +766,11 @@ pub fn broker(args: &[String]) -> io::Result<()> {
         }
         if fds[1].revents != 0 {
             let (mut stream, _) = listener.accept()?;
+            stream.set_write_timeout(Some(Duration::from_secs(1)))?;
             if client.is_some() {
+                let _ = stream.write_all(&BUSY_REPLY);
                 continue;
             }
-            stream.set_write_timeout(Some(Duration::from_secs(1)))?;
             if stream
                 .write_all(id.as_bytes())
                 .and_then(|_| stream.write_all(&replay))

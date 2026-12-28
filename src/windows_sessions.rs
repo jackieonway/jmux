@@ -1,6 +1,10 @@
 //! 进程内的 Windows 专用终端。预留和运行中共用一个按用户隔离的表。
 use crate::{
-    conpty, errors::AppError, provider_cli, routes::providers::TERMINAL_LIMIT, workspace::windows,
+    conpty,
+    errors::{AppError, TerminalAttachError},
+    provider_cli,
+    routes::providers::TERMINAL_LIMIT,
+    workspace::windows,
 };
 use serde_json::{json, Value};
 use std::{
@@ -300,20 +304,25 @@ impl Sessions {
             .collect()
     }
 
-    pub fn connect(&self, user: i64, id: &str) -> Option<Connection> {
+    pub fn connect(&self, user: i64, id: &str) -> Result<Connection, TerminalAttachError> {
+        use TerminalAttachError::*;
         let term = self
             .0
             .lock()
             .unwrap()
-            .get(&(user, id.parse().ok()?))?
-            .clone()?;
-        if term.codex.as_ref().is_some_and(|binding| !binding.valid())
-            || term.closed.load(Ordering::Acquire)
-            || term.attached.swap(true, Ordering::AcqRel)
+            .get(&(user, id.parse().map_err(|_| Gone)?))
+            .ok_or(Gone)?
+            .clone()
+            .ok_or(Unavailable)?;
+        if term.closed.load(Ordering::Acquire)
+            || term.codex.as_ref().is_some_and(|binding| !binding.valid())
         {
-            return None;
+            return Err(Gone);
         }
-        Some(Connection {
+        if term.attached.swap(true, Ordering::AcqRel) {
+            return Err(Busy);
+        }
+        Ok(Connection {
             events: term.updated.subscribe(),
             cursor: 0,
             terminal: term,
@@ -425,7 +434,11 @@ impl Sessions {
             })
             .map_err(|_| failed())?;
         if conpty::exited(&child.process, 100).map_err(|_| failed())? {
-            return Err(failed());
+            return Err(AppError::new(
+                503,
+                "PTY_STARTUP_EXIT",
+                "终端进程在启动时已退出。",
+            ));
         }
         self.0.lock().unwrap().insert(key, Some(term.clone()));
         let weak = Arc::downgrade(&term);
@@ -642,7 +655,10 @@ mod tests {
             .collect();
         assert_eq!(sessions.list(1).len(), 16);
         assert!(sessions.list(2).is_empty());
-        assert!(sessions.connect(2, &ids[0]).is_none());
+        assert!(matches!(
+            sessions.connect(2, &ids[0]),
+            Err(TerminalAttachError::Gone)
+        ));
         assert_eq!(spawn(node, false).unwrap_err().status, 409);
         async fn until(c: &mut Connection, needle: &str) -> String {
             tokio::time::timeout(Duration::from_secs(12), async {
@@ -664,7 +680,10 @@ mod tests {
             false
         }));
         let mut first = sessions.connect(1, &ids[0]).unwrap();
-        assert!(sessions.connect(1, &ids[0]).is_none());
+        assert!(matches!(
+            sessions.connect(1, &ids[0]),
+            Err(TerminalAttachError::Busy)
+        ));
         let before = sessions.exit_list().unwrap();
         assert!(first.rename("甲"));
         assert!(sessions
@@ -713,7 +732,7 @@ mod tests {
         assert!(next.send(json!({"type":"close"}), Arc::new(|| true)));
         assert_eq!(sessions.list(1).len(), 15);
         assert!(Sessions::default().list(1).is_empty());
-        assert!(sessions.connect(1, &ids[1]).is_some());
+        assert!(sessions.connect(1, &ids[1]).is_ok());
         let confirmed = sessions.exit_list().unwrap();
         assert!(confirmed.len() >= 15);
         sessions.finish_reviewed(&confirmed, || Ok(())).unwrap();
