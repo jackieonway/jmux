@@ -113,6 +113,7 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/catalog"
             | "/api/jmux/codex-tasks/{id}"
             | "/api/jmux/codex-tasks/{id}/history"
+            | "/api/jmux/codex-tasks/{id}/agent"
             | "/api/jmux/codex-tasks/{id}/files"
             | "/api/jmux/codex-tasks/{id}/file"
             | "/api/jmux/codex-tasks/{id}/item-image"
@@ -165,7 +166,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let remote = false;
     let control = read && transport == "ready";
     let describe = |cli: &str| provider(cli, crate::provider_cli::resolve(cli).is_some(), read);
-    let data = json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
+    Json(json!({"platform":std::env::consts::OS,"codexTransport":transport,"providers":{"codex":describe("codex"),"claude":describe("claude")},"protocolVersion":crate::config::PROTOCOL_VERSION,"assetRevision":crate::asset_revision(),
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,"remoteCodex":remote,
         "taskTerminal":linux || (control && Terminal.enabled()),"taskModels":read,"taskGoal":read,"taskArchive":linux || (control && Task.enabled()),
@@ -174,16 +175,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":read && Approval.enabled(),"terminalWrite":Terminal.enabled(),
         "sessionWrite":Session.enabled(),"upload":Upload.enabled() && (linux || (read && Task.enabled()) || Terminal.enabled()),"preferences":Preferences.enabled()
-    }});
-    #[cfg(windows)]
-    let data = {
-        let mut data = data;
-        if let Some(roots) = crate::workspace::windows::workspaces() {
-            data["capabilities"]["workspaceMode"] = json!(roots.mode());
-        }
-        data
-    };
-    Json(data).into_response()
+    }})).into_response()
 }
 
 fn required(path: &str) -> Option<Capability> {

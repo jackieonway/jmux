@@ -44,6 +44,7 @@ async function check(revoked = false) {
         void check(true);
         return false;
       };
+      let revision = 0;
       const monitor = () => {
         if (generation !== current) return;
         const active = new WebSocket("/ws");
@@ -54,13 +55,16 @@ async function check(revoked = false) {
           if (current !== generation || active !== socket) return;
           try {
             const hello = JSON.parse(event.data);
-            if (hello.type !== "server_hello" || hello.bootId === data.bootId) return;
+            const changed = hello.type === "jmux_event" && hello.event?.type === "capabilities_changed";
+            if (!changed && hello.type !== "server_hello") return;
+            const request = ++revision;
             if (!(await sameViewer(active))) return;
             const response = await fetch("/api/jmux/capabilities", { cache: "no-store" });
             if (!response.ok) throw Error();
             const next = await response.json();
             if (current !== generation || active !== socket) return;
-            if (next.bootId !== hello.bootId) throw Error();
+            if (request !== revision) return;
+            if (!changed && next.bootId !== hello.bootId) throw Error();
             if (!compatible(next)) return root.render(<StartupNotice />);
             data = normalizeServer(next);
             root.render(<Shell key={current} server={data} />);

@@ -1,6 +1,7 @@
 """隔离本机托盘窗口。仅按子进程 PID 查找和操作本次创建的窗口。"""
 import ctypes as c
 from ctypes import wintypes as w
+import http.client
 import os
 import json
 from pathlib import Path
@@ -60,6 +61,16 @@ def free_port():
         sock.bind(("127.0.0.1",0))
         return str(sock.getsockname()[1])
 
+def boot_id(port):
+    conn=http.client.HTTPConnection("127.0.0.1",int(port),timeout=3)
+    try:
+        conn.request("GET","/health")
+        response=conn.getresponse()
+        assert response.status==200
+        return json.load(response)["bootId"]
+    finally:
+        conn.close()
+
 def start(binary,env,*args):
     # Windows Terminal 接管后再隐藏 GetConsoleWindow 已经太晚。
     # 创建时就隐藏独立控制台，保留 ConPTY 所需的原生标准句柄。
@@ -110,7 +121,7 @@ def check_tray(binary,tmp):
             source="codex-managed",sshPort=22,identity=r"C:\fixture\test") for h in ("first","second")]}
     (codex/".codex-global-state.json").write_text(json.dumps(remote),encoding="utf8")
     subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test","--rp-id","jmux.test",
-                    "--workspace-mode","account","--port",port],env=env,cwd=tmp,check=True,capture_output=True)
+                    "--workspace",tmp,"--port",port],env=env,cwd=tmp,check=True,capture_output=True)
     proc=start(binary,env,"tray","--native","--autostart")
     try:
         h=wait(lambda:windows(proc.pid))[0]
@@ -124,6 +135,22 @@ def check_tray(binary,tmp):
         user.GetNextDlgTabItem.argtypes=[w.HWND,w.HWND,w.BOOL]
         assert user.GetNextDlgTabItem(h,user.GetDlgItem(h,103),False)==user.GetDlgItem(h,104)
         capture(h,"tray")
+        original=boot_id(port)
+        assert original
+        for enabled in (1,0):
+            invoke(h,109)
+            checkbox=wait(lambda:user.GetDlgItem(h,214))
+            assert text(h,206)==tmp
+            assert user.SendMessageW(checkbox,0xf0,0,0)==1-enabled
+            user.SendMessageW(checkbox,0xf1,enabled,0)
+            invoke(h,201)
+            wait(lambda:text(h,112)=="设置已生效。")
+            assert proc.poll() is None and windows(proc.pid)==[h]
+            assert boot_id(port)==original
+            config=(Path(tmp)/"JMux/data/jmux.env").read_text(encoding="utf8").splitlines()
+            assert f"JMUX_READ_ONLY={enabled}" in config
+            invoke(h,111)
+            wait(lambda:port in text(h,105))
         invoke(h,601)
         wait(lambda:user.GetDlgItem(h,605))
         assert not user.SendMessageW(user.GetDlgItem(h,604),0xf0,0,0)
@@ -133,6 +160,7 @@ def check_tray(binary,tmp):
         wait(lambda:port in text(h,105))
         invoke(h,401)
         wait(lambda:"first" in text(h,410))
+        assert text(h,408)==tmp
         invoke(h,405)
         wait(lambda:"只读" in text(h,410))
         assert user.SendMessageW(user.GetDlgItem(h,403),0x186,1,0)==1

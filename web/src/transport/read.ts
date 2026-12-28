@@ -7,7 +7,6 @@ export type Server = {
   assetRevision: string;
   capabilities: {
     contractVersion?: number;
-    workspaceMode?: "configured" | "account";
     taskRead?: boolean;
     taskTerminal?: boolean;
     taskModels?: boolean;
@@ -79,7 +78,7 @@ export async function read<T>(path: string, signal: AbortSignal, headers?: Heade
   });
   if (response.status === 401 && !signal.aborted)
     window.dispatchEvent(new Event("jmux:revoked"));
-  if (!response.ok) throw Object.assign(new Error(), { status: response.status });
+  if (!response.ok) throw Error();
   const data = await response.json();
   signal.throwIfAborted();
   return data;

@@ -54,21 +54,21 @@ Windows 附件写入私有数据目录下的 uploads，按线程或会话标识�
 
 `web/desktop` 和手机端共享 React、TypeScript 与 Tailwind 工具链，产物分开。桌面静态文件由 Tauri 内嵌，管理命令只对 management 窗口授予，限制本机来源和页面导航。Rust 端接收封闭的操作列表，按现有设备、目录和配置规则再次校验。命令无法访问任意文件或启动任意外部命令。网络配置仅向前端返回非凭据字段，受管隧道仅使用当前用户保存的凭据。登录票据、线程正文和用户输入不进入资源测试报告。
 
-### Windows 本地目录契约
-
-Windows 账号模式下，新建及初始引用通过动态盘根标识重新核对卷和目录。会话文件范围仍由具体工作目录限定。只有本机实例所有者的 Codex 新任务在同一连接回读、目录一致且设备版本有效后，才向当前数据库的 `app_config` 写入 `windows-project:v1:<账号>:<线程>`。其中保存线程、账号、工作目录及目录身份。服务重启时只恢复匹配所有者的记录，展示与控制仍要通过官方账号目录及原目录身份复核。不会由目录浏览顺带导入其他线程。切回受限模式后停止加载这些记录，原记录保留供再次切换。
+桌面端与 CLI 共用配置文件、工作区解析和远程项目标识。管理页通过「环境变量」维护指定字段，进程启动环境优先。终端控制、任务写入、审批与提问、文件上传和全局只读由「权限设置」单独保存，后续操作按新值校验。监听地址、端口、可信代理及目录变更在重启后加载。
 
 Windows 托盘暂停操作与设备撤销共用连接准入写锁。通过数据库事务更新会话版本、清除未使用的配对和挑战并记录 `windows_phone_paused`。清除任务视图及下载票据后通知 WebSocket 重验。旧令牌在恢复后仍失效。单设备操作只匹配完整凭据标识，保留其他设备。
 
-Windows 的 `capabilities.workspaceMode` 返回 `configured` 或 `account`。CLI、启动校验、共享桌面和能力判断复用同一份策略。账号模式允许显式根集合为空，历史仍只使用已授权根，不能用账号模式绕过所有者和写权限检查。旧部署没有显式模式和工作区时保持无工作区能力。
+安装器按安装目录生成规则标识，当前用户安装完成后单独请求网络授权。防火墙脚本仅维护对应程序路径的回环规则及按服务端口和受信代理限定的局域网规则。卸载先核对路径再清理。非回环监听还会在服务层检查连接来源，客户端 IP 请求头只参与地址归因。
 
-账号模式中的 `GET /api/providers/fs/dir-suggestions?view=drives` 只枚举当前登录会话的盘符和用户主目录，不查询卷容量或打开各盘。用 `drive=D:` 读取盘根，后续浏览携带同一 `drive`、返回的 `rootId` 和完整 `prefix`。可携带原 `directoryId` 核对原目录。每盘最多两个并发探测，请求等待上限五秒，系统调用实际结束时释放名额。失效身份返回 409，慢盘返回 503。盘根标识不加入显式授权列表。网络映射按当前用户的映射目标和目录句柄身份核对，不接受手输 UNC。
+### Windows 本地目录契约
 
-`GET /api/providers/fs/dir-suggestions` 的 Windows 静态目录选择使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
+`GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
 
 ```json
 {"home":"C:\\work","current":"C:\\work","parent":null,"entries":[{"name":"项目","path":"C:\\work\\项目"}],"suggestions":["C:\\work\\项目"],"directoryId":"示例身份摘要","exact":true,"hasMore":false,"fullAccessEnabled":true}
 ```
+
+`JMUX_WORKSPACE_DRIVES` 可把指定固定盘根加入本机根列表。盘符可见不代表整盘可读。会话文件面板切盘时仅在本机或同一远程连接的已授权根内导航，任务目录保持不变。远程附加根由已有项目标识和路径派生新的标识，分别按浏览和控制列表检查。
 
 创建前以当前目录返回的 directoryId 重新核验卷、各级文件编号与创建时间。浏览和启动时持有禁止删除和写共享的目录句柄，拒绝重解析点、网络盘、设备路径和越界。CLI 启动后的文件权限仍由系统及 CLI 权限模式决定。
 

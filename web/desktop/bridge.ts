@@ -26,7 +26,7 @@ export type Snapshot = {
   tools: string;
   overrides: string[];
   dataDir: string;
-  desktopAuto: boolean;
+  env: Record<string, string>;
   tunnel: {
     enabled: boolean;
     path: string;
@@ -36,26 +36,13 @@ export type Snapshot = {
     status: string;
   };
 };
-export type FolderPage = {
-  drives?: string[];
-  home: string;
-  current?: string;
-  rootId?: string;
-  directoryId?: string;
-  entries?: { path: string; name: string }[];
-  hasMore?: boolean;
-};
 export type Ticket = { code: string; image: string; expires: number };
-export type Projects = {
-  roots: string[];
-  remote: Project[] | null;
-  wholeDrives: boolean;
-};
 export type Request =
   | {
       op:
         | "status"
         | "projects"
+        | "firewall"
         | "pair"
         | "cancel"
         | "ticket"
@@ -70,11 +57,9 @@ export type Request =
   | { op: "window"; action: "minimize" | "maximize" | "close" | "drag" }
   | { op: "pause"; paused: boolean }
   | { op: "revoke"; id: string }
-  | { op: "browse"; params: Record<string, string> }
-  | { op: "remote"; id: string; level: number; previous: number }
-  | { op: "roots"; roots: string[]; directoryId?: string; rootId?: string }
-  | { op: "origin"; origin: string; rp: string; port: number }
+  | { op: "origin"; origin: string; rp: string; port: number; workspace: string }
   | { op: "permission"; index: number; value: boolean }
+  | { op: "env"; values: Record<string, string> }
   | { op: "tunnel"; enabled: boolean; values: string[]; token: string };
 export function command<T = void>(
   request: Request,

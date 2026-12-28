@@ -321,6 +321,10 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(routes::codex_tasks::task_history),
         )
         .route(
+            "/codex-tasks/{id}/agent",
+            get(routes::codex_tasks::task_agent),
+        )
+        .route(
             "/codex-tasks/{id}/skills",
             get(routes::codex_tasks::task_skills),
         )
@@ -895,85 +899,6 @@ mod tests {
             assert_eq!(status, 403, "{path} {body}");
             assert!(body.contains("CONTROL_DISABLED"), "{body}");
         }
-        drop(app);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_account_contract() {
-        if std::env::var_os("JMUX_TEST_ACCOUNT").is_none() {
-            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-            std::fs::create_dir(&root).unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::windows_account_contract"])
-                .env("JMUX_TEST_ACCOUNT", "1")
-                .env("JMUX_DATA_DIR", &root)
-                .env("CLAUDE_CONFIG_DIR", &root)
-                .env("CODEX_HOME", &root)
-                .env_remove("JMUX_WORKSPACE_HOME")
-                .env_remove("JMUX_WORKSPACE_ROOTS")
-                .env_remove("JMUX_WORKSPACE_DRIVES")
-                .env("JMUX_WORKSPACE_MODE", "account")
-                .env("JMUX_TERMINAL_WRITE", "1")
-                .env("JMUX_READ_ONLY", "0")
-                .env("PUBLIC_ORIGIN", "https://jmux.test")
-                .env("RP_ID", "jmux.test")
-                .status()
-                .unwrap();
-            std::fs::remove_dir_all(root).unwrap();
-            assert!(result.success());
-            return;
-        }
-        assert!(config::require_production_config().is_ok());
-        let (state, dir) = test_state();
-        let owner = state.db.ensure_owner_user();
-        let outsider = state
-            .db
-            .create_user("other", "disabled:passkey-only")
-            .unwrap();
-        assert!(!capabilities::can_read_tasks(&state, outsider.id));
-        let other = auth::generate_token(&state, &outsider, None);
-        assert!(workspace::windows::open_thread(dir.to_str().unwrap()).is_none());
-        let token = auth::generate_token(&state, &owner, None);
-        let app = build_router(state);
-        let path = "/api/jmux/capabilities";
-        assert_eq!(call(&app, request("GET", path)).await.0, 401);
-        let authenticated = |path| {
-            let mut req = request("GET", path);
-            req.headers_mut()
-                .insert("cookie", format!("jmux_auth={token}").parse().unwrap());
-            req.headers_mut()
-                .insert("origin", "https://jmux.test".parse().unwrap());
-            req
-        };
-        let (status, body) = call(&app, authenticated(path)).await;
-        assert_eq!(status, 200, "{body}");
-        let data: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(data["capabilities"]["workspaceMode"], "account");
-        assert_eq!(data["capabilities"]["taskRead"], true);
-        assert_ne!(data["codexTransport"], "disabled");
-        let (status, body) = call(
-            &app,
-            authenticated("/api/providers/fs/dir-suggestions?prefix=~"),
-        )
-        .await;
-        assert_eq!(status, 409, "{body}");
-        assert!(body.contains("WORKSPACE_CLIENT_UPDATE"));
-        let (status, body) = call(
-            &app,
-            authenticated("/api/providers/fs/dir-suggestions?view=drives"),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        let drives: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(!drives["data"]["drives"].as_array().unwrap().is_empty());
-        assert_eq!(drives["data"]["roots"], serde_json::json!([]));
-        let mut denied = authenticated("/api/providers/fs/dir-suggestions?view=drives");
-        denied
-            .headers_mut()
-            .insert("cookie", format!("jmux_auth={other}").parse().unwrap());
-        assert_eq!(call(&app, denied).await.0, 403);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

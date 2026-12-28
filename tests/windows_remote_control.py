@@ -7,7 +7,7 @@ import subprocess
 import windows_control
 
 CASE = "codex::remote::live_test::write_contract"
-MODES = ("steer", "questions", "approval", "stored")
+MODES = ("steer", "questions", "approval", "stored", "agent")
 
 
 if __name__ == "__main__":
@@ -26,7 +26,7 @@ if __name__ == "__main__":
         print(f"桌面官方 TUI 首轮，手机远程路由接续 {mode}", flush=True)
         windows_control.run(
             binary, cli, True, CASE, live=None if mode == "stored" else mode,
-            restart=mode == "stored",
+            restart=mode == "stored", items=25 if mode == "stored" else 1,
             extra_env={"JMUX_REMOTE_TEST_PROXY": str(cli), "JMUX_TASK_WRITE": "1",
                        "JMUX_APPROVAL": "1", "JMUX_TERMINAL_WRITE": "0"},
         )

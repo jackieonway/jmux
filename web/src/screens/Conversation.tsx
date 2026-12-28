@@ -34,7 +34,7 @@ export function Conversation({
   go,
   remote,
 }: {
-  remote?: { workspace: string; platform?: string; host: string; label: string; scope: ReactNode };
+  remote?: { workspace: string; platform?: string; host: string; label: string; scope: ReactNode; fromAgent?: boolean };
   id: string;
   t: Translate;
   server: Server;
@@ -343,7 +343,8 @@ export function Conversation({
   return (
     <section className={"detail conversation" + (remote ? " remote-detail" : "")} data-phase={phase}>
       <header className="top compact">
-        <button aria-label={remote ? t("返回会话列表", "Back to sessions") : t("返回", "Back")} onClick={back}>
+        <button aria-label={remote?.fromAgent ? t("返回父会话", "Back to parent session")
+          : remote ? t("返回会话列表", "Back to sessions") : t("返回", "Back")} onClick={back}>
           <Icon name="back" size={18} />
         </button>
         <span className="logo">
@@ -371,6 +372,10 @@ export function Conversation({
           cwd={view.cwd}
           fileRead={!!fileRead}
           next={view.nextCursor}
+          openAgent={live && (!remote || view.remote) ? child => go(
+            remote ? "codex-remote/" + encodeURIComponent(remote.workspace) + "/" + child
+              : "codex-task/" + encodeURIComponent(child),
+          ) : undefined}
           t={t}
         />
       ) : (

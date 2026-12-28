@@ -39,7 +39,7 @@ fn write_contract() {
     assert_eq!(mode == "stored", env::var_os("JMUX_TEST_STORED").is_some());
     assert!(matches!(
         mode.as_str(),
-        "steer" | "approval" | "questions" | "stored"
+        "steer" | "approval" | "questions" | "stored" | "agent"
     ));
     let id = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
     Uuid::parse_str(&id).unwrap();
@@ -82,8 +82,12 @@ impl Phone {
         self.api(path, body, expected, "").await
     }
     async fn api(&self, path: &str, body: Value, expected: &[u16], attachment: &str) -> Value {
-        let request = Request::builder()
-            .header("x-jmux-view", attachment)
+        // 首次打开本地会话不发视图头。空字符串会被当成旧视图重连。
+        let mut request = Request::builder();
+        if !attachment.is_empty() {
+            request = request.header("x-jmux-view", attachment);
+        }
+        let request = request
             .method(if body.is_null() { "GET" } else { "POST" })
             .uri(path)
             .header("host", "127.0.0.1")
@@ -166,6 +170,16 @@ async fn latest(client: &CodexTasks, id: &str, status: &str, previous: Option<&V
     .unwrap_or_else(|_| panic!("原始轮次未到达 {status}"))
 }
 
+fn cursor(page: &Value) -> String {
+    page["nextCursor"]
+        .as_str()
+        .expect("长会话应有下一页")
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     let owner = state.db.ensure_owner_user();
     let (code, _, _) = state.db.create_pairing_token(60_000);
@@ -183,6 +197,10 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         control: format!("{project}/{key}/control"),
     };
     let client = &state.codex;
+    if mode == "agent" {
+        exercise_agent(&phone, client, &project, id).await;
+        return;
+    }
     let stored = mode == "stored";
     if stored {
         let before = client
@@ -222,6 +240,7 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(workspaces["workspaces"][0]["id"], workspace);
     assert_eq!(workspaces["workspaces"][0]["available"], true);
     assert_eq!(workspaces["workspaces"][0]["writable"], true);
+    assert_eq!(workspaces["workspaces"][0]["archiveRead"], true);
     let summary = phone
         .request(&format!("{BASE}/summary/{workspace}"), Value::Null, &[200])
         .await;
@@ -248,6 +267,50 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     assert_eq!(view["view"]["id"], key);
     assert_eq!(view["view"]["attachment"], attachment);
     assert!(view["view"]["messages"].is_array());
+    if stored {
+        let paged = phone
+            .post(
+                json!({"action":"refresh","attachment":attachment,"paged":true}),
+                &[200],
+            )
+            .await;
+        assert_eq!(paged["view"]["messages"], view["view"]["messages"]);
+        assert!(paged.get("messages").is_none());
+        assert!(paged["historyVersion"].is_string());
+        assert_eq!(paged["view"]["messages"].as_array().unwrap().len(), 20);
+        let path = format!("{base}/history?cursor={}", cursor(&paged["view"]));
+        phone.request(&path, Value::Null, &[400]).await;
+        phone.api(&path, Value::Null, &[409], "expired").await;
+        let earlier = phone
+            .api(&path, Value::Null, &[200], attachment.as_str().unwrap())
+            .await;
+        assert!(!earlier["messages"].as_array().unwrap().is_empty());
+        assert!(earlier["nextCursor"].is_null());
+        let recent = phone.request(&base, Value::Null, &[200]).await;
+        let previous = phone
+            .request(
+                &format!("{base}?cursor={}", cursor(&recent)),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        assert_eq!(previous["messages"][0]["role"], "user");
+        let unchanged=phone.post(json!({"action":"refresh","attachment":attachment,"paged":true,"historyVersion":paged["historyVersion"]}),&[200]).await;
+        assert_eq!(unchanged["unchanged"], true);
+        assert_eq!(unchanged["attachment"], attachment);
+        assert!(unchanged.get("view").is_none());
+        let changed=phone.post(json!({"action":"refresh","attachment":attachment,"paged":true,"historyVersion":"stale"}),&[200]).await;
+        assert_eq!(changed["view"]["id"], key);
+    }
+    let child_path = format!("{base}/agent?child={id}");
+    phone
+        .api(
+            &child_path,
+            Value::Null,
+            &[404],
+            attachment.as_str().unwrap(),
+        )
+        .await;
     let mut expected_id = active["id"].clone();
     let (code, _, _) = state.db.create_pairing_token(60_000);
     state
@@ -262,6 +325,14 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
     };
     other
         .post(json!({"action":"refresh","attachment":attachment}), &[409])
+        .await;
+    other
+        .api(
+            &child_path,
+            Value::Null,
+            &[409],
+            attachment.as_str().unwrap(),
+        )
         .await;
     // 空闲时设置目标会自动启动后续轮次。在由本地模型桩保持的运行轮次上验证目标，
     // 避免用过期轮次提交下一项操作。
@@ -325,11 +396,16 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
         let root = crate::config::workspace_home();
         let sample = root.join("fixture.txt");
         fs::write(&sample, b"fixture preview").unwrap();
-        let mut files =
-            json!({"attachment":token,"expectedRoot":root,"directory":root,"path":sample,"page":0});
+        let mut files = json!({"attachment":token,"expectedRoot":root,"directory":root,"path":sample,"page":0,"browse":true});
         let list = phone
             .request(&format!("{base}/files"), files.clone(), &[200])
             .await;
+        assert_eq!(list["fileRoots"], json!([{"id":workspace,"path":root}]));
+        files["browseRootId"] = json!("unknown");
+        phone
+            .request(&format!("{base}/file"), files.clone(), &[404])
+            .await;
+        files["browseRootId"] = json!(workspace);
         assert!(list["entries"]
             .as_array()
             .unwrap()
@@ -526,20 +602,165 @@ async fn exercise(state: Arc<AppState>, workspace: &str, id: &str, mode: &str) {
             )
             .await;
         assert!(detail["attachment"].is_string());
+        // 仅归档该隔离用例的首个临时线程，手机端始终使用只读接口。
+        let list_path = format!("{BASE}/summary/{workspace}?archived=true");
+        let empty = phone.request(&list_path, Value::Null, &[200]).await;
+        assert_eq!(empty["archived"], true);
+        assert_eq!(empty["projects"][0]["threads"], json!([]));
+        client
+            .rpc("thread/archive", json!({"threadId":id}))
+            .await
+            .unwrap();
+        let archived = phone.request(&list_path, Value::Null, &[200]).await;
+        let rows = archived["projects"][0]["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let archived_key = rows[0]["id"].as_str().unwrap();
+        assert_ne!(archived_key, key);
+        let url = format!("{project}/{archived_key}");
+        phone.request(&url, Value::Null, &[404]).await;
+        phone
+            .request(
+                &format!("{url}/control"),
+                json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
+                &[404],
+            )
+            .await;
+        let archive_page = phone
+            .request(&format!("{url}?archived=true"), Value::Null, &[200])
+            .await;
+        assert_eq!(archive_page["archived"], true);
+        assert!(!archive_page["messages"].as_array().unwrap().is_empty());
+        let earlier = phone
+            .request(
+                &format!("{url}?archived=true&cursor={}", cursor(&archive_page)),
+                Value::Null,
+                &[200],
+            )
+            .await;
+        assert_eq!(earlier["archived"], true);
+        assert!(!earlier["messages"].as_array().unwrap().is_empty());
+        client
+            .rpc("thread/unarchive", json!({"threadId":id}))
+            .await
+            .unwrap();
+        phone
+            .request(&format!("{url}?archived=true"), Value::Null, &[404])
+            .await;
     }
+    state.db.revoke_credential("mobile").unwrap().unwrap();
+    phone.post(json!({"action":"attach"}), &[401]).await;
+    assert_eq!(state.terminals.occupied(owner.id), 0);
+    println!("远程路由 {mode} 通过，原线程末轮为 {end}，旧请求与撤销设备均被拒绝");
+}
+
+async fn exercise_agent(phone: &Phone, client: &CodexTasks, project: &str, id: &str) {
+    let parent = turn(client, id, "completed").await;
+    let child = parent["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|m| {
+            m["receiverThreadIds"][0]
+                .as_str()
+                .or_else(|| m["agentThreadId"].as_str())
+        })
+        .expect("隔离服务没有创建子线程");
+    assert_ne!(child, id);
+    let original = turn(client, child, "completed").await;
+    let local = format!("/api/jmux/codex-tasks/{id}");
+    let main = phone.request(&local, Value::Null, &[200]).await;
+    let link = phone
+        .api(
+            &format!("{local}/agent?child={child}"),
+            Value::Null,
+            &[200],
+            main["attachment"].as_str().unwrap(),
+        )
+        .await;
+    assert_eq!(link["id"], child);
+    let local_child = format!("/api/jmux/codex-tasks/{child}");
+    let local_view = phone.request(&local_child, Value::Null, &[200]).await;
+    assert_eq!(local_view["lastStoredTurnId"], original["id"]);
+    assert_eq!(local_view["actions"], json!(["send"]));
+    assert_ne!(local_view["attachment"], main["attachment"]);
+    println!("本地父视图解析子任务及独立接入通过");
+    let view = phone.post(json!({"action":"attach"}), &[200]).await;
+    let root = phone.control.strip_suffix("/control").unwrap();
+    let linked = phone
+        .api(
+            &format!("{root}/agent?child={child}"),
+            Value::Null,
+            &[200],
+            view["attachment"].as_str().unwrap(),
+        )
+        .await;
+    let key = linked["id"].as_str().unwrap();
+    assert!(valid_id(key));
+    let base = format!("{project}/{key}");
     let attached = phone
-        .post(
+        .request(
+            &format!("{base}/control"),
             json!({"action":"attach","operationId":Uuid::new_v4().to_string()}),
             &[200],
         )
         .await;
-    let refresh = json!({"action":"refresh","attachment":attached["attachment"]});
-    state.set_paused(true).unwrap();
-    phone.post(refresh.clone(), &[503]).await;
-    state.set_paused(false).unwrap();
-    phone.post(refresh, &[401]).await;
-    assert!(state.revoke_phone("mobile"));
-    phone.post(json!({"action":"attach"}), &[401]).await;
-    assert_eq!(state.terminals.occupied(owner.id), 0);
-    println!("远程路由 {mode} 通过，原线程末轮为 {end}，旧请求与撤销设备均被拒绝");
+    assert_eq!(attached["lastStoredTurnId"], original["id"]);
+    assert_ne!(attached["attachment"], view["attachment"]);
+    let token = attached["attachment"].as_str().unwrap();
+    phone
+        .api(&format!("{base}/models"), Value::Null, &[200], token)
+        .await;
+    let mut send = action(&attached, "send");
+    send["operationId"] = json!(Uuid::new_v4().to_string());
+    send["text"] = json!("fixture-mobile-start");
+    let mut wrong = send.clone();
+    wrong["attachment"] = view["attachment"].clone();
+    phone
+        .request(&format!("{base}/messages"), wrong, &[409])
+        .await;
+    phone
+        .request(&format!("{base}/messages"), send, &[204])
+        .await;
+    // 等待隔离模型实际接到子线程请求，避免在轮次刚登记时就抢先中断。
+    let ready = crate::config::workspace_home().join("child_ready");
+    timeout(Duration::from_secs(10), async {
+        while !ready.is_file() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("子线程尚未请求隔离模型");
+    let active = latest(client, child, "inProgress", Some(&original["id"])).await;
+    let current = phone
+        .request(
+            &format!("{base}/control"),
+            json!({"action":"refresh","attachment":token}),
+            &[200],
+        )
+        .await;
+    assert_eq!(current["activeTurnId"], active["id"]);
+    let mut extra = action(&current, "send");
+    extra["operationId"] = json!(Uuid::new_v4().to_string());
+    extra["text"] = json!("fixture-agent-steer");
+    phone
+        .request(&format!("{base}/messages"), extra, &[204])
+        .await;
+    let current = phone
+        .request(
+            &format!("{base}/control"),
+            json!({"action":"refresh","attachment":token}),
+            &[200],
+        )
+        .await;
+    let mut stop = action(&current, "interrupt");
+    stop["operationId"] = json!(Uuid::new_v4().to_string());
+    phone
+        .request(&format!("{base}/interrupt"), stop, &[204])
+        .await;
+    assert_eq!(
+        latest(client, child, "interrupted", Some(&original["id"])).await["id"],
+        active["id"]
+    );
+    assert_eq!(turn(client, id, "completed").await["id"], parent["id"]);
+    println!("子线程独立接入、发送、追加和中断通过，父线程轮次未变");
 }

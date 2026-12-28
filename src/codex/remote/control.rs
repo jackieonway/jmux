@@ -18,6 +18,7 @@ pub(in crate::codex) struct Scope {
     id: String,
     cwd: String,
     home: PathBuf,
+    pub(super) remote_codex_home: Option<String>,
     options: Mutex<(Value, Value)>,
     // 只有本连接刚新建的空白会话可能暂未进入账号目录，首次索引后立即丢弃凭据。
     unindexed: Mutex<Option<(i64, String)>>,
@@ -34,6 +35,7 @@ impl Scope {
         }
         Ok(Self {
             id: p.id.clone(),
+            remote_codex_home: None,
             options: Mutex::default(),
             unindexed: Mutex::default(),
             cwd: cwd.to_owned(),
@@ -59,6 +61,24 @@ impl Scope {
         } else {
             Err(stale())
         }
+    }
+
+    // 仅供已记录的工具图片使用，浏览器不能指定来源主机或授权根。
+    pub(super) fn image_root(&self, path: &str) -> Option<(String, String)> {
+        let rows = catalog::load(&self.home)?;
+        let current = rows
+            .iter()
+            .find(|p| p.id == self.id && p.writable() && catalog::readable(&p.id))?;
+        let root = rows
+            .iter()
+            .filter(|p| {
+                p.host_key == current.host_key
+                    && p.writable()
+                    && catalog::readable(&p.id)
+                    && folders::within(&p.cwd, path)
+            })
+            .max_by_key(|p| p.cwd.len())?;
+        Some((root.id.clone(), root.cwd.clone()))
     }
 
     pub(in crate::codex) async fn current(&self, rt: &Runtime) -> Result<Value, AppError> {
@@ -103,7 +123,10 @@ impl Scope {
         {
             return Err(stale());
         }
-        let mut t = t;
+        Ok(self.with_options(t))
+    }
+
+    pub(in crate::codex) fn with_options(&self, mut t: Value) -> Value {
         let (model, effort) = self.options.lock().unwrap().clone();
         if t["model"].is_null() {
             t["model"] = model;
@@ -111,8 +134,10 @@ impl Scope {
         if t["reasoningEffort"].is_null() {
             t["reasoningEffort"] = effort;
         }
-        t["historyMode"] = json!("legacy");
-        Ok(t)
+        if t["historyMode"].is_null() {
+            t["historyMode"] = json!("legacy");
+        }
+        t
     }
 }
 
@@ -165,6 +190,15 @@ async fn connect(
     key: &str,
 ) -> Result<Arc<Runtime>, AppError> {
     let mut connection = p.connect().await?;
+    if let Some(binding) = client.agents.lookup(user, key) {
+        if digest(json!(["thread", p.id, binding.id])) != key || !p.paths.contains(&binding.cwd) {
+            return Err(denied());
+        }
+        let scope = Scope::for_folder(client, p, &binding.cwd)?;
+        let next = connection.attach(&binding.id, user, scope);
+        binding.bind(&next)?;
+        return Ok(next);
+    }
     let page = connection
         .request("thread/list", super::list_params(&p.paths))
         .await?;
@@ -210,24 +244,52 @@ async fn snapshot(
     session: &Session,
     view: &str,
     key: &str,
+    request: &Value,
 ) -> Result<Value, AppError> {
     // resume 的回复和补发的审批可能交错。只重新读取快照，不重复接入或派发。
     for _ in 0..3 {
         let rev = rt.revision();
-        let page = rt
-            .call(
-                "thread/turns/list",
-                json!({"threadId":rt.thread,"limit":20,"sortDirection":"desc","itemsView":"full"}),
-            )
-            .await;
-        let page = match page {
+        let paged = request["paged"] == true;
+        let thread = rt.current().await?;
+        let latest = rt.latest().await?;
+        rt.verify(session, view)?;
+        // 在请求正文前固定版本，传输期间到达的新事件留给下一次刷新。
+        let version = {
+            let s = rt.snapshot.lock().unwrap();
+            if s.control != rev {
+                continue;
+            }
+            digest(json!([
+                view,
+                key,
+                rev,
+                s.content,
+                s.interrupt,
+                s.answered_question,
+                thread["status"],
+                thread["updatedAt"],
+                thread["name"],
+                thread["historyMode"],
+                latest["id"],
+                latest["status"]
+            ]))
+        };
+        if paged && request["action"] == "refresh" && request["historyVersion"] == version {
+            return Ok(json!({"unchanged":true,"historyVersion":version,"attachment":view}));
+        }
+        let legacy = thread["historyMode"] != "paginated";
+        let (method, params) = history_params(&rt.thread, legacy, None);
+        let page = match rt.call(method, params).await {
             Err(e) if e.code.as_deref() == Some("UNMATERIALIZED") => json!({"data":[]}),
             result => result?,
         };
-        let mut result = messages(&page)?;
-        let timeline = Value::Array(crate::codex::history::entries(&page, true)?);
-        let latest = &page["data"][0];
-        let thread = rt.current().await?;
+        check_page(&page, None)?;
+        let timeline = Value::Array(crate::codex::history::entries(&page, legacy)?);
+        let mut result = if paged {
+            json!({})
+        } else {
+            messages(&page, legacy)?
+        };
         rt.verify(session, view)?;
         let s = rt.snapshot.lock().unwrap();
         if s.control != rev {
@@ -249,7 +311,7 @@ async fn snapshot(
             .map(prompts::card)
             .collect::<Vec<_>>();
         let ready = s.prompts.is_empty()
-            && validate_turn(&expected, &thread, latest).is_ok()
+            && validate_turn(&expected, &thread, &latest).is_ok()
             && !(active && s.interrupt.as_deref() == turn.as_str());
         result["prompts"] = json!(waiting);
         result["status"] = json!(remote_status(&thread["status"]));
@@ -280,6 +342,9 @@ async fn snapshot(
             "messages":timeline, "nextCursor":page["nextCursor"],"prompts":result["prompts"],
             "asyncQuestion":question,"interruption":interruption
         });
+        if paged {
+            return Ok(json!({"view":result["view"].take(),"historyVersion":version}));
+        }
         return Ok(result);
     }
     Err(stale())
@@ -386,12 +451,12 @@ async fn handle(
                 Ok(json!(view))
             })
             .await?;
-        return snapshot(rt, session, token.as_str().ok_or_else(stale)?, key).await;
+        return snapshot(rt, session, token.as_str().ok_or_else(stale)?, key, body).await;
     }
     let view = body["attachment"].as_str().ok_or_else(bad_request)?;
     rt.verify(session, view)?;
     match action {
-        "refresh" => snapshot(rt, session, view, key).await,
+        "refresh" => snapshot(rt, session, view, key, body).await,
         "release" => {
             rt.release(view);
             Ok(json!({"ok":true}))

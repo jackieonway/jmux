@@ -42,7 +42,7 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"platform":if self.windows(){"windows"}else{"linux"},"path":writable.then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"writable":writable})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"platform":if self.windows(){"windows"}else{"linux"},"path":writable.then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"archiveRead":true,"writable":writable})
     }
 }
 
@@ -201,36 +201,43 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
     Some(found)
 }
 fn append_extra(found: &mut Vec<Workspace>) -> Option<()> {
-    // 额外根必须由主机指定来源，再按独立标识授权。桌面已有授权不向上扩展。
     if let Ok(raw) = std::env::var("JMUX_CODEX_REMOTE_ROOTS") {
-        let roots: Vec<Value> = serde_json::from_str(&raw).ok()?;
-        for entry in roots {
-            let path = entry["path"].as_str()?;
-            let Some(source) = found
-                .iter()
-                .find(|p| entry["workspaceId"] == p.id && p.host.is_some())
-            else {
-                continue;
-            };
-            if !folders::valid_path(path) || source.windows() == path.starts_with('/') {
+        apply_extra(found, serde_json::from_str(&raw).ok()?, false)?;
+    }
+    Some(())
+}
+
+// 保存时检查来源，运行时跳过 Codex 已移除的项目。额外根仍需独立授权。
+fn apply_extra(found: &mut Vec<Workspace>, roots: Vec<Value>, strict: bool) -> Option<()> {
+    for entry in roots {
+        let path = entry["path"].as_str()?;
+        let Some(source) = found
+            .iter()
+            .find(|p| entry["workspaceId"] == p.id && p.host.is_some())
+        else {
+            if strict {
                 return None;
             }
-            if found
-                .iter()
-                .any(|p| p.host_key == source.host_key && p.cwd == path)
-            {
-                continue;
-            }
-            found.push(Workspace {
-                id: digest(json!(["extra", source.id, path])),
-                cwd: path.into(),
-                paths: vec![path.into()],
-                host: source.host.clone(),
-                label: path.into(),
-                alias: source.alias.clone(),
-                host_key: source.host_key.clone(),
-            });
+            continue;
+        };
+        if !folders::valid_path(path) || source.windows() == path.starts_with('/') {
+            return None;
         }
+        if found
+            .iter()
+            .any(|p| p.host_key == source.host_key && p.cwd == path)
+        {
+            continue;
+        }
+        found.push(Workspace {
+            id: digest(json!(["extra", source.id, path])),
+            cwd: path.into(),
+            paths: vec![path.into()],
+            host: source.host.clone(),
+            label: path.into(),
+            alias: source.alias.clone(),
+            host_key: source.host_key.clone(),
+        });
     }
     Some(())
 }
@@ -246,10 +253,25 @@ pub(crate) struct Choice {
 }
 
 /// 桌面设置只读取本地目录清单，绝不触发 SSH 或远端探测。
-pub(crate) fn choices() -> Option<Vec<Choice>> {
+fn local_projects() -> Option<Vec<Workspace>> {
     let client = super::super::CodexTasks::new();
-    let home = client.socket_path.parent()?.parent()?;
-    let mut rows = desktop(home)?;
+    desktop(client.socket_path.parent()?.parent()?)
+}
+
+pub(crate) fn valid_allowlist(raw: &str) -> bool {
+    allowlist(raw).is_some()
+}
+
+pub(crate) fn valid_extra_roots(raw: &str) -> bool {
+    let Ok(roots) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return false;
+    };
+    roots.is_empty()
+        || local_projects().is_some_and(|mut rows| apply_extra(&mut rows, roots, true).is_some())
+}
+
+pub(crate) fn choices() -> Option<Vec<Choice>> {
+    let mut rows = local_projects()?;
     let count = rows.len();
     append_extra(&mut rows)?;
     let raw = std::env::var("JMUX_CODEX_REMOTE_CONTROL").unwrap_or_default();
@@ -396,6 +418,31 @@ mod tests {
         assert!(load(&dir).unwrap().is_empty());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_validate_extra_roots_without_ssh() {
+        assert!(valid_extra_roots("[]"));
+        assert!(!valid_extra_roots("{}"));
+        let mut rows = projects(&json!({
+            "codex-managed-remote-connections":[{"hostId":"h","source":"codex-managed","hostname":"alice@example.org","sshPort":22,"identity":r"C:\Users\test\.ssh\k"}],
+            "remote-projects":[{"hostId":"h","remotePath":"/project"}]
+        }))
+        .unwrap();
+        let id = rows[0].id.clone();
+        let missing = json!({"workspaceId":"0".repeat(64),"path":"/"});
+        assert!(apply_extra(&mut rows, vec![missing.clone()], true).is_none());
+        assert!(apply_extra(&mut rows, vec![missing], false).is_some());
+        for path in [r"C:\", "/project/../other", "relative"] {
+            let entry = json!({"workspaceId":id,"path":path});
+            assert!(apply_extra(&mut rows, vec![entry], true).is_none());
+        }
+        let root = json!({"workspaceId":id,"path":"/"});
+        apply_extra(&mut rows, vec![root.clone(), root], true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].cwd, "/");
+        assert_ne!(rows[1].id, id);
+        assert_eq!(rows[1].host_key, rows[0].host_key);
     }
 
     #[test]

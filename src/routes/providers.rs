@@ -482,9 +482,9 @@ pub async fn dedicated_files(
             return stale();
         };
         let response = if parsed["kind"] == "file" {
-            crate::workspace::file_response(cwd, path, parsed["download"] == true)
+            crate::workspace::windows::browser_file(cwd, path, &parsed)
         } else {
-            crate::workspace::windows::listing(cwd, path, &parsed)
+            crate::workspace::windows::browser_listing(cwd, path, &parsed)
                 .await
                 .map(|v| json_response(StatusCode::OK, &v))
         };
@@ -748,12 +748,7 @@ pub async fn spawn_external(
             Some(serde_json::Value::String(id)) => Some(id.as_str()),
             _ => return AppError::bare(400, "Invalid workspace").into_response(),
         };
-        if roots.mode() == "account"
-            && !crate::capabilities::can_read_tasks(&state, session.user.id)
-        {
-            return AppError::bare(403, "Disabled").into_response();
-        }
-        let Some(root) = roots.launch_root(id) else {
+        let Some(root) = roots.select(id) else {
             return AppError::new(409, "WORKSPACE_CHANGED", "工作区已改变，请重新选择。")
                 .into_response();
         };
@@ -822,8 +817,6 @@ pub async fn spawn_external(
                         &state,
                         &session,
                         crate::codex::runtime::StartTask {
-                            #[cfg(windows)]
-                            project: &_pin,
                             cwd: &cwd,
                             prompt: prompt.as_deref().unwrap_or_default(),
                             skill_ids,
@@ -912,17 +905,12 @@ pub async fn initial_suggestions(
                 ("files", Some("claude")) => true,
                 _ => false,
             };
-            if !permitted
-                || (crate::workspace::windows::account_mode()
-                    && !crate::capabilities::can_read_tasks(&state, _session.user.id))
-            {
+            if !permitted {
                 return Err(AppError::new(403, "CONTROL_DISABLED", "该功能尚未开启。"));
             }
             let cwd = data["expectedRoot"].as_str().ok_or_else(invalid)?;
             let root = crate::workspace::windows::workspaces()
-                .and_then(|v| {
-                    v.launch_root(data.get("rootId").map(|v| v.as_str().unwrap_or_default()))
-                })
+                .and_then(|v| v.select(data.get("rootId").map(|v| v.as_str().unwrap_or_default())))
                 .ok_or_else(invalid)?;
             let dir = crate::workspace::windows::recheck(
                 &root.path,
@@ -991,15 +979,8 @@ pub async fn dir_suggestions(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let _session = match require_auth(&state, &headers) {
-        Ok(session) => session,
-        Err(resp) => return resp,
-    };
-    #[cfg(windows)]
-    if crate::workspace::windows::account_mode()
-        && !crate::capabilities::can_read_tasks(&state, _session.user.id)
-    {
-        return AppError::bare(403, "Disabled").into_response();
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
     }
     if !crate::capabilities::Capability::Terminal.enabled() {
         return AppError::bare(403, "Disabled").into_response();
@@ -1019,25 +1000,6 @@ pub async fn dir_suggestions(
     let page = params.get("page").and_then(|v| v.parse().ok()).unwrap_or(0);
     let hidden = params.get("hidden").is_some_and(|v| v == "1");
     let query = params.get("q").map(String::as_str).unwrap_or("");
-    #[cfg(windows)]
-    if params.contains_key("drive") || params.contains_key("view") {
-        return match roots.account_page(params).await {
-            Ok(data) => match require_auth(&state, &headers) {
-                Ok(_) => json_response(StatusCode::OK, &json!({"success":true,"data":data})),
-                Err(resp) => resp,
-            },
-            Err(e) => e.into_response(),
-        };
-    }
-    #[cfg(windows)]
-    if roots.len() == 0 {
-        return AppError::new(
-            409,
-            "WORKSPACE_CLIENT_UPDATE",
-            "请刷新页面后重新选择工作目录。",
-        )
-        .into_response();
-    }
     #[cfg(windows)]
     let result = roots.browse(
         params.get("rootId").map(String::as_str),

@@ -45,8 +45,8 @@ const pages = [
   "概览",
   "工作区",
   "设备管理",
-  "网络接入",
-  "访问权限",
+  "环境变量",
+  "权限设置",
   "偏好设置",
 ];
 const icons = [
@@ -58,14 +58,13 @@ const icons = [
   Settings,
 ];
 const permissions = [
-  ["浏览所有盘符", "可选当前账号有权访问的文件夹，已有项目历史需单独授权。"],
-  ["终端控制", "仅允许输入到 JMux 创建的专用终端。"],
-  ["任务写入", "允许从手机新建任务和发送消息。"],
-  ["审批与提问", "允许响应当前任务中的审批或提问。"],
-  ["文件上传", "允许向已授权的会话上传附件。"],
-  ["全局只读", "开启后优先于所有写入权限。"],
-  ["自动打开共享桌面", "登录自启时也打开 Codex 共享桌面。"],
-];
+  ["终端控制", "允许输入到 JMux 创建的专用终端。", "JMUX_TERMINAL_WRITE"],
+  ["任务写入", "允许从手机新建任务和发送消息。", "JMUX_TASK_WRITE"],
+  ["审批与提问", "允许响应当前任务中的审批或提问。", "JMUX_APPROVAL"],
+  ["文件上传", "允许向已授权的会话上传附件。", "JMUX_UPLOAD"],
+  ["全局只读", "开启后优先于所有写入权限。", "JMUX_READ_ONLY"],
+  ["自动打开共享桌面", "登录自启时也打开 Codex 共享桌面。", "JMUX_CODEX_DESKTOP"],
+] as const;
 type Popup = {
   title: string;
   body: ReactNode;
@@ -78,12 +77,7 @@ const exitPopup = (): Popup => ({
   request: { op: "exit" },
 });
 function needsReview(request?: Request) {
-  return (
-    !!request &&
-    ["exit", "origin", "permission", "remote", "roots", "tunnel"].includes(
-      request.op,
-    )
-  );
+  return !!request && ["exit", "origin", "env", "tunnel"].includes(request.op);
 }
 function Dialog({
   title,
@@ -198,21 +192,65 @@ function Pair({ close, reload }: { close: () => void; reload: () => void }) {
     </div>
   );
 }
-function Network({
+function Environment({
   data,
   confirm,
   edit,
   check,
+  firewall,
+  busy,
   status,
 }: {
   data: Snapshot;
   confirm: (name: string, body: string, request: Request) => void;
   edit: () => void;
   check: () => void;
+  firewall: () => void;
+  busy: boolean;
   status: string;
 }) {
   const t = data.tunnel;
   const [managed, enable] = useState(t.enabled);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const changes = Object.fromEntries(
+    Object.entries(draft)
+      .map(([key, value]) => [key, value.trim()])
+      .filter(([key, value]) => !data.overrides.includes(key) && value !== (data.env[key] ?? "")),
+  );
+  const changed = Object.keys(changes);
+  function field(key: string, label: string, placeholder = "") {
+    const locked = data.overrides.includes(key);
+    const number = key === "SERVER_PORT" || key === "TRUSTED_PROXY_HOPS";
+    const props = {
+      name: key,
+      value: draft[key] ?? data.env[key] ?? "",
+      onChange: (ev: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+        setDraft({ ...draft, [key]: ev.target.value }),
+    };
+    return (
+      <label>
+        <span>{label} <small>{key}</small></span>
+        {key === "CLIENT_IP_HEADER" ? (
+          <select {...props} disabled={locked}>
+            <option value="">默认（none）</option>
+            {["none", "x-real-ip", "x-forwarded-for", "cf-connecting-ip"].map((value) =>
+              <option key={value}>{value}</option>,
+            )}
+          </select>
+        ) : (
+          <input
+            {...props}
+            type={number ? "number" : "text"}
+            min={number ? 1 : undefined}
+            max={number ? (key === "SERVER_PORT" ? 65535 : 8) : undefined}
+            required={key === "JMUX_WORKSPACE_HOME"}
+            placeholder={placeholder}
+            readOnly={locked}
+          />
+        )}
+      </label>
+    );
+  }
   return (
     <>
       <div className="panel">
@@ -230,12 +268,59 @@ function Network({
             {status}
           </button>
         </Row>
+        <Row name="Windows 防火墙" desc="按当前生效的监听地址和受信代理更新规则。">
+          <button className="secondary shrink-0" disabled={busy} onClick={firewall}>
+            重试授权
+          </button>
+        </Row>
+      </div>
+      <form
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          if (!changed.length) return;
+          confirm(
+            "保存并重启",
+            "将更新 " + changed.join("、") + "。清空的项将被移除，重启将结束专用终端。",
+            { op: "env", values: changes },
+          );
+        }}
+      >
+        <Title>监听与代理</Title>
+        <div className="panel form env-fields p-5">
+          {field("HOST", "监听地址", "127.0.0.1")}
+          {field("SERVER_PORT", "服务端口", "3001")}
+          {field("TRUSTED_PROXIES", "受信代理", "代理 IP 或 CIDR，以逗号分隔")}
+          {field("CLIENT_IP_HEADER", "客户端 IP 头")}
+          {field("TRUSTED_PROXY_HOPS", "代理跳数", "1")}
+        </div>
+        <Title>命令行与工作区</Title>
+        <div className="panel form env-fields p-5">
+          {field("JMUX_CLI_PATH", "CLI 搜索路径", "多个目录以分号分隔")}
+          {field("JMUX_WORKSPACE_HOME", "主工作区", "C:\\work")}
+          {field("JMUX_WORKSPACE_ROOTS", "附加工作区", "目录路径的 JSON 数组")}
+          {field("JMUX_WORKSPACE_DRIVES", "开放盘符", "C:,D:")}
+          {field("JMUX_CODEX_REMOTE_WORKSPACES", "远程浏览", "项目标识，以逗号分隔")}
+          {field("JMUX_CODEX_REMOTE_CONTROL", "远程控制", "项目标识，以逗号分隔")}
+          {field("JMUX_CODEX_REMOTE_ROOTS", "远程附加目录", "包含 workspaceId 和 path 的 JSON 数组")}
+        </div>
+        {data.overrides.length > 0 && (
+          <p className="mt-4 break-all">启动环境覆盖　{data.overrides.join("、")}</p>
+        )}
+        <div className="flex justify-end mt-5">
+          <button className="primary" disabled={busy || !changed.length}>保存环境变量并重启</button>
+        </div>
+      </form>
+      <Title>当前路径</Title>
+      <div className="panel">
+        <Row name="环境文件 JMUX_ENV_FILE" desc={data.env.JMUX_ENV_FILE} />
+        <Row name="数据目录 JMUX_DATA_DIR" desc={data.env.JMUX_DATA_DIR} />
+        <Row name="数据库 DATABASE_PATH" desc={data.env.DATABASE_PATH} />
       </div>
       <Title>接入方式</Title>
       <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const form = new FormData(e.currentTarget);
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          const form = new FormData(ev.currentTarget);
           const read = (key: string) => String(form.get(key) ?? "").trim();
           confirm(
             "保存并重启",
@@ -248,7 +333,7 @@ function Network({
             },
           );
           const secret =
-            e.currentTarget.querySelector<HTMLInputElement>("[name=token]");
+            ev.currentTarget.querySelector<HTMLInputElement>("[name=token]");
           if (secret) secret.value = "";
         }}
       >
@@ -328,7 +413,7 @@ function App() {
   const [dark, theme] = useState(localStorage.theme === "dark");
   const [status, check] = useState("待检查");
   const [editing, edit] = useState(false);
-  const [rp, setRp] = useState("");
+  const [rp, setRp] = useState<string>();
   const [closeToTray, prefer] = useState(localStorage.closeToTray !== "0");
   const latest = useRef(0);
   const reload = useCallback(async () => {
@@ -626,13 +711,15 @@ function App() {
     </>
   );
   const setting = (i: number) => {
-    const [n, d] = permissions[i],
-      on = i === 6 ? data.desktopAuto : data.flags[i];
+    const [n, d, key] = permissions[i];
+    const on = data.flags[i];
+    const inherited = data.overrides.includes(key);
     return (
-      <Row key={n} name={n} desc={d}>
+      <Row key={n} name={n} desc={inherited ? key + " 由启动环境指定" : d}>
         <Toggle
           on={on}
           title={n}
+          disabled={inherited || busy}
           click={() =>
             confirm(
               "更改访问权限",
@@ -640,7 +727,7 @@ function App() {
                 (on ? "关闭" : "开启") +
                 "「" +
                 n +
-                "」吗？保存后重启，专用终端将结束。",
+                (i === 5 ? "」吗？下次启动时生效。" : "」吗？保存后立即生效。"),
               { op: "permission", index: i, value: !on },
             )
           }
@@ -674,7 +761,7 @@ function App() {
             }}
           />
         </Row>
-        {setting(6)}
+        {setting(5)}
       </div>
       <Title>关于 JMux</Title>
       <div className="panel">
@@ -709,8 +796,9 @@ function App() {
         const request: Request = {
           op: "origin",
           origin,
-          rp,
+          rp: (rp ?? data.rp).trim(),
           port: Number(fields.get("port")),
+          workspace: String(fields.get("workspace")).trim(),
         };
         if (ready)
           confirm(
@@ -724,7 +812,6 @@ function App() {
       {!ready && (
         <>
           <p>{data.problem}</p>
-          <p>新装默认可浏览本机盘符，已有授权保持不变。</p>
           <p>
             {data.tools} · {data.dataDir}
           </p>
@@ -736,9 +823,11 @@ function App() {
           required
           type="url"
           name="origin"
+          readOnly={data.overrides.includes("PUBLIC_ORIGIN")}
           defaultValue={data.origin}
           placeholder="https://"
           onChange={(e) => {
+            if (data.overrides.includes("RP_ID")) return;
             try {
               setRp(new URL(e.target.value).hostname);
             } catch {
@@ -751,6 +840,7 @@ function App() {
         本机端口
         <input
           name="port"
+          readOnly={data.overrides.includes("SERVER_PORT")}
           type="number"
           min="1"
           max="65535"
@@ -762,9 +852,20 @@ function App() {
         通行密钥域名
         <input
           name="rp"
+          readOnly={data.overrides.includes("RP_ID")}
           required
-          value={rp}
+          value={rp ?? data.rp}
           onChange={(e) => setRp(e.target.value)}
+        />
+      </label>
+      <label>
+        主工作区（本机固定磁盘）
+        <input
+          name="workspace"
+          required
+          readOnly={data.overrides.includes("JMUX_WORKSPACE_HOME")}
+          defaultValue={data.env.JMUX_WORKSPACE_HOME}
+          placeholder="C:\work"
         />
       </label>
       {data.overrides.length > 0 && (
@@ -839,9 +940,8 @@ function App() {
               [
                 home,
                 <Workspace
-                  account={data.flags[0]}
                   sessions={rows}
-                  confirm={confirm}
+                  home={data.env.JMUX_WORKSPACE_HOME}
                   notify={toast}
                 />,
                 <>
@@ -857,8 +957,10 @@ function App() {
                     {paused ? "恢复手机访问" : "暂停手机访问"}
                   </button>
                 </>,
-                <Network
+                <Environment
                   data={data}
+                  firewall={() => void perform({ op: "firewall" })}
+                  busy={busy}
                   edit={configure}
                   check={() => {
                     check("正在检查…");
@@ -869,11 +971,11 @@ function App() {
                 />,
                 <>
                   <div className="panel">
-                    {permissions.slice(0, 6).map((_, i) => setting(i))}
+                    {permissions.slice(0, 5).map((_, i) => setting(i))}
                   </div>
                   <p className="mt-4">
                     权限仅可在本机更改。
-                    {data.flags[5] ? "当前已强制只读。" : ""}
+                    {data.flags[4] ? "当前已强制只读。" : ""}
                     {data.overrides.length
                       ? "启动环境覆盖　" + data.overrides.join("、")
                       : ""}

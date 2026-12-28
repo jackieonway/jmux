@@ -46,9 +46,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(db: Db, boot_config: DeploymentConfig) -> Self {
         let jwt_secret = db.ensure_jwt_secret();
-        let codex = CodexTasks::new();
-        #[cfg(windows)]
-        codex.registry.restore_projects(&db);
         let (events, _) = broadcast::channel::<String>(64);
         Self {
             #[cfg(windows)]
@@ -77,7 +74,7 @@ impl AppState {
             claude_models: Mutex::new(crate::tmux::ClaudeModelCache::default()),
             switched_models: Mutex::new(HashMap::new()),
             push_last_test: Mutex::new(HashMap::new()),
-            codex,
+            codex: CodexTasks::new(),
             boot_config,
         }
     }

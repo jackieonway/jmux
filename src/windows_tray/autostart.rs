@@ -14,6 +14,10 @@ fn command() -> io::Result<String> {
 }
 
 fn read(key: &[u16]) -> io::Result<Option<String>> {
+    read_value(key, NAME)
+}
+
+pub(super) fn read_value(key: &[u16], name: &str) -> io::Result<Option<String>> {
     let mut buf = vec![0u16; 32768];
     let mut len = (buf.len() * 2) as u32;
     // SAFETY: 返回长度单位为字节，缓冲区在调用期间有效。
@@ -21,7 +25,7 @@ fn read(key: &[u16]) -> io::Result<Option<String>> {
         RegGetValueW(
             HKEY_CURRENT_USER,
             key.as_ptr(),
-            wide(NAME).as_ptr(),
+            wide(name).as_ptr(),
             RRF_RT_REG_SZ,
             null_mut(),
             buf.as_mut_ptr().cast(),

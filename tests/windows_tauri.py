@@ -1,5 +1,5 @@
 """仅使用隔离进程的 UI Automation 元素。不向桌面全局发送按键，不打开调试端口。"""
-from windows_tray import capture, env_for, free_port, invoke, start, user, wait, windows
+from windows_tray import boot_id, capture, env_for, free_port, invoke, start, user, wait, windows
 from contextlib import contextmanager
 import base64
 import json
@@ -21,6 +21,7 @@ $element=[System.Windows.Automation.AutomationElement]
 $all=[System.Windows.Automation.Condition]::TrueCondition
 $scope=[System.Windows.Automation.TreeScope]::Descendants
 $invoke=[System.Windows.Automation.InvokePattern]::Pattern
+$toggle=[System.Windows.Automation.TogglePattern]::Pattern
 $button=[System.Windows.Automation.ControlType]::Button
 while($null -ne ($line=[Console]::ReadLine())){
   $r=ConvertFrom-Json $line
@@ -33,6 +34,11 @@ while($null -ne ($line=[Console]::ReadLine())){
       $target=$null
       foreach($item in $items){
         if($item.Current.Name -eq $r.name){
+          if($null -ne $r.checked){
+            if(!$item.Current.IsEnabled -or !$item.GetCurrentPropertyValue($element::IsTogglePatternAvailableProperty)){continue}
+            if([int]$item.GetCurrentPattern($toggle).Current.ToggleState -eq [int]$r.checked){$target=$item;break}
+            continue
+          }
           if(!$r.click){$target=$item;break}
           if($item.Current.ControlType -eq $button -and $item.Current.IsEnabled){$target=$item}
         }
@@ -42,7 +48,10 @@ while($null -ne ($line=[Console]::ReadLine())){
     Start-Sleep -Milliseconds 100
   }
   if($ok -and $r.click){
-    try{$target.GetCurrentPattern($invoke).Invoke()}catch{$ok=$false}
+    try{
+      if($null -ne $r.checked){$target.GetCurrentPattern($toggle).Toggle()}
+      else{$target.GetCurrentPattern($invoke).Invoke()}
+    }catch{$ok=$false}
   }
   if($ok){[Console]::WriteLine("ok")}else{[Console]::WriteLine("missing")}
 }
@@ -88,8 +97,8 @@ class Screen:
         assert self.proc.poll() is None
         return wait(lambda: windows(self.proc.pid, "Tauri Window"), 20)[0]
 
-    def find(self, name, click=False):
-        payload = dict(pid=self.proc.pid, hwnd=self.handle(), name=name, click=click)
+    def find(self, name, click=False, checked=None):
+        payload = dict(pid=self.proc.pid, hwnd=self.handle(), name=name, click=click, checked=checked)
         # 快速重建时 UIA 会缓存已释放的 WebView 树。只允许重连后重读，绝不重试点击。
         for attempt in range(1 if click else 2):
             if attempt:
@@ -104,6 +113,12 @@ class Screen:
 
     def click(self, name):
         self.find(name, True)
+
+    def read_only(self, enabled):
+        self.find("全局只读", click=True, checked=not enabled)
+        self.find("更改访问权限")
+        self.click("确认")
+        self.find("全局只读", checked=enabled)
 
     def snap(self, name):
         time.sleep(.45)
@@ -133,8 +148,9 @@ def verify(binary,tmp,configured):
     env=env_for(tmp)
     env.update(COMPUTERNAME="Test-PC",WINDIR=os.environ["SystemRoot"])
     if configured:
+        port=free_port()
         subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test",
-                        "--rp-id","jmux.test","--port",free_port(),"--workspace-mode","account"],
+                        "--rp-id","jmux.test","--port",port,"--workspace",tmp],
                        cwd=tmp,env=env,check=True,capture_output=True)
     proc=start(binary,env,"tray")
     screen=Screen(proc)
@@ -155,15 +171,24 @@ def verify(binary,tmp,configured):
         screen.snap("dark")
         screen.click("切换主题")
         screen.click("工作区")
-        screen.find("此电脑")
-        screen.find(Path(tmp).anchor+" Windows 驱动器")
-        screen.snap("drives")
+        screen.find("主工作区")
+        screen.find(tmp)
+        screen.find("远程项目")
+        screen.snap("workspace")
         screen.click("设备管理")
         screen.find("还没有配对设备")
-        screen.click("网络接入")
+        screen.click("环境变量")
         screen.find("手机入口")
-        screen.click("访问权限")
-        screen.find("全局只读")
+        screen.find("命令行与工作区")
+        screen.click("权限设置")
+        original=boot_id(port)
+        assert original
+        for enabled in (True,False):
+            screen.read_only(enabled)
+            assert proc.poll() is None and windows(proc.pid)==[h]
+            assert boot_id(port)==original
+            config=(Path(tmp)/"JMux/data/jmux.env").read_text(encoding="utf8").splitlines()
+            assert f"JMUX_READ_ONLY={int(enabled)}" in config
         screen.click("偏好设置")
         screen.click("导出报告")
         report=wait(lambda:next((Path(tmp)/"JMux/data").glob("diagnostics-*.json"),None))
@@ -172,7 +197,7 @@ def verify(binary,tmp,configured):
         screen.click("取消")
         screen.click("概览")
         screen.hide()
-        print("六页、盘符、诊断、取消退出、关闭收起通过",flush=True)
+        print("六页、主工作区、全局只读切换保持服务实例、诊断、取消退出、关闭收起通过",flush=True)
         subprocess.run([binary,"tray"],cwd=tmp,env=env,timeout=12,check=True,capture_output=True)
         screen.find("本机服务运行中")
         assert windows(proc.pid)==[h] and len(windows(proc.pid,"Tauri Window"))==1
@@ -200,7 +225,7 @@ def verify_exit(test_exe, tmp):
     env = env_for(tmp)
     env.update(WINDIR=os.environ["SystemRoot"], JMUX_TEST_EXIT="1", JMUX_TEST_NODE=shutil.which("node.exe"),
                PUBLIC_ORIGIN="https://jmux.test", RP_ID="jmux.test",
-               JMUX_WORKSPACE_MODE="account",COMPUTERNAME="Test-PC")
+               JMUX_WORKSPACE_HOME=tmp,COMPUTERNAME="Test-PC")
     proc = start(test_exe, env, "--ignored", "--exact",
                  "windows_sessions::tests::exit_window_fixture", "--test-threads=1")
     screen = Screen(proc)
@@ -214,6 +239,10 @@ def verify_exit(test_exe, tmp):
         screen.find("确认并重启")
         screen.click("取消")
         assert not (Path(tmp) / "JMux/data/jmux.env").exists()
+        screen.click("权限设置")
+        screen.read_only(True)
+        screen.read_only(False)
+        screen.click("偏好设置")
         screen.click("退出 JMux")
         screen.find("将结束 1 个专用终端")
         assert not windows(proc.pid, "#32770")
@@ -238,7 +267,7 @@ def verify_exit(test_exe, tmp):
         screen.find("codex · Renamed · " + terminal_id)
         screen.click("确认退出")
         assert proc.wait(15) == 0
-        print("真实 ConPTY 取消后回显、重复托盘请求、改名拒绝与单次确认退出通过",flush=True)
+        print("真实 ConPTY 权限切换与取消后回显、重复托盘请求、改名拒绝与单次确认退出通过",flush=True)
     finally:
         screen.close()
         if proc.poll() is None:

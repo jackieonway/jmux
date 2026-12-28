@@ -1,6 +1,5 @@
 //! 仅提供本机管理所需的类型化操作，不接受任意命令、配置键或读取文件请求。
 use super::*;
-use crate::workspace::windows;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,6 +14,7 @@ use std::collections::HashMap;
 pub(super) enum Request {
     Status,
     Projects,
+    Firewall,
     Check,
     Pair,
     Ticket,
@@ -36,22 +36,10 @@ pub(super) enum Request {
     Revoke {
         id: String,
     },
-    Browse {
-        params: HashMap<String, String>,
-    },
-    Remote {
-        id: String,
-        level: usize,
-        previous: usize,
-    },
-    Roots {
-        roots: Vec<String>,
-        root_id: Option<String>,
-        directory_id: Option<String>,
-    },
     Origin {
         origin: String,
         rp: String,
+        workspace: String,
         port: u16,
     },
     Permission {
@@ -62,6 +50,10 @@ pub(super) enum Request {
         enabled: bool,
         values: [String; 4],
         token: String,
+    },
+    Env {
+        #[serde(deserialize_with = "environment_changes")]
+        values: settings::Updates,
     },
 }
 #[derive(Deserialize)]
@@ -75,6 +67,26 @@ pub(super) enum WindowAction {
 
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_default()
+}
+
+fn environment_changes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<settings::Updates, D::Error> {
+    let fields = HashMap::<String, String>::deserialize(deserializer)?;
+    if fields.is_empty()
+        || fields
+            .keys()
+            .any(|key| !settings::EDITABLE.contains(&key.as_str()))
+    {
+        return Err(serde::de::Error::custom("请检查环境变量名称。"));
+    }
+    Ok(fields
+        .into_iter()
+        .map(|(key, value)| {
+            let text = value.trim();
+            (key, (!text.is_empty()).then(|| text.to_owned()))
+        })
+        .collect())
 }
 
 fn status() -> Value {
@@ -101,41 +113,23 @@ fn status() -> Value {
             }
         }
     }
-    let mut overrides = Vec::new();
-    let inherited = |key: &str| {
-        settings::INHERITED
-            .get()
-            .is_some_and(|set| set.contains(key))
-    };
-    let flags: Vec<_> = settings::FLAGS
+    let overrides = settings::overrides();
+    let flags = settings::FLAGS.map(|(key, _)| settings::flag_enabled(key));
+    let mut fields: HashMap<_, _> = settings::EDITABLE
         .iter()
-        .map(|(k, _)| {
-            if inherited(k) {
-                overrides.push(*k)
-            }
-            match *k {
-                "JMUX_WORKSPACE_MODE" => {
-                    windows::account_mode()
-                        || (app.is_none()
-                            && env(k).is_empty()
-                            && env("JMUX_WORKSPACE_HOME").is_empty())
-                }
-                "JMUX_READ_ONLY" => std::env::var_os(k).is_some_and(|v| v != "0"),
-                _ => env(k) == "1",
-            }
-        })
+        .map(|&key| (key, env(key)))
         .collect();
-    for k in [
-        "PUBLIC_ORIGIN",
-        "RP_ID",
-        "SERVER_PORT",
-        "DATABASE_PATH",
+    fields.insert("HOST", cfg.bind_host.clone());
+    fields.insert("SERVER_PORT", cfg.port.to_string());
+    fields.insert(
         "JMUX_ENV_FILE",
-    ] {
-        if inherited(k) {
-            overrides.push(k)
-        }
-    }
+        config::env_file_path().display().to_string(),
+    );
+    fields.insert("JMUX_DATA_DIR", config::data_dir().display().to_string());
+    fields.insert(
+        "DATABASE_PATH",
+        config::database_path().display().to_string(),
+    );
     static TOOLS: OnceLock<String> = OnceLock::new();
     let tools = TOOLS.get_or_init(|| {
         let cli = |name| {
@@ -162,16 +156,13 @@ fn status() -> Value {
         "computer":std::env::var("COMPUTERNAME").unwrap_or_else(|_|"本机".into()),"version":config::RUNNING_VERSION,
         "origin":env("PUBLIC_ORIGIN"),"rp":env("RP_ID"),"port":cfg.port,"bind":cfg.bind_host,
         "paused":app.is_some_and(|s|s.paused()),"devices":devices,"sessions":sessions,"flags":flags,
-        "startup":autostart::active(),"desktopAuto":env("JMUX_CODEX_DESKTOP")=="1",
+        "startup":autostart::active(),
         "tools":tools,"overrides":overrides,"dataDir":config::data_dir(),
+        "env":fields,
         "tunnel":{"enabled":env("JMUX_FRPC_ENABLED")=="1","path":path,"server":server,"port":port,"subdomain":subdomain,"status":tunnel::status()}
     })
 }
 
-fn projects_view() -> Value {
-    let remote=crate::codex::remote::choices().map(|rows|rows.into_iter().map(|row|json!({"id":row.id,"host":row.host,"path":row.path,"level":row.level,"available":row.available})).collect::<Vec<_>>());
-    json!({"roots":projects::local_roots(),"remote":remote,"wholeDrives":!env("JMUX_WORKSPACE_DRIVES").is_empty()})
-}
 fn service() -> Result<Arc<AppState>, String> {
     state().ok_or_else(|| "请先完成本机配置。".into())
 }
@@ -184,7 +175,16 @@ fn sync_command(request: Request) -> Result<Value, String> {
     let mut changes = settings::Updates::new();
     match request {
         Status => return Ok(status()),
-        Projects => return Ok(projects_view()),
+        Projects => {
+            let remote=crate::codex::remote::choices().map(|rows| rows.into_iter().map(|row| {
+                json!({"id":row.id,"host":row.host,"path":row.path,"level":row.level,"available":row.available})
+            }).collect::<Vec<_>>());
+            return Ok(json!({"remote":remote}));
+        }
+        Firewall => {
+            settings::sync_firewall(&service()?.boot_config)?;
+            return Ok(json!("网络访问规则已更新。"));
+        }
         Startup => autostart::toggle().map_err(|e| e.to_string())?,
         Pause { paused } => {
             service()?.set_paused(paused)?;
@@ -209,7 +209,12 @@ fn sync_command(request: Request) -> Result<Value, String> {
             }))
         }
         Exit => {}
-        Origin { origin, rp, port } => {
+        Origin {
+            origin,
+            rp,
+            port,
+            workspace,
+        } => {
             let url = reqwest::Url::parse(&origin).map_err(|_| "手机入口必须为 HTTPS 地址。")?;
             if url.scheme() != "https"
                 || url.path() != "/"
@@ -226,57 +231,20 @@ fn sync_command(request: Request) -> Result<Value, String> {
                 "PUBLIC_ORIGIN".into(),
                 Some(url.origin().ascii_serialization()),
             );
+            changes.insert(
+                "JMUX_WORKSPACE_HOME".into(),
+                Some(workspace.trim().to_owned()),
+            );
             changes.insert("RP_ID".into(), Some(rp));
             changes.insert("SERVER_PORT".into(), Some(port.to_string()));
-            if env("JMUX_WORKSPACE_MODE").is_empty() && env("JMUX_WORKSPACE_HOME").is_empty() {
-                changes.insert("JMUX_WORKSPACE_MODE".into(), Some("account".into()));
-            }
             return submit(changes);
         }
         Permission { index, value } => {
-            let _ = service()?;
-            let key = if index == 6 {
-                "JMUX_CODEX_DESKTOP"
-            } else {
-                settings::FLAGS.get(index).ok_or("未知权限。")?.0
-            };
-            let setting = if index == 0 {
-                if value {
-                    "account"
-                } else {
-                    "configured"
-                }
-            } else if value {
-                "1"
-            } else {
-                "0"
-            };
-            changes.insert(key.into(), Some(setting.into()));
-            return submit(changes);
-        }
-        Remote {
-            id,
-            level,
-            previous,
-        } => {
-            let mut rows = crate::codex::remote::choices().ok_or("无法读取已保存的远程项目。")?;
-            let row = rows
-                .iter_mut()
-                .find(|r| r.id == id && r.available && r.level == previous)
-                .ok_or("远程项目已改变，请重新选择。")?;
-            if level > 2 {
-                return Err("无效权限。".into());
-            }
-            row.level = level;
-            if !projects::remote_updates(&rows, &mut changes) {
-                return Err("远程项目数量超限。".into());
-            }
-            return submit(changes);
-        }
-        Roots { roots, .. } => {
-            let paths: Vec<_> = roots.iter().map(String::as_str).collect();
-            projects::update_roots(&mut changes, &paths);
-            return submit(changes);
+            service()?;
+            let key = settings::FLAGS.get(index).ok_or("未知权限。")?.0;
+            changes.insert(key.into(), Some(if value { "1" } else { "0" }.into()));
+            settings::save_flags(&changes)?;
+            return Ok(json!("设置已生效。"));
         }
         Tunnel {
             enabled,
@@ -285,25 +253,15 @@ fn sync_command(request: Request) -> Result<Value, String> {
         } => {
             tunnel::save_config(enabled, values, token)?;
         }
+        Env { values } => return submit(values),
         _ => return Err("无效管理操作。".into()),
     }
     Ok(Value::Null)
 }
 
-async fn browse(params: HashMap<String, String>) -> Result<Value, String> {
-    windows::workspaces()
-        .ok_or("工作区配置不可用。")?
-        .account_page(params)
-        .await
-        .map_err(|e| e.message)
-}
-
 fn dispatch(request: Request, reviewed: Option<Vec<String>>) -> Result<Value, String> {
     use Request::*;
-    let restart = matches!(
-        request,
-        Origin { .. } | Permission { .. } | Remote { .. } | Roots { .. } | Tunnel { .. }
-    );
+    let restart = matches!(request, Origin { .. } | Env { .. } | Tunnel { .. });
     if !restart && !matches!(request, Exit) {
         return sync_command(request);
     }
@@ -384,39 +342,6 @@ pub(super) async fn run(
                 .map(|_| json!("已请求打开共享桌面。"))
                 .map_err(|_| "无法打开 Codex，请检查官方桌面包。".into())
         }
-        Browse { params } => return browse(params).await,
-        Roots {
-            ref roots,
-            ref root_id,
-            ref directory_id,
-        } => {
-            let before = projects::local_roots();
-            if roots.len() == before.len() + 1 && roots.starts_with(&before) {
-                let path = roots.last().unwrap();
-                let drive = path.get(..2).ok_or("无效路径。")?;
-                let params = HashMap::from([
-                    ("prefix".into(), path.clone()),
-                    ("drive".into(), drive.to_string()),
-                    ("rootId".into(), root_id.clone().ok_or("请重新选择盘符。")?),
-                    (
-                        "directoryId".into(),
-                        directory_id.clone().ok_or("请重新选择目录。")?,
-                    ),
-                ]);
-                browse(params).await?;
-            } else if roots.len() + 1 != before.len()
-                || !(0..before.len()).any(|skip| {
-                    before
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != skip)
-                        .map(|(_, p)| p)
-                        .eq(roots)
-                })
-            {
-                return Err("授权目录已变化，请重新选择。".into());
-            }
-        }
         _ => {}
     }
     tokio::task::spawn_blocking(move || dispatch(request, reviewed))
@@ -431,8 +356,13 @@ mod tests {
     fn desktop_request_is_closed() {
         for bad in [
             json!({"op":"run"}),
+            json!({"op":"browse","params":{}}),
+            json!({"op":"env","values":{"JMUX_ENV_FILE":"other"}}),
+            json!({"op":"env","values":{"HOST":"127.0.0.1","JMUX_DATA_DIR":"other"}}),
+            json!({"op":"env","values":{}}),
             json!({"op":"window","action":"fetch"}),
             json!({"op":"permission","index":1,"value":true,"key":"PATH"}),
+            json!({"op":"env","values":{"PATH":"C:\\Windows"}}),
         ] {
             assert!(serde_json::from_value::<Request>(bad).is_err())
         }

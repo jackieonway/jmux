@@ -12,11 +12,11 @@ pub(crate) async fn resource(
     raw: Bytes,
 ) -> Response {
     let body = match (method, resource.as_str()) {
-        (Method::GET, "models" | "skills" | "goal" | "history" | "item-image") => {
+        (Method::GET, "models" | "skills" | "goal" | "history" | "agent" | "item-image") => {
             let mut body =
                 json!({"attachment":headers.get("x-jmux-view").and_then(|s|s.to_str().ok())});
             for (k, v) in query_params(&uri) {
-                if matches!(k.as_str(), "cursor" | "item" | "index" | "kind") {
+                if matches!(k.as_str(), "cursor" | "child" | "item" | "index" | "kind") {
                     body[k] = json!(v);
                 }
             }
@@ -64,9 +64,9 @@ async fn run(
         if !valid_id(&ws) || !valid_id(&key) || !can_read_tasks(&state, session.user.id) {
             return Err(denied());
         }
-        let target = catalog::authorized(&state)
-            .await?
-            .into_iter()
+        let projects = catalog::authorized(&state).await?;
+        let target = projects
+            .iter()
             .find(|p| p.id == ws && p.writable())
             .ok_or_else(denied)?;
         let slot = state
@@ -83,13 +83,28 @@ async fn run(
         let response = match kind {
             "models" | "skills" => Json(rt.options(kind).await?).into_response(),
             "goal" => Json(public_goal(rt.goal().await?, &key)).into_response(),
+            "agent" => {
+                let child = body["child"].as_str().ok_or_else(bad_request)?;
+                let binding = crate::codex::agent::Binding::child(rt, child).await?;
+                verify()?;
+                let child_key = digest(json!(["thread", ws, child]));
+                state
+                    .codex
+                    .agents
+                    .remember(session.user.id, &child_key, binding);
+                Json(json!({"id":child_key})).into_response()
+            }
             "history" => {
                 let cursor = body["cursor"]
                     .as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .filter(|s| valid_cursor(s))
                     .ok_or_else(bad_request)?;
-                rt.current().await?;
-                Json(rt.page(true, Some(cursor)).await?).into_response()
+                let legacy = rt.current().await?["historyMode"] != "paginated";
+                let (method, params) = history_params(&rt.thread, legacy, Some(cursor));
+                let page = rt.call(method, params).await?;
+                check_page(&page, Some(cursor))?;
+                let messages = crate::codex::history::entries(&page, legacy)?;
+                Json(json!({"messages":messages,"nextCursor":page["nextCursor"]})).into_response()
             }
             "item-image" => {
                 let (turn, item) = body["item"]
@@ -114,7 +129,37 @@ async fn run(
                 crate::routes::phone::secure_image_response(mime, data, "private, no-store")
             }
             "file" | "files" => {
-                let value = files::files(rt, &body, kind == "file").await?;
+                // 不向另一台同名或同盘符的主机发送请求。Linux 仍以会话 cwd 为界。
+                let permitted = |p: &catalog::Workspace| {
+                    target.windows() && p.windows() && p.host_key == target.host_key && p.writable()
+                };
+                let root = match body.get("browseRootId") {
+                    None => None,
+                    Some(id) => Some(
+                        projects
+                            .iter()
+                            .find(|p| id == &p.id && permitted(p))
+                            .ok_or_else(denied)?,
+                    ),
+                };
+                let mut value =
+                    files::files(rt, &body, kind == "file", root.map(|p| p.cwd.as_str())).await?;
+                if let Some(selected) = root {
+                    if !catalog::authorized(&state)
+                        .await?
+                        .iter()
+                        .any(|p| p.id == selected.id && permitted(p))
+                    {
+                        return Err(denied());
+                    }
+                }
+                if kind == "files" && target.windows() && body["browse"] == true {
+                    value["fileRoots"] = json!(projects
+                        .iter()
+                        .filter(|p| permitted(p))
+                        .map(|p| json!({"id":p.id,"path":p.cwd}))
+                        .collect::<Vec<_>>());
+                }
                 if kind == "file" {
                     files::preview_response(value)?
                 } else {
@@ -169,7 +214,7 @@ async fn run(
                                         }
                                         Ok(res)
                                     }
-                                    Some("clear") => fresh(rt, &target, &body, permit).await,
+                                    Some("clear") => fresh(rt, target, &body, permit).await,
                                     _ => Err(bad_request()),
                                 }
                             }

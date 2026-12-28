@@ -381,19 +381,6 @@ impl Db {
             == Some(1)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn insert_project_binding(&self, key: &str, value: &str) -> bool {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO app_config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING",
-                params![key, value],
-            )
-            .ok()
-            == Some(1)
-    }
-
     pub fn set_config(&self, key: &str, value: &str) {
         let guard = self.conn.lock().unwrap();
         let _ = guard.execute(

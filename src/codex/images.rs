@@ -353,7 +353,9 @@ impl Runtime {
         #[cfg(windows)]
         if let Some(scope) = &self.remote {
             scope.verify().ok()?;
-            let item = self.item(true, turn, id).await?;
+            let item = self
+                .item(thread["historyMode"] != "paginated", turn, id)
+                .await?;
             let (_, _, source) = sources(&item)
                 .into_iter()
                 .find(|s| s.0 == kind && s.1 == index)?;
@@ -368,7 +370,12 @@ impl Runtime {
                 if path.is_empty() {
                     return None;
                 }
-                super::remote::files::image(self, path).await?
+                super::remote::files::image(
+                    self,
+                    path,
+                    kind == "recorded" && item["type"] == "imageView",
+                )
+                .await?
             };
             if data.len() as u64 > MAX || !uploads::decodable(&data) {
                 return None;

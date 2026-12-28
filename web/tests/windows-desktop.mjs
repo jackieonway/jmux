@@ -55,12 +55,21 @@ try {
         { title: "JMux", provider: "codex", cwd: "D:\\Projects\\JMux" },
         { title: "Studio", provider: "claude", cwd: "C:\\Studio" },
       ],
-      flags: [true, false, false, false, false, false],
+      flags: [false, false, false, false, false, false],
       startup: false,
       tools: "Codex",
-      overrides: [],
+      overrides: ["TRUSTED_PROXY_HOPS"],
       dataDir: "test",
-      desktopAuto: false,
+      env: {
+        HOST: "127.0.0.1",
+        SERVER_PORT: "3001",
+        CLIENT_IP_HEADER: "none",
+        TRUSTED_PROXY_HOPS: "1",
+        JMUX_WORKSPACE_HOME: "D:\\Projects",
+        JMUX_DATA_DIR: "C:\\test",
+        DATABASE_PATH: "C:\\test\\jmux.db",
+        JMUX_ENV_FILE: "C:\\test\\jmux.env",
+      },
       tunnel: {
         enabled: false,
         path: "",
@@ -71,6 +80,14 @@ try {
       },
     };
     window.calls = [];
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async (value) => { window.copied = value; } },
+    });
+    if (location.search === "?setup") {
+      data.ready = false;
+      data.env.JMUX_WORKSPACE_HOME = "";
+      data.origin = data.rp = "";
+    }
     window.terminals = ["codex · WinCheck · 1234", "claude · 工作区 · 5678"];
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
@@ -93,9 +110,26 @@ try {
           case "check":
             return;
           case "projects":
-            return { roots: [], remote: [] };
-          case "permission":
+            return {
+              remote: [{ id: "a".repeat(64), host: "Workstation", path: "/repo", level: 1, available: true }],
+            };
+          case "firewall":
+            if (reviewed) throw "重试授权不应重启";
+            return "已更新规则";
+          case "origin":
+            if (data.ready && !reviewed) throw "未核对重启终端";
+            data.origin = r.origin;
+            data.rp = r.rp;
+            data.env.JMUX_WORKSPACE_HOME = r.workspace;
+            data.ready = true;
+            return;
+          case "env":
             if (!reviewed || reviewed.length !== 2) throw "未核对重启终端";
+            Object.assign(data.env, r.values);
+            data.bind = data.env.HOST;
+            return;
+          case "permission":
+            if (reviewed) throw "更改权限不应重启";
             data.flags[r.index] = r.value;
             return;
           case "pause":
@@ -106,24 +140,6 @@ try {
           case "revoke":
             data.devices = data.devices.filter((d) => d.id !== r.id);
             return;
-          case "browse": {
-            const { prefix, drive } = r.params;
-            if (drive === "Z:") throw "盘符离线";
-            if (!prefix)
-              return {
-                home: "C:\\Users",
-                drives: ["C:\\", "D:\\", "E:\\", "F:\\", "Z:\\"],
-              };
-            const child = prefix === "D:\\" ? "Projects" : "JMux";
-            return {
-              current: prefix,
-              rootId: "volume",
-              directoryId: "identity",
-              entries: [
-                { name: child, path: prefix.replace(/\\$/, "") + "\\" + child },
-              ],
-            };
-          }
         }
       },
     };
@@ -140,6 +156,17 @@ try {
       path: process.env.JMUX_DESKTOP_CAPTURES + "/" + title + ".png",
     });
   };
+  await page.goto("http://jmux.local/?setup");
+  await page.getByLabel("手机访问地址").fill("https://test.example.org");
+  await click("保存并启动");
+  assert.equal(await page.evaluate(() => window.calls.some((r) => r.op === "origin")), false);
+  await page.getByLabel("主工作区").fill("D:\\Projects");
+  await click("保存并启动");
+  await page.getByRole("button", { name: "概览" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls.find((r) => r.op === "origin")), {
+    op: "origin", origin: "https://test.example.org", rp: "test.example.org",
+    port: 3001, workspace: "D:\\Projects",
+  });
   await page.goto("http://jmux.local/");
   await see("本机服务运行中");
   await snap("overview");
@@ -162,37 +189,49 @@ try {
   await snap("failed-pair");
   await click("取消配对");
   await click("工作区");
-  await see("D:");
+  await see("Workstation · /repo");
+  await click("复制标识");
+  await see("已复制远程项目标识");
+  assert.equal(await page.evaluate(() => window.copied), "a".repeat(64));
   await snap("workspace");
-  await page.getByText("D:\\", { exact: true }).click();
-  await click("Projects");
-  await click("JMux");
-  await click("使用此文件夹");
-  await see("当前选择");
-  assert(
-    (
-      await page.evaluate(() =>
-        window.calls.filter((r) => r.op === "browse").at(-1),
-      )
-    ).params.directoryId === "identity",
-  );
-  await page.getByLabel("输入文件夹路径").fill("C:/Users");
-  await click("转到目录");
-  await see("Users");
-  await click("刷新盘符");
-  await page.getByText("Z:\\", { exact: true }).click();
-  await see("盘符离线");
   await click("设备管理");
   await page.getByText("Xiaomi 15").click();
   await click("撤销此设备");
   await click("确认");
   await page.getByText("Xiaomi 15").waitFor({ state: "detached" });
-  await click("访问权限");
-  await page.getByRole("switch", { name: "任务写入" }).click();
+  await click("权限设置");
+  const flags = ["终端控制", "任务写入", "审批与提问", "文件上传", "全局只读", "自动打开共享桌面"];
+  for (const [index, name] of flags.entries()) {
+    if (index === 5) await click("偏好设置");
+    await page.getByRole("switch", { name, checked: false }).click();
+    await click("确认");
+    await page.getByRole("switch", { name, checked: true }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => window.calls.filter((r) => r.op === "permission").at(-1)),
+      { op: "permission", index, value: true },
+    );
+  }
+  assert.equal(await page.evaluate(() => window.calls.some((r) => r.op === "exitList")), false);
+  await click("环境变量");
+  await click("重试授权");
+  await see("已更新规则");
+  await click("编辑");
+  assert.equal(await page.getByLabel("主工作区（本机固定磁盘）").inputValue(), "D:\\Projects");
+  await click("关闭弹窗");
+  assert.equal(await page.getByLabel("代理跳数").isEditable(), false);
+  assert.equal(await btn("保存环境变量并重启").isDisabled(), true);
+  await page.getByLabel("监听地址 HOST").fill("0.0.0.0");
+  await page.getByLabel("受信代理").fill("192.168.28.1");
+  await page.getByLabel("客户端 IP 头").selectOption("x-real-ip");
+  await snap("environment");
+  await click("保存环境变量并重启");
   await see("将结束 2 个专用终端");
   await click("确认并重启");
-  await page.getByRole("switch", { name: "任务写入", checked: true }).waitFor();
-  await click("网络接入");
+  await see("0.0.0.0:3001");
+  assert.deepEqual(
+    await page.evaluate(() => window.calls.filter((r) => r.op === "env")),
+    [{ op: "env", values: { HOST: "0.0.0.0", TRUSTED_PROXIES: "192.168.28.1", CLIENT_IP_HEADER: "x-real-ip" } }],
+  );
   await click("待检查");
   await see("已通过");
   await click("概览");
@@ -244,8 +283,8 @@ try {
       "概览",
       "工作区",
       "设备管理",
-      "网络接入",
-      "访问权限",
+      "环境变量",
+      "权限设置",
       "偏好设置",
     ]) {
       await click(name);
@@ -293,7 +332,7 @@ try {
   await click("取消");
   await page.getByRole("dialog").waitFor({ state: "detached" });
   assert.deepEqual(errors, []);
-  console.log("桌面独立入口、六页交互、目录身份、确认及三种窗口尺寸通过");
+  console.log("首次配置、六页交互、权限即时切换、远程项目、环境变量、退出确认及窗口尺寸通过");
 } finally {
   await browser.close();
 }

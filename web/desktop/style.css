@@ -26,7 +26,8 @@ button:active {
   transform: translateY(1px);
 }
 button:focus-visible,
-input:focus-visible {
+input:focus-visible,
+select:focus-visible {
   outline: 3px solid #2bb89c77;
   outline-offset: 1px;
 }
@@ -648,7 +649,24 @@ em {
   gap: 7px;
   flex: 1;
 }
-input {
+.env-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr));
+}
+.env-fields label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.env-fields small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.form input[readonly],
+.form select:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+input,
+.form select {
   min-width: 0;
   width: 100%;
   padding: 9px 11px;

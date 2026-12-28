@@ -34,7 +34,8 @@ fn valid(name: &str) -> bool {
         })
 }
 
-mod drives;
+mod browser;
+pub use browser::{browser_file, browser_listing};
 mod files;
 pub use files::*;
 
@@ -100,7 +101,10 @@ fn identify(file: &File, path: &Path, identity: &mut Sha256, directory: bool) ->
         return None;
     }
     let final_name = String::from_utf16(&buffer[..n]).ok()?;
-    if !drives::matches_handle(path, &final_name) {
+    if !final_name
+        .strip_prefix(r"\\?\")?
+        .eq_ignore_ascii_case(path.to_str()?)
+    {
         return None;
     }
     // 同一对象被改名后，旧选择也应失效。使用句柄返回的名称，拒绝短路径别名。
@@ -124,13 +128,7 @@ pub(crate) fn quota_path(dir: &Path) -> Option<PathBuf> {
 }
 pub(crate) fn quota_folder(dir: &Path) -> Option<Directory> {
     let dir = quota_path(dir)?;
-    open_shared(
-        &dir,
-        dir.clone(),
-        None,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        false,
-    )
+    open_shared(&dir, dir.clone(), None, FILE_SHARE_READ | FILE_SHARE_WRITE)
 }
 
 pub(crate) fn quota_file(file: &File, path: &Path) -> bool {
@@ -185,20 +183,23 @@ fn open(root: &Path, input: &str) -> Option<Directory> {
 }
 
 fn open_checked(root: &Path, path: PathBuf, expected_root: Option<&str>) -> Option<Directory> {
-    open_shared(root, path, expected_root, FILE_SHARE_READ, false)
+    open_shared(root, path, expected_root, FILE_SHARE_READ)
 }
 fn open_shared(
     root: &Path,
     path: PathBuf,
     expected_root: Option<&str>,
     share: u32,
-    account: bool,
 ) -> Option<Directory> {
     let mut pins = vec![];
     let mut id = Sha256::new();
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if pins.is_empty() {
-            drives::check_volume(part, account, &mut id)?;
+            let drive: Vec<_> = part.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: 已验证的盘符根，以 NUL 结束。仅接受本地固定磁盘。
+            if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
+                return None;
+            }
         }
         // 替换配置文件需要父目录共享写入，所有祖先和目标目录都禁止共享删除。
         pins.push(pin_shared(
@@ -229,48 +230,9 @@ struct Root {
     id: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceMode {
-    Account,
-    Configured,
-}
-
-/// 保留显式授权根列表供旧客户端和历史过滤，账号模式不隐式添加盘根。
-pub struct Roots(Vec<Root>, WorkspaceMode);
+pub struct Roots(Vec<Root>);
 
 impl Roots {
-    pub fn mode(&self) -> &'static str {
-        match self.1 {
-            WorkspaceMode::Account => "account",
-            WorkspaceMode::Configured => "configured",
-        }
-    }
-
-    pub fn from_config(env: &std::collections::HashMap<String, String>) -> Option<Self> {
-        let value = |key: &str| env.get(key).map(String::as_str);
-        let mode = match value("JMUX_WORKSPACE_MODE") {
-            Some("account") => WorkspaceMode::Account,
-            None | Some("configured") => WorkspaceMode::Configured,
-            _ => return None,
-        };
-        let home = value("JMUX_WORKSPACE_HOME");
-        let extra = value("JMUX_WORKSPACE_ROOTS");
-        if mode == WorkspaceMode::Account && home.is_none() {
-            // 不允许用孤立的附加根或通配符替代主根。
-            if !serde_json::from_str::<Vec<String>>(extra.unwrap_or("[]"))
-                .ok()?
-                .is_empty()
-                || value("JMUX_WORKSPACE_DRIVES").is_some_and(|s| !s.trim().is_empty())
-            {
-                return None;
-            }
-            return Some(Self(Vec::new(), mode));
-        }
-        let mut roots = Self::parse(home, extra)?.with_drives(value("JMUX_WORKSPACE_DRIVES"))?;
-        roots.1 = mode;
-        Some(roots)
-    }
-
     pub fn parse(home: Option<&str>, extra: Option<&str>) -> Option<Self> {
         let additional: Vec<String> = serde_json::from_str(extra.unwrap_or("[]")).ok()?;
         let mut roots = Vec::new();
@@ -285,7 +247,7 @@ impl Roots {
             }
             roots.push(Root { path, id });
         }
-        Some(Self(roots, WorkspaceMode::Configured))
+        Some(Self(roots))
     }
 
     fn with_drives(mut self, setting: Option<&str>) -> Option<Self> {
@@ -355,7 +317,18 @@ fn drives() -> Vec<String> {
 pub fn workspaces() -> Option<&'static Roots> {
     static ROOTS: std::sync::OnceLock<Option<Roots>> = std::sync::OnceLock::new();
     ROOTS
-        .get_or_init(|| Roots::from_config(&crate::config::env_map()))
+        .get_or_init(|| {
+            let home = std::env::var("JMUX_WORKSPACE_HOME").ok()?;
+            let extra = std::env::var_os("JMUX_WORKSPACE_ROOTS");
+            Roots::parse(
+                Some(&home),
+                match &extra {
+                    Some(raw) => Some(raw.to_str()?),
+                    None => None,
+                },
+            )?
+            .with_drives(std::env::var("JMUX_WORKSPACE_DRIVES").ok().as_deref())
+        })
         .as_ref()
 }
 
@@ -372,51 +345,17 @@ pub fn open_thread(cwd: &str) -> Option<Directory> {
     open_checked(&root.path, path, Some(&root.id))
 }
 
-pub fn account_mode() -> bool {
-    workspaces().is_some_and(|r| r.1 == WorkspaceMode::Account)
-}
-
-/// 只允许使用先前核验并绑定到具体线程的目录身份。
-pub fn open_bound(cwd: &str, expected: &str) -> Option<Directory> {
-    if let Some(dir) = open_thread(cwd).filter(|dir| dir.id == expected) {
-        return Some(dir);
-    }
-    if !account_mode() {
-        return None;
-    }
-    let path = local(cwd)?;
-    recheck(path.ancestors().last()?, cwd, expected)
-}
-
 pub fn configured() -> Option<PathBuf> {
     Some(workspaces()?.select(None)?.path)
 }
 
 pub fn recheck(root: &Path, input: &str, expected: &str) -> Option<Directory> {
-    let dir = if !input.is_empty() && root.parent().is_none() && account_mode() {
-        let path = local(input)?;
-        if !path.starts_with(root) || files::protected(&path) {
-            return None;
-        }
-        open_shared(root, path, None, FILE_SHARE_READ, true)?
-    } else {
-        open(root, input)?
-    };
+    let dir = open(root, input)?;
     (dir.id == expected).then_some(dir)
 }
 
 pub fn page(root: &Path, input: &str, page: usize, hidden: bool, query: &str) -> Option<Value> {
     let dir = open(root, input)?;
-    list_page(root, &dir, page, hidden, query)
-}
-
-fn list_page(
-    root: &Path,
-    dir: &Directory,
-    page: usize,
-    hidden: bool,
-    query: &str,
-) -> Option<Value> {
     let parent = if dir.path == root {
         None
     } else {
@@ -436,7 +375,7 @@ fn list_page(
             continue;
         }
         let path = dir.path.join(&name);
-        if !files::protected(&path) && pin(&path, &mut Sha256::new()).is_some() {
+        if pin(&path, &mut Sha256::new()).is_some() {
             entries.push((name, path))
         }
     }
@@ -475,37 +414,6 @@ mod tests {
         assert!(open(Path::new(r"C:\work"), r"D:\work").is_none());
         assert!(open(Path::new(r"C:\work"), r"C:\work2").is_none());
     }
-    #[test]
-    fn workspace_mode_requires_explicit_opt_in() {
-        let mut env = std::collections::HashMap::new();
-        assert!(Roots::from_config(&env).is_none());
-        for mode in ["", "configured", "all", "Account"] {
-            env.insert("JMUX_WORKSPACE_MODE".into(), mode.into());
-            assert!(Roots::from_config(&env).is_none());
-        }
-        env.insert("JMUX_WORKSPACE_MODE".into(), "account".into());
-        let empty = Roots::from_config(&env).unwrap();
-        assert_eq!(empty.mode(), "account");
-        assert_eq!(empty.len(), 0);
-        assert!(empty.select(None).is_none());
-        env.insert("JMUX_WORKSPACE_DRIVES".into(), "*".into());
-        assert!(Roots::from_config(&env).is_none());
-        env.remove("JMUX_WORKSPACE_DRIVES");
-        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&path).unwrap();
-        env.insert("JMUX_WORKSPACE_HOME".into(), path.to_str().unwrap().into());
-        let account = Roots::from_config(&env).unwrap();
-        assert_eq!(account.len(), 1);
-        env.remove("JMUX_WORKSPACE_MODE");
-        let legacy = Roots::from_config(&env).unwrap();
-        assert_eq!(legacy.mode(), "configured");
-        assert_eq!(
-            account.select(None).unwrap().id,
-            legacy.select(None).unwrap().id
-        );
-        fs::remove_dir(path).unwrap();
-    }
-
     #[test]
     fn multiple_workspace_roots() {
         let parent = std::env::temp_dir().join(format!("jmux-{}", uuid::Uuid::new_v4()));

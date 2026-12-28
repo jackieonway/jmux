@@ -37,10 +37,6 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 在原生 Windows 控制台使用 `cargo test --locked --bin jmux conpty::tests`，保持标准输入、输出和错误流连接控制台。夹具依赖 Node，包含持续输出、独立进程树、缩放与输入、宿主退出和失败清理。宿主重定向标准流时可能使 CLI 失去终端，驱动会拒绝启动。真实 CLI 的交互验收另行进行。
 
-运行 `python -X utf8 tests/windows_tasks.py` 中的账号模式场景，验证无静态根时新建、初始文件引用、重开数据库以及隔离同目录的旧线程。使用本地模型桩和隔离的官方控制服务。
-
-账号模式在 Windows 原生运行 `cargo test --locked --bin jmux -j 1 -- windows_account_contract workspace_mode_requires_explicit_opt_in windows_contract --test-threads=1`。验证无主根启动、所有者权限、旧客户端行为和历史隔离。
-
 运行 `python -X utf8 tests/windows_setup.py target/release/jmux.exe` 验证私有数据目录、重复配置和错误退出码。运行 `cargo test --locked --bin jmux windows_` 验证进程表、启动限额和双设备协议。后者使用进程内 Axum Listener 做 WebSocket 握手，不经过系统 TCP。另运行 `node web/tests/windows-terminal.mjs` 测试模拟平台和目录响应。
 
 在 Windows 普通账号依次执行 `python -X utf8 tests/windows_control.py`、`python -X utf8 tests/windows_history.py` 和 `python -X utf8 tests/windows_tasks.py`。各脚本在临时工作区和 CODEX_HOME 启动独立官方控制端点及回环模型桩。最后一项分别测试写入开启、全局只读、仅终端写关闭、仅任务写关闭。
@@ -71,9 +67,15 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 在 Windows 上执行 `jmux codex-remote list`，仅从当前 `CODEX_HOME` 的桌面配置读取项目。每行依次为工作区标识、主机代号、连接配置状态、标签、远程目录。该命令不连接主机。单独确认要给已配对设备开放的项目，在现有启动环境设置 `JMUX_CODEX_REMOTE_WORKSPACES`，值为选中行的第一列，多个值用英文逗号分隔，最多 128 项。保留原有本地工作区设置和 `jmux start` 命令。缺省、空值、通配符和错误格式均关闭远程入口。移除配置并重启即可撤销，主机、端口、身份文件路径或项目目录变更后需重新核对标识。
 
-在 Codex 的未归档列表直接展开项目。本地使用普通文件夹，远程使用带地球角标的文件夹，名称右侧显示桌面的主机显示名。显示名缺失、重复或不合适时使用主机代号。同名项目分别按本地路径或远程工作区标识分组。归档页只显示本地任务。搜索和状态统计覆盖本地及已读取的远程会话，项目折叠时也显示计数和运行标记，失联时显示未知。详见[同列表验证记录](validation/windows-project-list.md)。
+在 Codex 的未归档列表直接展开项目。本地使用普通文件夹，远程使用带地球角标的文件夹，名称右侧显示桌面的主机显示名。显示名缺失、重复或不合适时使用主机代号。同名项目分别按本地路径或远程工作区标识分组。未归档和已归档分别统计。只显示筛选后仍有会话的项目，空目录仍可用于新建和文件选择。搜索和状态统计覆盖本地及已读取的远程会话，项目折叠时也显示计数和运行标记，失联或读取失败时在列表外提示。详见[验证记录](validation/windows-remote-workspaces.md#r10-空项目和远程归档)。
 
-新版前台项目列表每 12 秒按主机汇总一次已授权远程会话，最多同时访问两台主机。旧服务仍在展开项目时读取会话。使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。浏览范围为当前远端账号、该目录下最近 100 条未归档会话及每条最近 20 轮的文本。桌面配置优先使用同用户的 .codex-global-state.sqlite，未迁移的桌面才读取旧 JSON。项目变动后重新核对标识和授权。
+未归档列表在前台每 12 秒按主机汇总已授权会话，最多同时访问两台主机。旧服务按项目读取。使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。浏览范围为当前远端账号、该目录下最近 100 条未归档会话。支持归档查询的主机还会在进入已归档标签时读取同一范围内的归档记录，每台主机最多读取 32 页，每页 100 条。可搜索、刷新或只读查看归档文字，恢复和删除仍在原端进行。远程会话及归档先取最近 20 条记录，旧格式先取最近 3 轮。点击「更早消息」才向前读取一页，工具调用也计入条数。可写视图的轮次、状态和内容版本未变化时，刷新不重复传输正文。
+
+远程会话的图片预览工具可以显示当前线程专属的 Codex 图片。服务端根据已验证的 imageView 条目和连接提供的 Codex 目录定位 visualizations/年/月/日/线程标识/图片。如果 imageView 指向当前工作目录之外的普通文件，只有同一远程主机上已授权浏览和控制的工作区根覆盖该文件时才读取。例如 WSL 的已授权根可以覆盖挂载盘上的临时截图。读取前后复核授权，不接受浏览器传入的文件路径。普通文件浏览、下载及 Markdown 引用不能借此访问私有目录。原图已删除、属于其他线程或超过 10 MiB 时仍可能显示「图片不可用」。
+
+在本地或远程 Codex 对话里展开「子智能体」，点名称进入同一个会话界面。子任务与主任务使用相同的权限和功能开关，草稿、附件、轮次和审批各自独立。返回后继续编辑父会话草稿。需要可用的父视图及同一授权目录下可核验的父子关系。远端沿用原工作区，不在本机创建替代会话。链接映射仅保存在当前服务内存中，最近 128 条可在连接回收后复用。服务重启或记录淘汰后可从父会话再次进入。嵌套访问上限为 16 级。
+
+桌面配置优先使用同用户的 .codex-global-state.sqlite，未迁移的桌面才读取旧 JSON。项目变动后重新核对标识和授权。
 
 原生运行 `cargo test --locked --bin jmux -- codex::remote`，浏览器运行 `node web/tests/windows-remote.mjs`。两者均不需要真实连接。实机与模拟结果见[远程项目验收记录](validation/windows-remote.md)。
 
@@ -89,13 +91,19 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 新版的可写远程项目直接进入本地同款会话页。模型和思考强度、目标管理、斜杠命令、技能、审批、工作区文件和时间线都绑定所选主机与会话。运行中可追加，模型更改适用于新轮次。清空命令在原远端工作目录新建空白会话。切到后台会释放视图，重新进入前台会重新同步。旧服务继续使用文本控制页。
 
-在已有控制和上传权限下，图片经远端协议发送。普通附件在远端工作目录的独立随机 `.jmux-upload-*` 子目录保存，发送后保留供任务读取，请按工作区策略管理。文件浏览和预览限定在当前会话目录。缺少长度或不支持安全创建目录的旧服务会限制预览或上传。远端协议不提供本地句柄锁、硬链接数和 ACL 信息。只向可信设备开放可信远端工作区。远程对话不复用本机终端、归档或下载入口。详见[验证记录](validation/windows-remote-workspaces.md#r08-远程对话)。
+在已有控制和上传权限下，图片经远端协议发送。普通附件在远端工作目录的独立随机 `.jmux-upload-*` 子目录保存，发送后保留供任务读取，请按工作区策略管理。文件浏览和预览默认限定在当前会话目录。Windows 工作区面板还可切到同主机的其他已授权根。缺少长度或不支持安全创建目录的旧服务会限制预览或上传。远端协议不提供本地句柄锁、硬链接数和 ACL 信息。只向可信设备开放可信远端工作区。远程对话不复用本机终端、归档写入或下载入口。详见[验证记录](validation/windows-remote-workspaces.md#r08-远程对话)。
+
+#### 会话工作区切换盘符
+
+在 Windows 会话里点文件夹图标，先显示当前会话目录。反复点顶部的 ↑ 路径可逐级返回。到达盘根或已授权目录的最上层后，再点一次进入盘符页。可以切到其他已授权盘查看文件、插入文件或文件夹引用，重新打开仍在原会话目录。部分授权的盘只列出允许的目录。未授权的盘不可进入。
+
+本机 Codex 和 Claude 共用这些规则。远程 Windows 只使用同一连接已允许操作的工作区，Linux 仍按原目录规则浏览。切盘不改变任务目录、下载权限或终端目标。旧服务缺少盘符信息时保持原来的上级边界。
 
 #### 新建任务时选择目录
 
-账号模式运行 Windows 原生 `cargo test --locked --bin jmux -j 1 -- workspace::windows windows_account_contract --test-threads=1`，包含 30 秒慢盘模拟。移动存储和网络盘另需真实设备验收。
+在 Windows 原生运行 `cargo test --locked --bin jmux -j 1 -- workspace::windows codex::remote::catalog --test-threads=1`，检查多根、目录身份、会话切盘及远程附加根校验。手机端目录交互另用 `node web/tests/windows-files.mjs` 复验。
 
-原静态模式下 Windows 先选择盘符，再进入已授权的目录。选择盘根时直接使用该目录。所有已挂载盘符会出现在本机盘符页。未开放的盘符不可进入。若要额外开放本地固定盘根，在启动环境设置 `JMUX_WORKSPACE_DRIVES=C:,D:` 或 `JMUX_WORKSPACE_DRIVES=*`，保留原本的默认工作区配置。此操作会同时扩大本地会话和文件的授权范围。移除开关并重启即可撤销。
+Windows 先选择盘符，再进入已授权的目录。选择盘根时直接使用该目录。所有已挂载盘符会出现在本机盘符页。未开放的盘符不可进入。若要额外开放本地固定盘根，在启动环境设置 `JMUX_WORKSPACE_DRIVES=C:,D:` 或 `JMUX_WORKSPACE_DRIVES=*`，保留原本的默认工作区配置。此操作会同时扩大本地会话和文件的授权范围。移除开关并重启即可撤销。
 
 Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 主机，再选工作区。Windows 按已授权盘符展开，Linux 保留主目录、上级、隐藏目录与分页。需要开放 Linux 的 `/` 或远程 Windows 的盘根时，用以下格式在主机上配置额外根。将示例中的标识换成 `jmux codex-remote list` 中该主机的已有项目标识。
 
@@ -108,6 +116,8 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 ### Windows 托盘验证
 
 Windows 版本需要在 web 目录先构建手机资源，再执行 `npm run build:desktop`。在原生 Windows MSVC 工具链运行 `cargo build --locked -j 1`。默认管理窗口需要 WebView2，使用 `python.exe -X utf8 tests/windows_tauri.py target/debug/jmux.exe` 验证，详见[桌面构建说明](../web/desktop/README.md)。后续 Win32 兼容测试专门指定 `--native`。
+
+用 `node web/tests/windows-desktop.mjs` 检查管理窗口交互。原生验收另需确认权限保存前后 PID 不变，后续操作遵守新值，自动打开共享桌面在下次启动生效。修改环境变量前先确认待退出终端，重启后对照 `jmux.exe doctor --check-proxy` 和 `jmux.exe codex-remote list` 核实实际配置。
 
 D 版起，安装快捷方式、登录自启、设置重启都通过系统目录的 `conhost.exe --headless` 启动，无需捆绑其他程序。用 `python.exe -X utf8 tests/windows_entry.py target/release/jmux.exe` 复验隔离快捷方式、保存重启和静默启动命令。该测试不会写入真实登录自启项。另在安装后从开始菜单观察首次配置与已配置界面，核对当前用户 Run 值，保留其他安装路径的登记。回退到 C 或更早版本前先关闭自启，回退后按原选择重新启用。
 
@@ -130,9 +140,11 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。A 保留旧控制台入口，B 和 C 直接进入托盘，D 使用无可见控制台的系统宿主。打包 D 时须选择对应程序和两套 Web 资源，传 `-Candidate D -ExpectedSha256 <程序摘要>` 核对经资源复验的同一构建。
+仅在独立 exe 的 HTTP 校验通过后使用 Inno Setup 6.3 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate A -Compiler "安装目录\ISCC.exe"`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-A-x64.exe` 和两份 SHA-256。以另一可区分构建重复生成 B，并逐一记录源代码标识、Web 修订、文件摘要和测试系统。仅改候选字母不能代替两份独立构建。A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 H 使用无可见控制台的系统宿主。打包 H 时先构建两套 Web 资源及对应程序，传 `-Candidate H -ExpectedSha256 <程序摘要>` 核对待打包程序。
 
-脚本使用当前用户权限，在用户程序目录写入一个 exe 和启动快捷方式。运行中的控制台持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。Windows 11 已执行隔离安装演练。Windows 10 仍待验，详见[候选报告](validation/windows-x64.md)。
+安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
+
+本次安装包需分别在 Windows 10 和 11 的隔离环境验证。检查安装后同意、拒绝及取消管理员确认均可保留程序，静默安装不弹窗，升级清理旧版防火墙快捷方式。按[同机与跨机配置](DEPLOYMENT.md#windows-防火墙与-frp)验证回环访问、受信代理访问、其他来源被拒和改回同机后撤销局域网规则。卸载前后核对规则的程序路径、地址、端口和归属，同时保留其他应用的规则。
 
 ## 2. 仓库结构
 

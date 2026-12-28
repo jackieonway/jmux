@@ -31,6 +31,10 @@ class Responses(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        if self.server.live == "agent" and b"fixture-mobile-start" in body:
+            self.server.child_ready.touch()
+            self.server.release.wait(45)
+            return
         if b"fixture-live-handoff" in body and self.server.live == "steer":
             # 第一轮由电脑上的官方客户端发起。保持请求在途，直至另一客户端中断。
             self.server.in_flight.set()
@@ -48,6 +52,20 @@ class Responses(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
         send("response.created", response=dict(id=str(uuid.uuid4()), status="in_progress", output=[]))
+        if self.server.live == "agent" and not self.server.in_flight.is_set() and b"fixture-live-handoff" in body:
+            self.server.in_flight.set()
+            # 先让测试驱动取得父线程标识，再由官方服务执行真实的子线程创建。
+            assert self.server.parent_ready.wait(15), "未取得隔离父会话"
+            item = dict(type="function_call", id="fc_agent", call_id="fixture_agent",
+                        name="spawn_agent", arguments=json.dumps({"message": "fixture-child"}))
+            for tool in json.loads(body)["tools"]:
+                if tool.get("type") == "namespace" and any(t.get("name") == "spawn_agent" for t in tool.get("tools", [])):
+                    item["namespace"] = tool["name"]
+                    break
+            send("response.output_item.added", output_index=0, item=item)
+            send("response.output_item.done", output_index=0, item=item)
+            send("response.completed", response=dict(id="resp_agent", status="completed", output=[item]))
+            return
         if self.server.live in ("approval", "questions") and b"fixture-live-handoff" in body:
             if not self.server.in_flight.is_set():
                 if self.server.live == "questions":
@@ -94,8 +112,10 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
     model.fixture_items = items
     model.live = live
+    model.child_ready = workspace / "child_ready"
     model.answers = []
     model.in_flight = threading.Event()
+    model.parent_ready = threading.Event()
     model.release = threading.Event()
     threading.Thread(target=model.serve_forever, daemon=True).start()
     port = model.server_port
@@ -173,6 +193,7 @@ stream_max_retries = 0
                 assert model.in_flight.is_set(), "电脑端未发出请求"
             assert len(files) == 1, "没有可核对的外部线程"
             env["JMUX_TEST_CODEX_THREAD"] = str(uuid.UUID(files[0].stem[-36:]))
+            model.parent_ready.set()
             print("外部 CLI 已创建线程", flush=True)
             if restart:
                 terminal.terminate()
@@ -189,8 +210,6 @@ stream_max_retries = 0
         env["JMUX_WORKSPACE_HOME"] = str(workspace)
         if extra_env:
             env.update(extra_env)
-        if env.get("JMUX_WORKSPACE_MODE") == "account":
-            env.pop("JMUX_WORKSPACE_HOME", None)
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture", "--test-threads=1"],

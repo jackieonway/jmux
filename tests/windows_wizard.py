@@ -53,7 +53,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         try:
             headers={k:v for k,v in self.headers.items() if k.lower() not in ("accept-encoding","connection")}
             headers["X-Forwarded-Proto"]="https"
-            headers["Connection"]="Upgrade" if "Upgrade" in headers else "close"
+            headers["Connection"]="Upgrade" if self.headers.get("Upgrade") else "close"
             conn.request(self.command,self.path,body,headers)
             r=conn.getresponse()
             data=r.read()
@@ -105,6 +105,7 @@ def run(binary,tmp,certs):
         fill(h,202,origin)
         wait(lambda:text(h,203)=="localhost")
         fill(h,204,port)
+        fill(h,206,tmp)
         wait(lambda:"控制端点" in text(h,205))
         capture(h,"wizard")
         with socket.socket() as sock:
@@ -115,7 +116,7 @@ def run(binary,tmp,certs):
             assert not (data/"jmux.env").exists()
         # 核验原子保存失败不会留下新配置。
         subprocess.run([binary,"setup","--no-service","--origin",origin,"--rp-id","localhost",
-                        "--workspace-mode","account","--port",port],env=env,cwd=tmp,check=True,capture_output=True)
+                        "--workspace",tmp,"--port",port],env=env,cwd=tmp,check=True,capture_output=True)
         (data/"jmux.env").unlink()
         invalid=data/"jmux.db"
         invalid.write_bytes(b"invalid-sqlite-header"*16)
@@ -130,7 +131,7 @@ def run(binary,tmp,certs):
         user.FindWindowW.restype=w.HWND
         h=wait(lambda:user.FindWindowW(key,None))
         wait(lambda:port in text(h,105))
-        assert "JMUX_WORKSPACE_MODE=account" in (data/"jmux.env").read_text(encoding="utf8")
+        assert "JMUX_WORKSPACE_HOME="+tmp in (data/"jmux.env").read_text(encoding="utf8").splitlines()
         print("首次向导、RP ID、端口冲突、保存失败回退及自动重启通过",flush=True)
         if len(sys.argv)>3:
             invoke(h,102)

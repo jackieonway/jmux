@@ -11,7 +11,7 @@ function read() {
     return { name, id, panel, terminalCwd: typeof cwd === "string" ? cwd : "~" };
   }
   if (name === "codex-remote" && id && mode && [id,mode].every(v=>/^[a-zA-Z0-9_-]+$/.test(v))) {
-    return {name,id,thread:mode,panel};
+    return {name,id,thread:mode,panel,fromAgent:history.state?.jmuxRemoteChild === true};
   }
   if (isTab(name) || name === "new") return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
@@ -36,9 +36,12 @@ export function useNavigation() {
   }, []);
   function go(path: string, replace = false, terminalCwd?: string) {
     if ("#/" + path === location.hash) return;
+    // 子会话需要返回同工作区的父会话。项目、新建和 /clear 仍沿用原返回目标。
+    const jmuxRemoteChild = !replace && route.name === "codex-remote" &&
+      path.startsWith("codex-remote/" + route.id + "/");
     // 从弹层选中目标时替换弹层，返回键直接回到原页面。
     history[replace || route.panel ? "replaceState" : "pushState"](
-      { from: !replace || !!history.state?.from, terminalCwd },
+      { from: !replace || !!history.state?.from, terminalCwd, jmuxRemoteChild },
       "",
       "#/" + path,
     );

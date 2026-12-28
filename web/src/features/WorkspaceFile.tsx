@@ -11,6 +11,8 @@ export type FileContext = Pick<View, "remote"> & {
   attachment: string;
   cwd?: string;
   claudeBase?: string;
+  browseRootId?: string;
+  browseRoot?: string;
 };
 function endpoint(view: FileContext) {
   return view.claudeBase ? view.claudeBase + "/files" : taskBase(view) + "/file";
@@ -23,7 +25,7 @@ async function request(
   stream = false,
 ) {
   const { attachment, cwd, claudeBase } = view;
-  if (view.remote && (ticket || stream || !inWorkspace(cwd,path))) throw Error();
+  if (view.remote && (ticket || stream || !inWorkspace(view.browseRootId ? view.browseRoot : cwd,path))) throw Error();
   const url = endpoint(view);
   const response = await fetch(url, {
     method: "POST",
@@ -37,6 +39,7 @@ async function request(
     },
     body: JSON.stringify({
       revision: view.remote?.revision,
+      browseRootId: view.browseRootId,
       kind: "file",
       attachment,
       expectedRoot: cwd,
@@ -305,7 +308,7 @@ type Preview = {
   failed?: boolean;
 };
 export function usePreview(
-  { id, attachment, cwd, claudeBase, remote }: FileContext,
+  { id, attachment, cwd, claudeBase, remote, browseRootId, browseRoot }: FileContext,
   path: string,
 ) {
   const [value, set] = useState<Preview>({});
@@ -314,7 +317,7 @@ export function usePreview(
     let image: string | undefined;
     set({});
     if (!path) return;
-    request({ id, attachment, cwd, claudeBase, remote }, path, c.signal)
+    request({ id, attachment, cwd, claudeBase, remote, browseRootId, browseRoot }, path, c.signal)
       .then(async (response) => {
         const header = response.headers.get("x-jmux-download-size");
         const size = header !== null && /^\d+$/.test(header) && Number.isSafeInteger(Number(header)) ? Number(header) : undefined;
@@ -349,7 +352,7 @@ export function usePreview(
       c.abort();
       if (image) URL.revokeObjectURL(image);
     };
-  }, [id, attachment, cwd, claudeBase, path]);
+  }, [id, attachment, cwd, claudeBase, path, browseRootId, browseRoot]);
   return value;
 }
 

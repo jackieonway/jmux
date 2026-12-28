@@ -21,8 +21,6 @@ pub struct ParsedArgs {
 
 const VALUE_OPTIONS: &[&str] = &[
     #[cfg(windows)]
-    "workspace-mode",
-    #[cfg(windows)]
     "workspace",
     #[cfg(windows)]
     "workspace-roots",
@@ -137,7 +135,7 @@ fn show_help() {
     #[cfg(windows)]
     println!("  tray [--autostart]         打开托盘管理窗口或登录后静默启动");
     #[cfg(windows)]
-    println!("  setup --no-service --origin https://域名 --rp-id 域名 [--workspace-mode account|configured] [--workspace 本地目录] [--workspace-roots JSON数组] [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
+    println!("  setup --no-service --origin https://域名 --rp-id 域名 --workspace 本地目录 [--workspace-roots JSON数组] [--terminal-write 1]\n  doctor --check-proxy       探测已启动的服务及 HTTPS 代理");
     #[cfg(not(windows))]
     println!("  setup [--origin URL]       Configure origin, port and the systemd user service");
     #[cfg(windows)]
@@ -198,9 +196,6 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
     }
     #[cfg(windows)]
     {
-        if let Some(mode) = options.get("workspace-mode") {
-            updates.insert("JMUX_WORKSPACE_MODE".into(), Some(mode.clone()));
-        }
         if let Some(dir) = env_value(options, "workspace") {
             updates.insert("JMUX_WORKSPACE_HOME".into(), Some(dir));
         }
@@ -228,8 +223,13 @@ fn run_setup(options: &HashMap<String, String>) -> i32 {
     }
     #[cfg(windows)]
     {
-        if crate::workspace::windows::Roots::from_config(&candidate).is_none() {
-            eprintln!("工作区配置无效。--workspace-mode account 可省略主根，configured 需指定 --workspace。请核对附加目录和盘符。");
+        if crate::workspace::windows::Roots::parse(
+            candidate.get("JMUX_WORKSPACE_HOME").map(String::as_str),
+            candidate.get("JMUX_WORKSPACE_ROOTS").map(String::as_str),
+        )
+        .is_none()
+        {
+            eprintln!("请用 --workspace 指定本地工作区，--workspace-roots 使用不重复的本地目录 JSON 数组。");
             return 1;
         }
         if let Err(e) = crate::windows_data::prepare(true) {
@@ -341,13 +341,9 @@ async fn run_doctor(_options: &HashMap<String, String>) -> i32 {
     {
         let cfg = &config_result.config;
         if let Some(roots) = crate::workspace::windows::workspaces() {
-            println!(
-                "ok    工作区与数据目录权限，工作区数量 {}，模式 {}",
-                roots.len(),
-                roots.mode()
-            );
+            println!("ok    工作区与数据目录权限，工作区数量 {}", roots.len());
         } else {
-            eprintln!("error 工作区不可访问或配置无效，请检查 JMUX_WORKSPACE_MODE、JMUX_WORKSPACE_HOME 和 JMUX_WORKSPACE_ROOTS");
+            eprintln!("error 工作区不可访问或配置无效，请检查 JMUX_WORKSPACE_HOME 和 JMUX_WORKSPACE_ROOTS");
             problems += 1
         }
         println!(

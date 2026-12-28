@@ -9,16 +9,12 @@ use std::collections::HashSet;
 #[path = "windows_activity.rs"]
 mod activity;
 
-fn scope(cursor: Option<&str>) -> Value {
+pub(super) fn scope(cursor: Option<&str>) -> Value {
     json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
 }
 #[cfg(windows)]
-fn authorized_rows(
-    registry: &super::runtime::Registry,
-    page: &Value,
-    loaded: Option<&HashSet<&str>>,
-) -> Result<Vec<Value>, AppError> {
+fn authorized_rows(page: &Value, loaded: Option<&HashSet<&str>>) -> Result<Vec<Value>, AppError> {
     let mut seen = HashSet::new();
     Ok(page["data"]
         .as_array()
@@ -30,7 +26,7 @@ fn authorized_rows(
             if loaded.is_some_and(|ids| !ids.contains(id)) || !seen.insert(id) {
                 return None;
             }
-            let _pin = registry.project_directory(id, thread["cwd"].as_str()?)?;
+            let _pin = crate::workspace::windows::open_thread(thread["cwd"].as_str()?)?;
             Some(summary(thread))
         })
         .collect())
@@ -158,6 +154,9 @@ pub(super) fn entries(page: &Value, legacy: bool) -> Result<Vec<Value>, AppError
 }
 impl Runtime {
     pub async fn current(&self) -> Result<Value, AppError> {
+        if let Some(agent) = self.agent.get() {
+            return agent.current(self).await;
+        }
         #[cfg(windows)]
         if let Some(scope) = &self.remote {
             return scope.current(self).await;
@@ -291,7 +290,7 @@ impl CodexTasks {
             params["useStateDbOnly"] = json!(true);
             let visible = self.rpc("thread/list", params).await?;
             let permitted = batch.iter().copied().collect();
-            for mut row in authorized_rows(&self.registry, &visible, Some(&permitted))? {
+            for mut row in authorized_rows(&visible, Some(&permitted))? {
                 let id = row["id"].as_str().ok_or_else(stale)?;
                 let goal = signals.goals.get(id);
                 let loaded = ids.contains(id);
@@ -359,16 +358,13 @@ impl CodexTasks {
         let page = self.rpc("thread/list", params).await?;
         #[cfg(windows)]
         let tasks = {
-            let mut rows = authorized_rows(&self.registry, &page, None)?;
+            let mut rows = authorized_rows(&page, None)?;
             if archived {
                 for row in &mut rows {
-                    let dir = self
-                        .registry
-                        .project_directory(
-                            row["id"].as_str().ok_or_else(stale)?,
-                            row["cwd"].as_str().ok_or_else(stale)?,
-                        )
-                        .ok_or_else(stale)?;
+                    let dir = crate::workspace::windows::open_thread(
+                        row["cwd"].as_str().ok_or_else(stale)?,
+                    )
+                    .ok_or_else(stale)?;
                     row["archiveRevision"] = archive_revision(row, &dir.id);
                 }
             }
@@ -405,9 +401,7 @@ impl CodexTasks {
         {
             return Err(stale());
         }
-        let dir = self
-            .registry
-            .project_directory(id, row["cwd"].as_str().ok_or_else(stale)?)
+        let dir = crate::workspace::windows::open_thread(row["cwd"].as_str().ok_or_else(stale)?)
             .ok_or_else(stale)?;
         if archive_revision(row, &dir.id) != body["archiveRevision"] {
             return Err(stale());
@@ -486,6 +480,11 @@ impl CodexTasks {
             Some(view) => self.registry.bound(session, id, view)?,
             None => self.registry.open(&self.socket_path, session, id).await?,
         };
+        if existing.is_none() {
+            if let Some(binding) = self.agents.lookup(session.user.id, id) {
+                binding.bind(&rt)?;
+            }
+        }
         // 在读取状态之前记录基准，避免轮次在读取中结束却把旧状态标为最新。
         let revisions = || {
             let s = rt.snapshot.lock().unwrap();
@@ -683,6 +682,7 @@ async fn saved_history_never_resumes() {
     });
     let tasks = CodexTasks {
         registry: Default::default(),
+        agents: Default::default(),
         socket_path: socket_path.clone(),
     };
     let session = Session {

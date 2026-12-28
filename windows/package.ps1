@@ -1,6 +1,6 @@
 ﻿param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet("A","B","C","D")]
+  [ValidateSet("A","B","C","D","E","F","G","H","I")]
   [string]$Candidate,
   [string]$Compiler = "ISCC.exe",
   [ValidatePattern("^[a-fA-F0-9]{64}$")]
@@ -20,7 +20,7 @@ try {
   if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $before) { throw "校验期间 exe 发生变化" }
   $options = @("/DAppVersion=$build")
   if ($Candidate -eq "A") { $options += "/DPreviousConsole" }
-  if ($Candidate -eq "D") { $options += "/DHeadlessTray" }
+  if ($Candidate -in @("D","E","F","G","H","I")) { $options += "/DHeadlessTray" }
   & $Compiler @options "windows\jmux.iss"
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败" }
   if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $before) { throw "打包期间 exe 发生变化" }

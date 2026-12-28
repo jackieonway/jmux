@@ -12,13 +12,29 @@ pub(super) const ORIGIN: usize = 202;
 const RP: usize = 203;
 const PORT: usize = 204;
 const TOOLS: usize = 205;
+const WORKSPACE: usize = 206;
+pub(super) const EDITABLE: &[&str] = &[
+    "HOST",
+    "SERVER_PORT",
+    "TRUSTED_PROXIES",
+    "CLIENT_IP_HEADER",
+    "TRUSTED_PROXY_HOPS",
+    "JMUX_WORKSPACE_HOME",
+    "JMUX_WORKSPACE_ROOTS",
+    "JMUX_WORKSPACE_DRIVES",
+    "JMUX_CODEX_REMOTE_WORKSPACES",
+    "JMUX_CODEX_REMOTE_CONTROL",
+    "JMUX_CODEX_REMOTE_ROOTS",
+    "JMUX_CLI_PATH",
+];
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 pub(super) const FLAGS: [(&str, &str); 6] = [
-    ("JMUX_WORKSPACE_MODE", "浏览本机所有盘符"),
     ("JMUX_TERMINAL_WRITE", "允许终端控制"),
     ("JMUX_TASK_WRITE", "允许任务写入"),
     ("JMUX_APPROVAL", "允许审批与提问"),
     ("JMUX_UPLOAD", "允许上传附件"),
     ("JMUX_READ_ONLY", "全局只读（优先）"),
+    ("JMUX_CODEX_DESKTOP", "自动打开共享桌面"),
 ];
 pub(super) type Updates = HashMap<String, Option<String>>;
 pub(super) static INHERITED: OnceLock<HashSet<String>> = OnceLock::new();
@@ -47,10 +63,19 @@ pub fn restart_if_requested() {
         for key in LOADED.get().into_iter().flatten() {
             cmd.env_remove(key);
         }
+        // 本次运行首次写入的开关不在 LOADED 中，也应由新进程从文件读取。
+        for (key, _) in FLAGS {
+            if !inherited(key) {
+                cmd.env_remove(key);
+            }
+        }
         cmd.arg("--headless")
             .arg(std::env::current_exe()?)
-            .arg("tray")
-            .spawn()?;
+            .arg("tray");
+        if host().native {
+            cmd.arg("--native");
+        }
+        cmd.spawn()?;
         Ok(())
     };
     if restart().is_err() {
@@ -107,8 +132,30 @@ fn field(key: &str) -> String {
     std::env::var(key).unwrap_or_default()
 }
 
+fn inherited(key: &str) -> bool {
+    INHERITED.get().is_some_and(|keys| keys.contains(key))
+}
+
+pub(super) fn overrides() -> Vec<&'static str> {
+    EDITABLE
+        .iter()
+        .copied()
+        .chain(["PUBLIC_ORIGIN", "RP_ID"])
+        .chain(FLAGS.map(|(key, _)| key))
+        .filter(|key| inherited(key))
+        .collect()
+}
+
+pub(super) fn flag_enabled(key: &str) -> bool {
+    if key == "JMUX_READ_ONLY" {
+        std::env::var_os(key).is_some_and(|v| v != "0")
+    } else {
+        field(key) == "1"
+    }
+}
+
 pub(super) fn open(hwnd: HWND) {
-    page(hwnd, 528);
+    page(hwnd, 588);
     label(hwnd, TITLE, "手机访问与权限", [22, 14, 420, 33]);
     label(hwnd, TOOLS, "正在检查本机工具…", [22, 52, 420, 43]);
     label(hwnd, 0, "手机 HTTPS 地址", [22, 101, 250, 20]);
@@ -123,22 +170,23 @@ pub(super) fn open(hwnd: HWND) {
     );
     label(hwnd, 0, "通行密钥域名（RP ID）", [22, 164, 260, 22]);
     edit(hwnd, RP, &field("RP_ID"), [22, 188, 416, 28], 0);
+    label(hwnd, 0, "主工作区（已有的本地目录）", [22, 224, 416, 22]);
+    edit(
+        hwnd,
+        WORKSPACE,
+        &field("JMUX_WORKSPACE_HOME"),
+        [22, 248, 416, 28],
+        0,
+    );
     for (i, (key, title)) in FLAGS.iter().enumerate() {
-        let on = if i == 0 {
-            field(key) == "account"
-                || (field(key).is_empty() && field("JMUX_WORKSPACE_HOME").is_empty())
-        } else if i == 5 {
-            std::env::var_os(key).is_some_and(|v| v != "0")
-        } else {
-            field(key) == "1"
-        };
+        let on = flag_enabled(key);
         check(
             hwnd,
             210 + i,
             title,
             [
                 22 + (i % 2) as i32 * 216,
-                228 + (i / 2) as i32 * 32,
+                288 + (i / 2) as i32 * 32,
                 202,
                 28,
             ],
@@ -151,23 +199,11 @@ pub(super) fn open(hwnd: HWND) {
     } else {
         directory.display().to_string()
     };
-    let overrides = INHERITED
-        .get()
-        .into_iter()
-        .flat_map(|keys| keys.iter())
-        .filter(|k| {
-            FLAGS.iter().any(|(key, _)| key == k)
-                || matches!(
-                    k.as_str(),
-                    "PUBLIC_ORIGIN" | "RP_ID" | "SERVER_PORT" | "DATABASE_PATH" | "JMUX_ENV_FILE"
-                )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let overrides = overrides();
     let info = if state().is_some() {
-        "保存后重启服务。终端控制使用当前 Windows 账号权限。"
+        "权限立即生效。地址、端口或目录变更需重启。"
     } else {
-        "首次使用请填写 HTTPS 地址，域名可自动填入。"
+        "首次使用请填写 HTTPS 地址和主工作区。"
     };
     let source = if overrides.is_empty() {
         String::new()
@@ -178,10 +214,10 @@ pub(super) fn open(hwnd: HWND) {
         hwnd,
         NOTE,
         &format!("{info}\n数据目录  {display}{source}"),
-        [22, 330, 416, 80],
+        [22, 390, 416, 80],
     );
-    button(hwnd, BACK, "返回", [22, 418, 110, 36]);
-    button(hwnd, SAVE, "保存并启动", [252, 418, 186, 36]);
+    button(hwnd, BACK, "返回", [22, 478, 110, 36]);
+    button(hwnd, SAVE, "保存并启动", [252, 478, 186, 36]);
     host().runtime.spawn(async {
         let tools = tokio::task::spawn_blocking(|| {
             let detect = |cli| {
@@ -228,10 +264,86 @@ pub(super) fn origin_changed(hwnd: HWND) {
     }
 }
 
+fn firewall_script() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe()
+        .map(|p| p.with_file_name("firewall.ps1"))
+        .map_err(|_| "无法定位安装目录。".into())
+}
+
+pub(super) fn sync_firewall(cfg: &config::DeploymentConfig) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap();
+    configure_firewall(cfg)
+}
+
+fn configure_firewall(cfg: &config::DeploymentConfig) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let script = firewall_script()?;
+    let scope = autostart::read_value(&wide(r"Software\JMux"), "FirewallScope")
+        .map_err(|_| "无法读取安装信息。")?
+        .filter(|_| script.is_file())
+        .ok_or("请使用安装版 JMux 管理防火墙。")?;
+    let shell = console_host()
+        .map_err(|_| "找不到 Windows 系统目录。")?
+        .with_file_name("WindowsPowerShell")
+        .join(r"v1.0\powershell.exe");
+    let mut command = std::process::Command::new(shell);
+    command
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(script)
+        .args([
+            "-Mode",
+            "Configure",
+            "-Scope",
+            &scope,
+            "-LocalIP",
+            &cfg.bind_host,
+            "-Port",
+        ])
+        .arg(cfg.port.to_string());
+    if !config::is_loopback_bind_host(&cfg.bind_host) {
+        command.arg("-ProxyIP").arg(cfg.trusted_proxies.join(","));
+    }
+    if command
+        .status()
+        .map_err(|_| "无法启动 Windows PowerShell。")?
+        .success()
+    {
+        Ok(())
+    } else {
+        Err("未完成防火墙授权，请在环境变量页重试。".into())
+    }
+}
+
+pub(super) fn save_flags(changes: &Updates) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap();
+    save_config(changes)?;
+    for (key, value) in changes {
+        if let Some(value) = value {
+            std::env::set_var(key, value);
+        }
+    }
+    if let Some(app) = state() {
+        app.broadcast_event(serde_json::json!({"type":"capabilities_changed"}));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_save(changes: &Updates) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap();
+    save_config(changes)
+}
+
+fn save_config(changes: &Updates) -> Result<(), String> {
     let mut env = config::env_map();
     for (k, v) in changes {
-        if INHERITED.get().is_some_and(|keys| keys.contains(k)) && env.get(k) != v.as_ref() {
+        if inherited(k) && env.get(k) != v.as_ref() {
             return Err(format!("{k} 由启动环境指定，请先在该环境调整。"));
         }
         if let Some(value) = v {
@@ -241,19 +353,64 @@ pub(super) fn validate_save(changes: &Updates) -> Result<(), String> {
         }
     }
     let parsed = config::read_deployment_config(&env);
-    if !parsed.errors.is_empty() || !config::is_loopback_bind_host(&parsed.config.bind_host) {
-        return Err("请核对 HTTPS 域名、RP ID、回环地址和端口（1–65535）。".into());
-    }
-    if crate::workspace::windows::Roots::from_config(&env).is_none() {
-        return Err("未指定静态工作区，请选中「浏览本机所有盘符」或核对旧工作区。".into());
+    if !parsed.errors.is_empty() {
+        return Err("请核对 HTTPS 域名、RP ID、监听地址、端口和受信代理。".into());
     }
     let cfg = &parsed.config;
-    if !state()
-        .is_some_and(|s| s.boot_config.port == cfg.port && s.boot_config.bind_host == cfg.bind_host)
+    let value = |key: &str| env.get(key).map(String::as_str);
+    let local = [
+        "JMUX_WORKSPACE_HOME",
+        "JMUX_WORKSPACE_ROOTS",
+        "JMUX_WORKSPACE_DRIVES",
+    ];
+    if local.iter().any(|&key| changes.contains_key(key))
+        && crate::workspace::windows::Roots::parse(value(local[0]), value(local[1])).is_none()
     {
-        std::net::TcpListener::bind((cfg.bind_host.as_str(), cfg.port))
-            .map_err(|_| "本机端口已占用，请选择其他端口。")?;
+        return Err("请指定已有的本地工作区，附加目录须为不重复的 JSON 数组。".into());
     }
+    if let Some(Some(drives)) = changes.get("JMUX_WORKSPACE_DRIVES") {
+        if drives != "*" && !drives.split(',').all(|item| {
+            matches!(item.trim().as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+        }) {
+            return Err("请使用逗号分隔的盘符（如 C:,D:）或 *。".into());
+        }
+    }
+    for key in ["JMUX_CODEX_REMOTE_WORKSPACES", "JMUX_CODEX_REMOTE_CONTROL"] {
+        if let Some(Some(raw)) = changes.get(key) {
+            if !crate::codex::remote::valid_allowlist(raw) {
+                return Err(format!("{key} 请填写逗号分隔的远程项目指纹。"));
+            }
+        }
+    }
+    if let Some(Some(raw)) = changes.get("JMUX_CODEX_REMOTE_ROOTS") {
+        if !crate::codex::remote::valid_extra_roots(raw) {
+            return Err("请核对附加远程目录 JSON 和主机标识。".into());
+        }
+    }
+    let lan = !config::is_loopback_bind_host(&cfg.bind_host);
+    if lan && value("JMUX_FRPC_ENABLED") == Some("1") {
+        return Err("使用局域网代理时，请先停用本机托管的 frpc。".into());
+    }
+    let app = state();
+    let previous = app.as_ref().map(|s| &s.boot_config);
+    let same_port = previous.is_some_and(|old| old.port == cfg.port);
+    let same_bind = same_port && previous.is_some_and(|old| old.bind_host == cfg.bind_host);
+    if !same_bind {
+        // 在回环与通配地址间切换时，原服务仍占用该端口。
+        let wildcard = |host: &str| matches!(host, "0.0.0.0" | "::" | "[::]");
+        let overlap = same_port
+            && previous.is_some_and(|old| {
+                wildcard(&old.bind_host)
+                    || wildcard(&cfg.bind_host)
+                    || (config::is_loopback_bind_host(&old.bind_host) && !lan)
+            });
+        std::net::TcpListener::bind((cfg.bind_host.as_str(), if overlap { 0 } else { cfg.port }))
+            .map_err(|_| "本机地址不可用或端口已占用。")?;
+    }
+    let update_rules = (lan
+        || previous.is_some_and(|old| !config::is_loopback_bind_host(&old.bind_host)))
+        && (!same_bind || previous.is_some_and(|old| old.trusted_proxies != cfg.trusted_proxies))
+        && firewall_script()?.is_file();
     windows_data::prepare(true).map_err(|_| "无法验证私有目录权限。")?;
     let path = config::env_file_path();
     let original = if path.try_exists().map_err(|_| "无法检查配置文件。")? {
@@ -262,9 +419,16 @@ pub(super) fn validate_save(changes: &Updates) -> Result<(), String> {
         None
     };
     config::write_env_file(&path, changes).map_err(|_| "未能保存配置，请检查文件权限。")?;
-    if windows_data::verify_env().is_err()
+    let check = if windows_data::verify_env().is_err()
         || (state().is_none() && crate::db::Db::open(&config::database_path()).is_err())
     {
+        Err("数据库或权限验证失败。".to_owned())
+    } else if update_rules {
+        configure_firewall(cfg)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = check {
         if let Some(data) = original {
             let temp = path.with_extension(format!("{}.bak", uuid::Uuid::new_v4()));
             std::fs::write(&temp, data)
@@ -273,7 +437,7 @@ pub(super) fn validate_save(changes: &Updates) -> Result<(), String> {
         } else {
             std::fs::remove_file(&path).map_err(|_| "配置回退失败，请检查私有目录。")?;
         }
-        return Err("数据库或权限验证失败，已回退配置。".into());
+        return Err(format!("{error} 已回退配置。"));
     }
     Ok(())
 }
@@ -310,25 +474,46 @@ pub(super) fn save(hwnd: HWND) {
         (ORIGIN, "PUBLIC_ORIGIN"),
         (RP, "RP_ID"),
         (PORT, "SERVER_PORT"),
+        (WORKSPACE, "JMUX_WORKSPACE_HOME"),
     ] {
-        values.insert(key.into(), Some(input(hwnd, id)));
-    }
-    for (i, (key, _)) in FLAGS.iter().enumerate() {
-        let on = checked(hwnd, 210 + i);
-        let value = if i == 0 {
-            if on {
-                "account"
-            } else {
-                "configured"
-            }
-        } else if on {
-            "1"
+        let text = input(hwnd, id);
+        let old = if id == PORT {
+            std::env::var(key).unwrap_or_else(|_| "3001".into())
         } else {
-            "0"
+            field(key)
         };
-        values.insert(key.to_string(), Some(value.into()));
+        if state().is_none() || text != old {
+            values.insert(key.into(), Some(text));
+        }
     }
-    apply(hwnd, SAVE, values);
+    let hot = values.is_empty();
+    for (i, (key, _)) in FLAGS.iter().enumerate() {
+        if hot && checked(hwnd, 210 + i) == flag_enabled(key) {
+            continue;
+        }
+        let value = if checked(hwnd, 210 + i) { "1" } else { "0" };
+        values.insert((*key).into(), Some(value.into()));
+    }
+    if hot {
+        unsafe {
+            EnableWindow(GetDlgItem(hwnd, SAVE as i32), 0);
+        }
+        host().runtime.spawn_blocking(move || {
+            let result = save_flags(&values);
+            post(move |h| {
+                unsafe {
+                    EnableWindow(GetDlgItem(h, SAVE as i32), 1);
+                }
+                text(
+                    h,
+                    NOTE,
+                    &result.err().unwrap_or_else(|| "设置已生效。".to_owned()),
+                );
+            });
+        });
+    } else {
+        apply(hwnd, SAVE, values);
+    }
 }
 
 pub(super) fn restart_reviewed(h: HWND) {

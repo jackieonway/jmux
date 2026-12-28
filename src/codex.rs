@@ -30,6 +30,7 @@ async fn connect_control(path: &std::path::Path) -> Result<ControlStream, AppErr
 }
 
 pub mod actions;
+mod agent;
 pub mod events;
 mod history;
 mod images;
@@ -42,6 +43,7 @@ use crate::auth::Session;
 
 pub struct CodexTasks {
     pub registry: runtime::Registry,
+    agents: agent::Links,
     #[cfg(windows)]
     remote: remote::Registry,
     pub(crate) socket_path: PathBuf,
@@ -69,6 +71,7 @@ impl CodexTasks {
             .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
         Self {
             registry: Default::default(),
+            agents: Default::default(),
             #[cfg(windows)]
             remote: Default::default(),
             socket_path: home
@@ -205,9 +208,10 @@ impl CodexTasks {
         #[cfg(windows)]
         let _dir = rt.verify_workspace()?;
         #[cfg(windows)]
-        let relative = path;
+        let response = crate::workspace::windows::browser_file(cwd, path, body)?;
         #[cfg(not(windows))]
         let relative = path.strip_prefix('/').ok_or_else(actions::invalid)?;
+        #[cfg(not(windows))]
         let response = crate::workspace::file_response(cwd, relative, body["download"] == true)?;
         if rt.current().await?["cwd"] != detail["cwd"] {
             return Err(runtime::stale());
@@ -239,7 +243,7 @@ impl CodexTasks {
         #[cfg(windows)]
         let _dir = rt.verify_workspace()?;
         #[cfg(windows)]
-        let items = crate::workspace::windows::listing(cwd, directory, body).await?;
+        let items = crate::workspace::windows::browser_listing(cwd, directory, body).await?;
         #[cfg(not(windows))]
         let relative = directory.strip_prefix('/').ok_or_else(actions::invalid)?;
         #[cfg(not(windows))]

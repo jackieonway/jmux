@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
 import { Conversation, type Draft } from "./Conversation";
 import type { Overlay } from "../features/Tools";
@@ -18,6 +18,7 @@ export type Workspace = {
   available: boolean;
   writable?: boolean;
   conversation?: boolean;
+  archiveRead?: boolean;
   platform?: string;
 };
 type Thread = { id: string; title?: string; status?: string; updatedAt?: number };
@@ -74,51 +75,53 @@ function useRemote<T, U>(
   path: string | undefined,
   version: number,
   parse: (value: T) => U,
+  keepCurrent = false,
 ) {
   const key = JSON.stringify([path, version]);
-  const [result, set] = useState<{ key: string; data?: U; failed?: boolean }>();
+  const [result, set] = useState<{ key: string; path: string; data?: U; failed?: boolean }>();
   useEffect(() => {
-    // 即便快速切回同一个工作区，也只展示本次读取的结果。
-    set(undefined);
+    // 同一只读会话刷新时保留时间线实例及已展开页。切换目标时立即隔离旧内容。
+    set(previous => keepCurrent && previous?.path === path ? previous : undefined);
     if (!path) return;
     const c = new AbortController();
     const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
     read<T>(path, signal)
       .then(parse)
       .then((data) => {
-        if (!c.signal.aborted) set({ key, data });
+        if (!c.signal.aborted) set({ key, path, data });
       })
       .catch(() => {
-        if (!c.signal.aborted) set({ key, failed: true });
+        if (!c.signal.aborted) set({ key, path, failed: true });
       });
     return () => c.abort();
-  }, [path, version, parse]);
-  return result?.key === key ? result : undefined;
+  }, [path, version, parse, keepCurrent]);
+  return result?.key === key || (keepCurrent && result?.path === path && result?.data) ? result : undefined;
 }
 
 type Page = { open: boolean; data?: ReturnType<typeof threads>; failed?: boolean };
-export type RemoteSelection = { workspace: Workspace; thread: Thread };
+export type RemoteSelection = { workspace: Workspace; thread: Thread; archived?: boolean };
 
-type Summary = { projects: (Parameters<typeof threads>[0] & { id: string })[] };
+type Summary = { archived?: boolean; projects: (Parameters<typeof threads>[0] & { id: string })[] };
 
-export function useRemoteProjects(enabled: boolean, polling = true) {
+export function useRemoteProjects(enabled: boolean, polling = true, archived = false) {
   const [version, reload] = useState(0);
   const directory = useRemote(enabled ? base : undefined, version, workspaces);
-  const [pages, setPages] = useState(new Map<string, Page>());
-  const projects = directory?.data ?? [];
-  const scheduler = useRef<{
-    load: (project: Workspace) => void;
-    cancel: (project: Workspace) => void;
-  } | null>(null);
+  // 按标签隔离结果。切换当次渲染就丢弃旧行，不能等待 effect 清空。
+  const [snapshot, save] = useState({archived, pages: new Map<string, Page>()});
+  const pages = snapshot.archived === archived ? snapshot.pages : new Map<string, Page>();
+  const projects = (directory?.data ?? []).filter(p => !archived || (p.archiveRead === true && !!p.hostKey));
+  function setPages(change: (old: Map<string, Page>) => Map<string, Page>) {
+    save(old => ({archived, pages:change(old.archived === archived ? old.pages : new Map())}));
+  }
 
   useEffect(() => {
-    if (!enabled) setPages(new Map());
+    if (!enabled) save({archived, pages:new Map()});
     if (!polling || !directory?.data) return;
 
     // 只按服务端标识分组。同名主机、目录和线程都可能属于不同的授权范围。
     const groups = new Map<string, Workspace[]>();
     const key = (p: Workspace) => p.hostKey ? "host:" + p.hostKey : "project:" + p.id;
-    for (const p of directory.data) {
+    for (const p of projects) {
       if (!p.available) continue;
       const group = groups.get(key(p)) ?? [];
       group.push(p);
@@ -134,8 +137,8 @@ export function useRemoteProjects(enabled: boolean, polling = true) {
         const data = await read<Parameters<typeof threads>[0]>(base + "/" + id, signal);
         return result.set(first.id, threads(data));
       }
-      const data = await read<Summary>(base + "/summary/" + id, signal);
-      if (!Array.isArray(data.projects)) throw Error();
+      const data = await read<Summary>(base + "/summary/" + id + (archived ? "?archived=true" : ""), signal);
+      if (!Array.isArray(data.projects) || (data.archived === true) !== archived) throw Error();
       const allowed = new Set(group.map(p => p.id));
       for (const row of data.projects) {
         if (!allowed.has(row.id) || result.has(row.id)) throw Error();
@@ -174,50 +177,27 @@ export function useRemoteProjects(enabled: boolean, polling = true) {
       if (groups.has(name) && !active.has(name)) queue.add(name);
       drain();
     }
-    function cancel(p: Workspace) {
-      if (p.hostKey) return;
-      const name = key(p);
-      queue.delete(name);
-      active.get(name)?.abort();
-      active.delete(name);
-      drain();
-    }
     function poll() {
       if (document.hidden) return;
-      for (const group of groups.values()) {
-        if (group[0].hostKey) load(group[0]);
-      }
+      for (const group of groups.values()) load(group[0]);
       drain();
     }
-    scheduler.current = { load, cancel };
-    // 旧服务只读取已展开项目，保持按需访问。
-    for (const p of directory.data) {
-      if (!p.hostKey && pages.get(p.id)?.open) load(p);
-    }
     poll();
-    const timer = window.setInterval(poll, 12000);
+    const timer = archived ? undefined : window.setInterval(poll, 12000);
     document.addEventListener("visibilitychange", poll);
     return () => {
-      scheduler.current = null;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
       for (const controller of active.values()) controller.abort();
     };
-  }, [enabled, polling, directory?.data]);
-
-  function load(project: Workspace) {
-    scheduler.current?.load(project);
-  }
+  }, [enabled, polling, directory?.data, archived]);
 
   function toggle(project: Workspace) {
     const { id } = project;
-    const open = !pages.get(id)?.open;
     setPages(old => {
-      const previous = project.hostKey || !open ? old.get(id) : undefined;
-      return new Map(old).set(id, { ...previous, open });
+      const previous = old.get(id);
+      return new Map(old).set(id, { ...previous, open: !previous?.open });
     });
-    if (!open) scheduler.current?.cancel(project);
-    else if (!project.hostKey) load(project);
   }
 
   const tasks = projects.flatMap(workspace => {
@@ -231,9 +211,12 @@ export function useRemoteProjects(enabled: boolean, polling = true) {
     }));
   });
   return {
-    projects, tasks, pages, toggle, load,
+    projects, tasks, pages, toggle,
+    supportsArchive: directory?.data?.some(p=>p.archiveRead === true),
+    disconnected: projects.some(p=>!p.available),
+    incomplete: projects.some(p=>pages.get(p.id)?.failed),
     failed: directory?.failed,
-    loading: enabled && !directory,
+    loading: enabled && (!directory || projects.some(p=>p.available && !pages.get(p.id)?.data && !pages.get(p.id)?.failed)),
     refresh: () => {
       setPages(old => new Map([...old].filter(([, p]) => p.open).map(([id]) => [id, { open: true }])));
       reload(n => n + 1);
@@ -261,6 +244,7 @@ export function ProjectName({ name, host, t }: { name: string; host?: string; t:
 }
 
 type ConversationProps = {
+  fromAgent?: boolean;
   drafts: Map<string, Draft>;
   menu: Overlay;
   go: (path: string, replace?: boolean) => void;
@@ -269,15 +253,15 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
   controls?: ConversationProps;
   selection: RemoteSelection; server: Server; t: Translate; back: () => void;
 }) {
-  const { workspace, thread } = selection;
+  const { workspace, thread, archived } = selection;
   const [version, refresh] = useState(0);
   const [released, leave] = useState(false);
-  const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id);
-  const allowed = server.capabilities.remoteCodex === true && server.capabilities.taskWrite === true &&
+  const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + (archived ? "?archived=true" : "");
+  const allowed = !archived && server.capabilities.remoteCodex === true && server.capabilities.taskWrite === true &&
     workspace.available === true && workspace.writable === true;
   const controlling = allowed && !released;
   // 可控会话直接取接入快照；只读加载不申请控制凭据。
-  const timeline = useRemote(controlling ? undefined : detail, version, messages);
+  const timeline = useRemote(controlling ? undefined : detail, version, messages, true);
   const heading = <>
     <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
       <Icon name="back" size={18} />
@@ -294,6 +278,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
     return <DownloadEnabled.Provider value={false}>
       <Conversation key={detail} id={thread.id} server={server} t={t} back={back} {...controls}
         remote={{workspace:workspace.id, platform:workspace.platform, label:workspace.label, host:workspace.host,
+          fromAgent:controls.fromAgent,
           scope:<ProjectName name={workspace.label} host={workspace.host} t={t}/>}} />
     </DownloadEnabled.Provider>;
   }
@@ -310,7 +295,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
           <Icon name="refresh" />
         </button>
       </header>
-      {timeline?.data ? <RemoteMessages data={timeline.data} id={thread.id} t={t} /> : (
+      {timeline?.data ? <RemoteMessages key={detail} detail={detail} data={timeline.data} id={thread.id} t={t} /> : (
         <main className="remote-empty">
           {timeline?.failed ? <div role="alert">
             <p>{t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}</p>
@@ -319,7 +304,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
         </main>
       )}
       <footer className="remote-readonly">
-        <small role="status">{t("远程会话 · 只读", "Remote session · Read only")}</small>
+        <small role="status">{archived ? t("已归档 · 只读", "Archived · Read only") : t("远程会话 · 只读", "Remote session · Read only")}</small>
         {allowed && <button type="button" onClick={() => leave(false)}>{t("重新接入", "Reattach")}</button>}
       </footer>
     </section>

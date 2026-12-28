@@ -133,6 +133,11 @@ async fn read(
     if path == cwd || !within(cwd, path) {
         return Err(denied());
     }
+    read_checked(rt, path, limit).await
+}
+
+// 只由已核验工作区或下方的会话图片策略调用。两者使用相同的逐段元数据和大小检查。
+async fn read_checked(rt: &Runtime, path: &str, limit: usize) -> Result<Option<Vec<u8>>, AppError> {
     let before = chain(rt, path, false).await?;
     // 旧协议不返回长度，不能在未知大小时调用整文件读取。
     let Some(size) = before
@@ -154,9 +159,62 @@ async fn read(
     Ok(Some(bytes))
 }
 
-pub(in crate::codex) async fn image(rt: &Runtime, path: &str) -> Option<Vec<u8>> {
+// 只允许 App Server 记录的当前会话图片。不能从浏览根、请求路径或 Markdown 推导私有目录。
+fn visualization(home: &str, thread: &str, path: &str) -> bool {
+    let sep = separator(home);
+    let Some((parent, dir)) = home.rsplit_once(sep) else {
+        return false;
+    };
+    if dir != ".codex" || !folders::valid_path(parent) || path.len() > 4096 {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix(home).and_then(|s| s.strip_prefix(sep)) else {
+        return false;
+    };
+    let parts: Vec<_> = rest.split(sep).collect();
+    let ["visualizations", year, month, day, owner, file] = parts.as_slice() else {
+        return false;
+    };
+    let digits = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    *owner == thread
+        && crate::codex::validate_thread_id(thread).is_ok()
+        && digits(year, 4)
+        && digits(month, 2)
+        && digits(day, 2)
+        && !file.starts_with('.')
+        && !file.contains(['/', '\\', ':'])
+        && safe_name(file, sep == '\\')
+        && folders::valid_path(&join(parent, file))
+        && file.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
+}
+
+pub(in crate::codex) async fn image(rt: &Runtime, path: &str, recorded: bool) -> Option<Vec<u8>> {
     let cwd = current(rt).await.ok()?;
-    let data = read(rt, &cwd, path, FILE_LIMIT).await.ok()??;
+    let private_image = recorded
+        && rt
+            .remote
+            .as_ref()?
+            .remote_codex_home
+            .as_deref()
+            .is_some_and(|home| visualization(home, &rt.thread, path));
+    let data = if private_image {
+        read_checked(rt, path, FILE_LIMIT).await.ok()??
+    } else if recorded && !within(&cwd, path) {
+        let scope = rt.remote.as_ref()?;
+        let root = scope.image_root(path)?;
+        let bytes = read(rt, &root.1, path, FILE_LIMIT).await.ok()??;
+        if scope.image_root(path)? != root {
+            return None;
+        }
+        bytes
+    } else {
+        read(rt, &cwd, path, FILE_LIMIT).await.ok()??
+    };
     (current(rt).await.ok()? == cwd).then_some(data)
 }
 
@@ -360,27 +418,33 @@ async fn listing(rt: &Runtime, cwd: &str, dir: &str, body: &Value) -> Result<Val
     Ok(json!({"entries":entries,"hasMore":false,"truncated":truncated}))
 }
 
-pub(super) async fn files(rt: &Runtime, body: &Value, preview: bool) -> Result<Value, AppError> {
+pub(super) async fn files(
+    rt: &Runtime,
+    body: &Value,
+    preview: bool,
+    root: Option<&str>,
+) -> Result<Value, AppError> {
     let cwd = current(rt).await?;
     if body["expectedRoot"] != cwd {
         return Err(stale());
     }
+    let base = root.unwrap_or(&cwd);
     let path = body[if preview { "path" } else { "directory" }]
         .as_str()
         .ok_or_else(bad_request)?;
-    if !within(&cwd, path) || body["download"] == true || body["ticket"] == true {
+    if !within(base, path) || body["download"] == true || body["ticket"] == true {
         return Err(denied());
     }
     let value = if preview {
         if path.to_ascii_lowercase().ends_with(".apk") {
             return Ok(json!({"previewUnavailable":true}));
         }
-        match read(rt, &cwd, path, PREVIEW_LIMIT).await? {
+        match read(rt, base, path, PREVIEW_LIMIT).await? {
             Some(bytes) => format_preview(path, bytes),
             None => json!({"previewUnavailable":true}),
         }
     } else {
-        listing(rt, &cwd, path, body).await?
+        listing(rt, base, path, body).await?
     };
     if current(rt).await? != cwd {
         return Err(stale());
@@ -620,6 +684,47 @@ mod tests {
             parents(r"C:\repo\a\b").collect::<Vec<_>>(),
             [r"C:\", r"C:\repo", r"C:\repo\a"]
         );
+    }
+
+    #[test]
+    fn recorded_visualizations_are_bound_to_the_remote_thread() {
+        let id = "10000000-0000-4000-8000-000000000001";
+        for home in ["/home/user/.codex", r"C:\Users\test\.codex"] {
+            let sep = separator(home);
+            let path = |tail: &str| join(home, &tail.replace('/', &sep.to_string()));
+            let pic = path(&format!("visualizations/2026/12/27/{id}/preview.png"));
+            assert!(visualization(home, id, &pic));
+            assert!(!within(if sep == '/' { "/" } else { r"C:\" }, &pic));
+            assert!(!visualization(
+                home,
+                "10000000-0000-4000-8000-000000000002",
+                &pic
+            ));
+            assert!(!visualization("/other/.codex", id, &pic));
+            for bad in [
+                "",
+                "../secret.png",
+                "dir/a.png",
+                r"..\private.png",
+                "thumb.png:other",
+                ".env.png",
+                "settings.json",
+                "unsafe.svg",
+            ] {
+                assert!(!visualization(home, id, &pic.replace("preview.png", bad)));
+            }
+            for bad in [
+                "sessions/2026/12/27",
+                "visualizations/2026/../27",
+                "visualizations/2026/12/27/extra",
+            ] {
+                assert!(!visualization(
+                    home,
+                    id,
+                    &path(&format!("{bad}/{id}/x.png"))
+                ));
+            }
+        }
     }
 
     #[test]

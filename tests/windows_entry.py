@@ -78,7 +78,7 @@ def check(binary, tmp):
     ps = shutil.which("powershell.exe")
     host = Path(env["SystemRoot"]) / "System32/conhost.exe"
     subprocess.run([exe, "setup", "--no-service", "--origin", "https://jmux.test",
-                    "--rp-id", "jmux.test", "--port", free_port(), "--workspace-mode", "account"],
+                    "--rp-id", "jmux.test", "--port", free_port(), "--workspace", tmp],
                    cwd=tmp, env=env, capture_output=True, check=True, timeout=15)
     visible = set()
     stop = threading.Event()

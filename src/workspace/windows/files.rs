@@ -4,7 +4,7 @@ use crate::errors::AppError;
 use crate::workspace::unavailable;
 
 // 配置目录可能移到工作区内，即使名称不是点目录也不能从文件接口访问。
-pub(super) fn protected(path: &Path) -> bool {
+fn protected(path: &Path) -> bool {
     static PRIVATE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let normalize = |p: &Path| {
         p.to_string_lossy()
@@ -60,7 +60,7 @@ pub fn browse_directory(root: &str, relative: &str) -> Result<Directory, AppErro
     if protected(&valid) {
         return Err(unavailable());
     }
-    open_shared(&root, valid, None, FILE_SHARE_READ, account_mode()).ok_or_else(unavailable)
+    open_checked(&root, valid, None).ok_or_else(unavailable)
 }
 
 pub fn workspace_entries(dir: &Directory) -> std::io::Result<fs::ReadDir> {
@@ -142,13 +142,7 @@ pub fn read_file(path: &Path, private: Option<&str>) -> Option<File> {
             exceptions += 1;
         }
     }
-    let _pin = open_shared(
-        parent,
-        parent.to_owned(),
-        None,
-        FILE_SHARE_READ,
-        private.is_none() && account_mode(),
-    )?;
+    let _pin = open_checked(parent, parent.to_owned(), None)?;
     leaf(path, private == Some(".codex"))
 }
 

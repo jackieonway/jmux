@@ -46,16 +46,19 @@ export function Toggle({
   on,
   click,
   title,
+  disabled,
 }: {
   on: boolean;
   click: () => void;
   title: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       role="switch"
       aria-label={title}
       aria-checked={on}
+      disabled={disabled}
       onClick={click}
       className="switch"
     >
