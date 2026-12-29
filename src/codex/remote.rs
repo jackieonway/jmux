@@ -637,7 +637,7 @@ mod tests {
             "a":{"name":"Root","rootPaths":[r"\\wsl.localhost\Ubuntu\home\work"]},
             "b":{"name":"Nested","rootPaths":[r"\\wsl.localhost\Ubuntu\home\work\repo"]}
         });
-        let projects = wsl::projects(&[], &[], &local);
+        let projects = wsl::projects(&[], &[], &local, &Value::Null);
         let projects = projects.iter().collect::<Vec<_>>();
         let cwd = r"\\?\UNC\wsl$\Ubuntu\home\work\repo\src";
         let id = "12345678-1234-4234-9234-123456789012";

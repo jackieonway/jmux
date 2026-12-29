@@ -236,7 +236,12 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     if automatic_projects() {
         let projects = projects.map_or(&[][..], |p| &p[..p.len().min(1024)]);
         let mut result = accounts(hosts, projects);
-        result.extend(wsl::projects(hosts, projects, &data["local-projects"]));
+        result.extend(wsl::projects(
+            hosts,
+            projects,
+            &data["local-projects"],
+            data,
+        ));
         return Some(result);
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;
@@ -310,10 +315,15 @@ fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
     let mut stmt = db.prepare(
         "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
          AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
-           key IN ('local-projects','thread-project-assignments','app-server-project-id-by-legacy-project-id-by-host')))",
+           (key IN ('local-projects','thread-project-assignments','app-server-project-id-by-legacy-project-id-by-host')
+            OR key GLOB ?3)))",
     ).ok()?;
     let mut rows = stmt
-        .query(rusqlite::params![LIMIT, automatic_projects()])
+        .query(rusqlite::params![
+            LIMIT,
+            automatic_projects(),
+            format!("{}*", wsl::CONNECTION_PREFERENCE)
+        ])
         .ok()?;
     let mut data = json!({});
     while let Some(row) = rows.next().ok()? {

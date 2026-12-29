@@ -65,7 +65,7 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 ### Windows 桌面远程项目
 
-Windows 托盘版在 Codex 页读取桌面保存的 WSL 项目及备注。原生 WSL 项目和同一发行版的桌面发现连接通过本机 wsl.exe 读取 Linux Codex App Server。发行版和控制服务需已运行。桌面本地项目中以 \\wsl.localhost 或 \\wsl$ 开头的根由 Windows Codex App Server 的会话目录读取，支持同一项目的多个根和子目录。两类项目均可查看未归档、归档及历史，浏览权限限于桌面保存的目录。未归档列表中，项目没有会话时仍显示备注名。Windows 项目列表以当前桌面项目和会话归属为准。迁移到 UNC 项目前已明确分配的盘符会话仍归入同一项目。Codex 项目行的「新建会话」使用桌面当前保存的根。多个根可在创建页切换。获得任务写权限的配对设备可在原生 WSL 或 WSL UNC 项目中创建会话，目录通过对应控制端点核验。历史会话卡片中的原目录表示会话发生时的工作目录。
+Windows 托盘版在 Codex 页读取桌面保存的 WSL 项目及备注。原生 WSL 项目和同一发行版的桌面发现连接通过本机 wsl.exe 读取 Linux Codex App Server。桌面显式关闭的原生 WSL 连接会从项目列表中隐藏。发行版和控制服务需已运行。桌面本地项目中以 \\wsl.localhost 或 \\wsl$ 开头的根由 Windows Codex App Server 的会话目录读取，支持同一项目的多个根和子目录。两类项目均可查看未归档、归档及历史，浏览权限限于桌面保存的目录。未归档列表中，项目没有会话时仍显示备注名。Windows 项目列表以当前桌面项目和会话归属为准。迁移到 UNC 项目前已明确分配的盘符会话仍归入同一项目。Codex 项目行的「新建会话」使用桌面当前保存的根。多个根可在创建页切换。获得任务写权限的配对设备可在原生 WSL 或 WSL UNC 项目中创建会话，目录通过对应控制端点核验。历史会话卡片中的原目录表示会话发生时的工作目录。
 
 托盘启动时根据 Codex 当前账号与已保存主机自动列出项目。验证时用 `python -X utf8 tests/windows_remote_control.py --mode automatic`，夹具使用独立控制端点、本机代理与模拟模型，覆盖无固定项目、目录新建、归档、恢复、删除二次确认、重复提交和只读保护。只在隔离环境运行，测试会永久删除夹具创建的临时会话。浏览器回归使用 `windows-remote-archive.mjs`、`windows-remote-new.mjs`、`windows-remote-parity.mjs` 和 `matrix.mjs`。下载、通知和终端恢复分别使用 `windows-downloads.mjs`、`tests/windows_notifications.py`、`tests/windows_recovery.py`。真实跨机访问需单独验收。
 

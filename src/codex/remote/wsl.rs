@@ -3,6 +3,29 @@ use super::{catalog, digest, folders};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(super) const CONNECTION_PREFERENCE: &str =
+    "electron-account-remote-preference:remote-connection-auto-connect-by-host-id:";
+
+fn native_connection_disabled(settings: &Value, host: &str) -> bool {
+    let Some(settings) = settings.as_object() else {
+        return false;
+    };
+    let mut signed_in = settings.iter().filter_map(|(key, value)| {
+        let account = key.strip_prefix(CONNECTION_PREFERENCE)?;
+        if account == "signed-out" {
+            return None;
+        }
+        value[host].as_bool()
+    });
+    if let Some(enabled) = signed_in.next() {
+        // A stale preference from another account must not override an enabled entry.
+        return !enabled && signed_in.all(|value| !value);
+    }
+    settings
+        .get(&format!("{CONNECTION_PREFERENCE}signed-out"))
+        .is_some_and(|value| value[host] == false)
+}
+
 #[derive(Clone)]
 pub(super) enum Origin {
     Native(String),
@@ -139,6 +162,7 @@ pub(super) fn projects(
     hosts: &[Value],
     remote: &[Value],
     local: &Value,
+    settings: &Value,
 ) -> Vec<catalog::Workspace> {
     let mut distributions = BTreeSet::new();
     let mut unc_projects = Vec::new();
@@ -213,11 +237,11 @@ pub(super) fn projects(
                 .as_str()
                 .is_some_and(|id| discovered.contains_key(id))
         })
-        .chain(
-            remote
-                .iter()
-                .filter(|p| p["hostId"].as_str().and_then(native).is_some()),
-        )
+        .chain(remote.iter().filter(|p| {
+            p["hostId"].as_str().is_some_and(|host| {
+                native(host).is_some() && !native_connection_disabled(settings, host)
+            })
+        }))
     {
         let id = project["hostId"].as_str().unwrap_or_default();
         let Some(distribution) = discovered.get(id).copied().or_else(|| native(id)) else {
@@ -285,6 +309,32 @@ mod tests {
     }
 
     #[test]
+    fn disabled_native_wsl_does_not_hide_the_discovered_alias_or_unc_project() {
+        let native_host = "remote-wsl:Ubuntu-24.04";
+        let discovered_host = "remote-ssh-discovered:wsl-ubuntu-24-04";
+        let settings = json!({
+            (format!("{CONNECTION_PREFERENCE}fixture")): {(native_host):false,(discovered_host):true},
+            (format!("{CONNECTION_PREFERENCE}signed-out")): {(native_host):true},
+        });
+        let hosts = [
+            json!({"hostId":discovered_host,"displayName":"wsl-ubuntu-24-04","source":"discovered"}),
+        ];
+        let remote = [
+            json!({"hostId":native_host,"remotePath":"/home/bi","label":"bi"}),
+            json!({"hostId":discovered_host,"remotePath":"/home/other","label":"SSH project"}),
+        ];
+        let local = json!({"desk":{"name":"Windows project","rootPaths":[r"\\wsl.localhost\Ubuntu-24.04\home\bi"]}});
+        let found = projects(&hosts, &remote, &local, &settings);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].public()["label"], "SSH project");
+        assert_eq!(found[1].public()["label"], "Windows project");
+
+        let legacy = json!({(format!("{CONNECTION_PREFERENCE}signed-out")): {(native_host):false}});
+        assert!(native_connection_disabled(&legacy, native_host));
+        assert!(!native_connection_disabled(&Value::Null, native_host));
+    }
+
+    #[test]
     fn desktop_project_names_and_multi_root_unc_survive_discovery() {
         let hosts = [json!({
             "hostId":"remote-ssh-discovered:wsl-ubuntu-24-04",
@@ -302,7 +352,7 @@ mod tests {
             r"\\other\share\repo",
             r"D:\repo"
         ]}});
-        let found = projects(&hosts, &remote, &local);
+        let found = projects(&hosts, &remote, &local, &Value::Null);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].public()["label"], "当前备注");
         assert_eq!(found[1].public()["label"], "桌面备注");
