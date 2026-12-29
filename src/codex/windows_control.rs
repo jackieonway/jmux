@@ -1,6 +1,7 @@
 //! 只连接已存在的同用户 AF_UNIX 控制端点。官方代理按原样转发 WebSocket 字节。
 use super::*;
 use std::{
+    io,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::Stdio,
@@ -108,7 +109,97 @@ fn pin(path: &Path) -> Result<Vec<std::fs::File>, AppError> {
     Ok(held)
 }
 
+fn connection_refused(path: &Path) -> io::Result<bool> {
+    use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
+    use windows_sys::Win32::Networking::WinSock::*;
+
+    let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?.as_bytes();
+    let mut address = SOCKADDR_UN {
+        sun_family: AF_UNIX,
+        ..Default::default()
+    };
+    if raw.len() >= address.sun_path.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (target, value) in address.sun_path.iter_mut().zip(raw) {
+        *target = *value as i8;
+    }
+
+    struct Winsock;
+    impl Drop for Winsock {
+        fn drop(&mut self) {
+            // SAFETY: This guard exists only after a successful WSAStartup.
+            unsafe { WSACleanup() };
+        }
+    }
+
+    // SAFETY: The initialized structures live through their respective calls.
+    // The owned socket is released before the Winsock reference.
+    unsafe {
+        let mut data = WSADATA::default();
+        let result = WSAStartup(0x0202, &mut data);
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        let _winsock = Winsock;
+        let socket = WSASocketW(
+            AF_UNIX.into(),
+            SOCK_STREAM,
+            0,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if socket == INVALID_SOCKET {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        let _socket = OwnedSocket::from_raw_socket(socket as RawSocket);
+        let mut nonblocking = 1;
+        if ioctlsocket(socket, FIONBIO, &mut nonblocking) != 0 {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        if connect(
+            socket,
+            (&raw const address).cast(),
+            size_of::<SOCKADDR_UN>() as i32,
+        ) == 0
+        {
+            return Ok(false);
+        }
+        // A busy or slow listener (WSAEWOULDBLOCK) isn't a stopped service.
+        Ok(WSAGetLastError() == WSAECONNREFUSED)
+    }
+}
+
 impl CodexTasks {
+    pub(super) fn check_local_startup(&self) -> io::Result<()> {
+        if self.socket_path != Self::new().socket_path {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "本机自动启动需要当前用户的默认控制端点。",
+            ));
+        }
+        match std::fs::symlink_metadata(&self.socket_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+            Ok(_) => {
+                // Keep the verified owner, socket tag and directory identity pinned
+                // during the probe. Codex handles stale-socket recovery under its own lock.
+                let (_pins, _) = self
+                    .resume_endpoint()
+                    .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.message))?;
+                if connection_refused(&self.socket_path)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "本机 Codex 控制端点正在监听或尚未确认停止。",
+                    ))
+                }
+            }
+        }
+    }
+
     /// --remote unix:// 按 CODEX_HOME 解析，同一程序只接入已核验的默认端点。
     pub(crate) fn resume_endpoint(&self) -> Result<(Vec<std::fs::File>, [u32; 5]), AppError> {
         use std::os::windows::io::AsRawHandle;

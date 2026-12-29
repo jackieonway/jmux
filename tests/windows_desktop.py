@@ -140,6 +140,16 @@ wire_api = "responses"
                CODEX_ELECTRON_USER_DATA_PATH=str(data), CODEX_HOME=str(home), HTTP_PROXY="http://127.0.0.1:1",
                HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost",
                JMUX_DATA_DIR=str(root/"private"), JMUX_WORKSPACE_HOME=str(work), JMUX_TEST_DESKTOP_PROFILE=str(data))
+    if mode == "service-recovery":
+        env.update(JMUX_CODEX_DESKTOP="0", JMUX_TEST_CODEX_SOCKET=str(sock))
+        cli_override = os.environ.get("JMUX_TEST_STARTUP_CLI")
+        if cli_override:
+            cli = Path(cli_override).resolve(strict=True)
+            assert cli.name.lower() == "codex.exe"
+            env["JMUX_CLI_PATH"] = str(cli.parent)
+        subprocess.run([binary, "--ignored", "--exact", "codex::desktop::tests::tray_service_recovery",
+                        "--nocapture"], env=env, cwd=work, timeout=50, check=True)
+        return
     if mode in ("auto", "auto-gui"):
         app, pid = start_auto(root, launcher, env, work, sock)
         print("jmux start 已监听回环端口并创建隔离控制端点和桌面启动进程", flush=True)
@@ -193,16 +203,18 @@ wire_api = "responses"
 
 if __name__ == "__main__":
     assert os.name=="nt" and ctypes.sizeof(ctypes.c_void_p)==8
-    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui"):
+    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "service-recovery"):
         run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         import argparse
         parser = argparse.ArgumentParser()
         parser.add_argument("--auto", action="store_true", help="使用原命令 jmux start 在隔离环境启动服务和桌面，可配合 --gui 验证同轮接续")
         parser.add_argument("--gui", action="store_true", help="在独立测试账号打开英文桌面窗口，提交一条合成请求")
+        parser.add_argument("--service-recovery", action="store_true", help="验证托盘静默启动、复用和残留 socket 恢复")
         parser.add_argument("--launcher", type=Path, help="测试指定候选 jmux.exe")
         args = parser.parse_args()
-        subprocess.run(["cargo","build","--locked","--offline","--bin","jmux"],check=True)
+        if not args.service_recovery:
+            subprocess.run(["cargo","build","--locked","--offline","--bin","jmux"],check=True)
         binary = windows_control.candidate()
         launcher = args.launcher.resolve(strict=True) if args.launcher else Path(binary).parent.parent / "jmux.exe"
         root = Path(tempfile.mkdtemp(prefix="jx"))
@@ -212,6 +224,8 @@ if __name__ == "__main__":
             mode = "gui" if args.gui else "server"
             if args.auto:
                 mode = "auto-gui" if args.gui else "auto"
+            if args.service_recovery:
+                mode = "service-recovery"
             subprocess.run([sys.executable,"-X","utf8",__file__,root,binary,launcher,mode],
                            timeout=240,check=True)
         finally:

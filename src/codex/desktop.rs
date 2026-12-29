@@ -235,15 +235,9 @@ pub(crate) fn connected(client: &CodexTasks) -> bool {
 pub(crate) async fn launch_shared() -> Result<(), &'static str> {
     let client = CodexTasks::new();
     let app = package_dir().map_err(|_| "请先安装 Windows 版 Codex 桌面应用。")?;
-    let generation = match preferred(&client).await {
-        Some(current) => current,
-        None => {
-            start_local(&app, &client)
-                .await
-                .map_err(|_| "共享服务未就绪，请检查 Codex 服务和 CLI 搜索路径。")?
-                .generation
-        }
-    };
+    let (generation, _owned) = ensure_local(&client)
+        .await
+        .map_err(|_| "共享服务未就绪，请检查 Codex 服务和 CLI 搜索路径。")?;
     let mut child = open(app, Some(generation))
         .await
         .map_err(|_| "无法打开 Codex 共享桌面。")?;
@@ -259,21 +253,13 @@ pub(crate) async fn launch_shared() -> Result<(), &'static str> {
     Err("尚未连接共享桌面。请先结束当前任务并完全退出 Codex，再点「打开共享桌面」。")
 }
 
-/// 用户显式请求的前台服务。只调用桌面包内置程序，既不安装托管包，也不接管已有服务。
+/// 用户显式请求的前台服务，使用当前用户的本机控制端点。
 pub(crate) async fn serve() -> io::Result<()> {
     let client = CodexTasks::new();
-    if client.socket_path.try_exists()? || client.resume_endpoint().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "已有控制端点，请直接运行 jmux codex-desktop。",
-        ));
-    }
-    let cli = package_dir()?.join("resources/codex.exe");
-    let mut child = tokio::process::Command::from(program(cli))
-        .args(["app-server", "--listen", "unix://"])
+    let mut child = tokio::process::Command::from(local_server_command(&client).await?)
         .kill_on_drop(true)
         .spawn()?;
-    eprintln!("已请求启动桌面包内置的本地服务。请保留此窗口，结束前先确认任务已完成。");
+    eprintln!("已请求启动 Codex 本地共享服务。请保留此窗口，结束前先确认任务已完成。");
     if !child.wait().await?.success() {
         return Err(io::Error::other("本地服务已异常退出。"));
     }
@@ -361,17 +347,40 @@ impl OwnedServer {
     }
 }
 
-async fn start_local(app: &Path, client: &CodexTasks) -> io::Result<OwnedServer> {
+async fn local_server_command(client: &CodexTasks) -> io::Result<std::process::Command> {
+    let cli = crate::provider_cli::codex_control().await.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "未找到可连接本机控制端点的原生 Codex CLI。",
+        )
+    })?;
+    client.check_local_startup()?;
+    let mut cmd = program(cli.exe.clone());
+    cmd.args(["app-server", "--listen", "unix://"])
+        .current_dir(cli.exe.parent().ok_or_else(unavailable)?);
+    Ok(cmd)
+}
+
+async fn ensure_local(client: &CodexTasks) -> io::Result<([u32; 5], Option<OwnedServer>)> {
+    static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = START.lock().await;
+    if let Some(generation) = preferred(client).await {
+        return Ok((generation, None));
+    }
+    match start_local(client).await {
+        Ok(server) => Ok((server.generation, Some(server))),
+        Err(err) => preferred(client)
+            .await
+            .map(|generation| (generation, None))
+            .ok_or(err),
+    }
+}
+
+async fn start_local(client: &CodexTasks) -> io::Result<OwnedServer> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    // 已有或无法检查的端点一律禁止替换。上游自己持有启动锁。
-    if client.socket_path.try_exists()? {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    let mut cmd = program(app.join("resources/codex.exe"));
-    cmd.args(["app-server", "--listen", "unix://"])
-        .current_dir(app)
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut cmd = local_server_command(client).await?;
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -395,44 +404,53 @@ async fn start_local(app: &Path, client: &CodexTasks) -> io::Result<OwnedServer>
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    // 仅回收尚未向桌面或手机提供服务的启动失败子进程。
-    let _ = process.kill().await;
+    // Only recover this child when the endpoint still has no listener.
+    if client.check_local_startup().is_ok() {
+        let _ = process.kill().await;
+    }
     Err(io::ErrorKind::TimedOut.into())
 }
 
 pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<OwnedServer> {
     use std::io::IsTerminal;
-    if !enabled(
+    let open_desktop = enabled(
         std::env::var_os("JMUX_CODEX_DESKTOP").as_deref(),
         !args.iter().any(|arg| arg == "--autostart")
             && (io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive")),
-    ) || crate::workspace::windows::workspaces().is_none()
+    );
+    if (!crate::windows_tray::automatic_projects() && !open_desktop)
+        || crate::workspace::windows::workspaces().is_none()
     {
         return None;
     }
-    let app = package_dir().ok()?;
-    let mut owned = None;
-    let generation = if let Some(existing) = preferred(client).await {
-        println!("复用已就绪的本机 Codex 共享端点。");
-        Some(existing)
-    } else {
-        match start_local(&app, client).await {
-            Ok(server) => {
-                let generation = server.generation;
-                println!("已通过桌面包启动 Codex 本地共享服务。");
-                owned = Some(server);
-                Some(generation)
-            }
-            Err(_) => preferred(client).await,
+    let (generation, mut owned) = match ensure_local(client).await {
+        Ok((generation, owned)) => {
+            println!(
+                "{}",
+                if owned.is_some() {
+                    "已启动并验证 Codex 本地共享服务。"
+                } else {
+                    "复用已就绪的本机 Codex 共享端点。"
+                }
+            );
+            (Some(generation), owned)
+        }
+        Err(err) => {
+            eprintln!("Codex 本地共享服务暂不可用，{err}");
+            (None, None)
         }
     };
-    match open(app, generation).await {
-        Ok(child) => {
-            if let Some(server) = &mut owned {
-                server.desktop = Some(child)
+    if open_desktop {
+        if let Ok(app) = package_dir() {
+            match open(app, generation).await {
+                Ok(child) => {
+                    if let Some(server) = &mut owned {
+                        server.desktop = Some(child);
+                    }
+                }
+                Err(_) => eprintln!("未能打开 Codex 桌面应用。"),
             }
         }
-        Err(_) => eprintln!("未能启动桌面应用，JMux 继续使用原有任务控制方式。"),
     }
     owned
 }
@@ -455,6 +473,51 @@ mod tests {
         client.socket_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         assert!(preferred(&client).await.is_none());
     }
+    #[tokio::test]
+    #[ignore = "tests/windows_desktop.py --service-recovery 在临时 Codex 目录中执行"]
+    async fn tray_service_recovery() {
+        let client = CodexTasks::new();
+        let socket = PathBuf::from(std::env::var_os("JMUX_TEST_CODEX_SOCKET").unwrap());
+        assert_eq!(client.socket_path, socket);
+        let temp = std::env::temp_dir();
+        assert!(socket.starts_with(temp.parent().unwrap()));
+        assert!(!socket.exists());
+        std::fs::create_dir(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"fixture").unwrap();
+        assert_eq!(
+            ensure_local(&client).await.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&socket).unwrap(), b"fixture");
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(socket.parent().unwrap()).unwrap();
+
+        crate::windows_tray::enable_automatic_projects_for_test();
+        let args = ["tray".to_owned(), "--autostart".to_owned()];
+        let mut first = on_start(&client, &args).await.expect("启动缺失的共享服务");
+        assert!(first.desktop.is_none());
+        assert_eq!(preferred(&client).await, Some(first.generation));
+        assert_eq!(
+            client.check_local_startup().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(on_start(&client, &args).await.is_none());
+        assert_eq!(preferred(&client).await, Some(first.generation));
+        assert!(matches!(first.process.try_wait(), Ok(None)));
+        first.process.kill().await.unwrap();
+        assert!(socket.exists(), "强制结束后应留下 socket 来验证恢复路径");
+        client
+            .check_local_startup()
+            .expect("本机所有者的残留 socket 拒绝连接");
+        let second = on_start(&client, &args)
+            .await
+            .expect("恢复拒绝连接的共享服务");
+        assert!(second.desktop.is_none());
+        assert_ne!(second.generation, first.generation);
+        assert_eq!(preferred(&client).await, Some(second.generation));
+        second.on_exit(&client).await;
+    }
+
     #[test]
     fn desktop_startup_helpers() {
         let main = [
