@@ -642,7 +642,7 @@ impl Runtime {
         mut ws: tokio_tungstenite::WebSocketStream<S>,
         id: &str,
         owner: Option<i64>,
-        #[cfg(windows)] connection: Option<(remote::Scope, tokio::process::Child)>,
+        #[cfg(windows)] connection: Option<(remote::Scope, Option<tokio::process::Child>)>,
     ) -> Arc<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,

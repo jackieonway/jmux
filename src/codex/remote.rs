@@ -472,7 +472,7 @@ async fn find_thread(
     archived: bool,
 ) -> Result<(String, String, bool), AppError> {
     let mut params = catalog_params(project, archived);
-    let direct_lookup = project.account || project.wsl.is_some();
+    let direct_lookup = project.direct_thread_lookup();
     if direct_lookup {
         let id = key
             .get(..32)

@@ -242,8 +242,19 @@ async fn connect(
 ) -> Result<Arc<Runtime>, AppError> {
     let mut connection = p.connect().await?;
     if let Some(binding) = client.agents.lookup(user, key) {
-        if thread_key(&p.id, &binding.id, &binding.cwd, p.account, false) != key
-            || (!p.account && !p.paths.contains(&binding.cwd))
+        let known_folder = if p.wsl.is_some() {
+            p.contains(&binding.cwd)
+        } else {
+            p.account || p.paths.contains(&binding.cwd)
+        };
+        if thread_key(
+            &p.id,
+            &binding.id,
+            &binding.cwd,
+            p.direct_thread_lookup(),
+            false,
+        ) != key
+            || !known_folder
             || (p.account && (connection.platform == "windows") == binding.cwd.starts_with('/'))
         {
             return Err(denied());

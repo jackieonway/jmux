@@ -102,7 +102,13 @@ async fn run(
                 let child = body["child"].as_str().ok_or_else(bad_request)?;
                 let binding = crate::codex::agent::Binding::child(rt, child).await?;
                 verify()?;
-                let child_key = thread_key(&ws, child, &binding.cwd, target.account, false);
+                let child_key = thread_key(
+                    &ws,
+                    child,
+                    &binding.cwd,
+                    target.direct_thread_lookup(),
+                    false,
+                );
                 state
                     .codex
                     .agents
@@ -353,7 +359,7 @@ async fn fresh(
         return Err(stale());
     }
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
-    let key = thread_key(&project.id, id, cwd, project.account, false);
+    let key = thread_key(&project.id, id, cwd, project.direct_thread_lookup(), false);
     let owner = permit.session.user.id;
     let next = client.attach(id, owner, scope)?;
     Scope::remember_created(&next, thread).await?;

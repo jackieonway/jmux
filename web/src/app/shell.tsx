@@ -20,7 +20,7 @@ export function Shell({ server }: { server: Server }) {
   const [drafts] = useState(() => new Map<string, Draft>());
   const [remoteDrafts] = useState(() => new Map<string, Draft>());
   const [claudeDrafts] = useState(() => new Map<string, ClaudeDraft>());
-  const { route, go, back, panel } = useNavigation();
+  const { route, go, back, panel, openProject } = useNavigation();
   const [zh, setZh] = useState(() => {
     try {
       return (
@@ -138,6 +138,7 @@ export function Shell({ server }: { server: Server }) {
                 />
               ) : (
                 <Projects
+                  openProject={openProject}
                   openTerminals={() => panel("terminal-choice")}
                   isActive={route.name === "codex"}
                   catalog={route.name === "codex" && route.id === "catalog"}
@@ -214,7 +215,8 @@ export function Shell({ server }: { server: Server }) {
             />
           ) : (
             <NewSession
-              key={route.terminalCwd === undefined ? "session" : "codex-terminal"}
+              key={route.project ? "project" : route.terminalCwd === undefined ? "session" : "codex-terminal"}
+              project={route.project}
               terminalCwd={route.terminalCwd}
               t={t}
               go={go}

@@ -10,6 +10,15 @@ pub(super) enum Origin {
 }
 
 impl Origin {
+    pub(super) fn launch_path(&self, path: &str) -> String {
+        match self {
+            Self::Native(_) => path.to_owned(),
+            Self::WindowsUnc(distribution) => {
+                format!(r"\\wsl.localhost\{distribution}{}", path.replace('/', "\\"))
+            }
+        }
+    }
+
     pub(super) fn match_depth(&self, roots: &[String], cwd: &str) -> Option<usize> {
         let parsed;
         let path = match self {
@@ -48,7 +57,7 @@ fn linux_root(path: &str) -> Option<&str> {
     (path.starts_with('/') && folders::valid_path(path)).then_some(path)
 }
 
-fn unc(path: &str) -> Option<(String, String)> {
+pub(super) fn unc(path: &str) -> Option<(String, String)> {
     if path.len() > 4096 {
         return None;
     }
@@ -75,6 +84,30 @@ fn unc(path: &str) -> Option<(String, String)> {
     Some((distribution.to_owned(), linux_root(&path)?.to_owned()))
 }
 
+pub(super) fn unc_volume(path: &str) -> Option<&str> {
+    let rest = if let Some(device) = path.strip_prefix(r"\\?\") {
+        let (form, rest) = device.split_once('\\')?;
+        if !form.eq_ignore_ascii_case("UNC") {
+            return None;
+        }
+        rest
+    } else {
+        path.strip_prefix(r"\\")?
+    };
+    let (server, share) = rest.split_once('\\')?;
+    if !server.eq_ignore_ascii_case("wsl.localhost") && !server.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let (distribution, tail) = share.split_once('\\')?;
+    valid_distribution(distribution).then(|| &path[..path.len() - tail.len()])
+}
+
+pub(super) fn same_unc_path(left: &str, right: &str) -> bool {
+    unc(left)
+        .zip(unc(right))
+        .is_some_and(|((a, path), (b, other))| a.eq_ignore_ascii_case(&b) && path == other)
+}
+
 fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalog::Workspace {
     let (kind, distribution) = match &origin {
         Origin::Native(name) => ("wsl", name),
@@ -90,7 +123,7 @@ fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalo
     };
     catalog::Workspace {
         id,
-        cwd: paths[0].clone(),
+        cwd: origin.launch_path(&paths[0]),
         paths,
         host: None,
         wsl: Some(origin),
@@ -235,6 +268,18 @@ mod tests {
         ] {
             assert_eq!(origin.match_depth(&roots, path), None, "{path}");
         }
+        assert_eq!(
+            unc_volume(r"\\wsl.localhost\Ubuntu-24.04\home\repo"),
+            Some(r"\\wsl.localhost\Ubuntu-24.04\")
+        );
+        assert!(same_unc_path(
+            r"\\wsl.localhost\Ubuntu-24.04\home\repo",
+            r"\\?\UNC\wsl$\ubuntu-24.04\home\repo"
+        ));
+        assert!(!same_unc_path(
+            r"\\wsl.localhost\Ubuntu-24.04\home\repo",
+            r"\\wsl.localhost\Ubuntu-24.04\home\Repo"
+        ));
         assert!(!valid_distribution("--user"));
         assert!(!valid_distribution("Ubuntu;whoami"));
     }
@@ -262,7 +307,7 @@ mod tests {
         assert_eq!(found[0].public()["label"], "当前备注");
         assert_eq!(found[1].public()["label"], "桌面备注");
         assert_eq!(found[1].paths, ["/home/repo", "/home/another"]);
-        assert_eq!(found[1].public()["writable"], false);
+        assert_eq!(found[1].public()["kind"], "wsl-unc");
         assert_eq!(found[1].public()["showEmpty"], true);
     }
 }

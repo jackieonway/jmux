@@ -374,13 +374,15 @@ impl Connection {
         user: i64,
         mut scope: super::Scope,
     ) -> Result<std::sync::Arc<crate::codex::runtime::Runtime>, AppError> {
-        let proxy = self.proxy.ok_or_else(offline)?;
+        if self.proxy.is_none() && self.platform != "windows" {
+            return Err(offline());
+        }
         scope.remote_codex_home = self.codex_home;
         Ok(crate::codex::runtime::Runtime::attach_stream(
             self.socket,
             id,
             Some(user),
-            Some((scope, proxy)),
+            Some((scope, self.proxy)),
         ))
     }
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {

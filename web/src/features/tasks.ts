@@ -7,7 +7,7 @@ export type Task = Row & {
   goalStatus?: string;
   activeFlags?: string[] | null;
   projectId?: string;
-  desktopProject?: { id: string; name: string };
+  desktopProject?: { id: string; name: string; roots?: string[] };
   archiveRevision?: string;
   updatedAt?: number;
   parentThreadId?: string;

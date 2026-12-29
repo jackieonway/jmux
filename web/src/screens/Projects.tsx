@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ProjectLaunch, ProjectRoot, RemoteRoot } from "./NewDirectory";
 import { ProjectName, RemoteDetail, updateRemoteArchive, useRemoteProjects, type RemoteSelection, type Workspace } from "./RemoteProjects";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
@@ -19,6 +20,16 @@ function goalLabel(value: string | undefined, t: Translate) {
 }
 
 // Keep the leaf visible on narrow screens. Include parents only for namesakes.
+function withinProject(root: string, path: string) {
+  const normalize = (value: string) => {
+    const plain = value.replaceAll("\\", "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+    return (/^[a-z]:/i.test(plain) ? plain.toLowerCase() : plain).replace(/\/+$/, "");
+  };
+  const base = normalize(root);
+  const cwd = normalize(path);
+  return cwd === base || cwd.startsWith(base + "/");
+}
+
 function projectLabels(paths:string[]) {
   const suffixes = paths.map(path=>{
     const parts=path.split(/[\\/]/).filter(Boolean);
@@ -34,6 +45,7 @@ function projectLabels(paths:string[]) {
 type ProjectProps = {
   go: (path: string) => void;
   openTerminals: () => void;
+  openProject: (project: ProjectLaunch) => void;
   t: Translate;
   catalog: boolean;
   isActive: boolean;
@@ -53,7 +65,7 @@ function selectionKey(row: ProjectTask) {
     : JSON.stringify([row.id]);
 }
 
-function ProjectList({ go, openTerminals, t, catalog, isActive, server }: ProjectProps) {
+function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, server }: ProjectProps) {
   const [detail, openDetail] = useState<RemoteSelection>();
   const [archiveMode, setArchiveMode] = useState(false);
   const remoteEnabled = server.capabilities.remoteCodex === true && isActive;
@@ -176,7 +188,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     groups.get(key)!.push(row);
   }
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
-  type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
+  type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace; linked?: Workspace[] };
   const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
     key, rows, name: rows[0].desktopProject?.name ?? (names[index] || t("未分组", "Ungrouped")),
   }));
@@ -189,7 +201,8 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       const existing = workspace.desktopProjectId && groups.find(group => group.key === key);
       if (existing) {
         existing.rows.push(...rows);
-        existing.workspace ??= workspace;
+        if (existing.workspace) (existing.linked ??= []).push(workspace);
+        else existing.workspace = workspace;
       } else groups.push({ key, name: workspace.label, rows, workspace });
     } else if (workspace.account) {
       const byPath = new Map<string, ProjectTask[]>();
@@ -297,21 +310,59 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
         const count = workspace?.showEmpty && !page?.data && !rows.length ? "—"
           : !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const local = rows.find(row => !row.remote);
+        const savedRoots = local?.desktopProject?.roots ?? [];
+        const targetRoots: ProjectRoot[] = [];
+        const paths = new Set(savedRoots);
+        if (server.capabilities.terminalWrite && canStartTask(server)) {
+          const choices = local?.desktopProject ? savedRoots : local?.projectPath ? [local.projectPath] : [];
+          for (const path of choices) {
+            if (server.platform === "windows" ? /^[a-z]:[\\/]/i.test(path) : path.startsWith("/")) {
+              targetRoots.push({path});
+            }
+          }
+        }
+        for (const source of workspace ? [workspace, ...(group.linked ?? [])] : []) {
+          const current = rows.find(row => row.remote?.id === source.id)?.cwd;
+          const choices = source.projectRoots ?? (source.path ? [source.path] : source.account && current ? [current] : []);
+          for (const path of choices) {
+            paths.add(path);
+            if (source.available && source.writable) {
+              const platform = source.platform === "unknown" || !source.platform
+                ? path.startsWith("/") ? "linux" : "windows" : source.platform;
+              if (platform !== "windows" && platform !== "linux") continue;
+              const remote: RemoteRoot = {...source, path, platform, writable:true};
+              targetRoots.push({path, remote});
+            }
+          }
+        }
+        const toggle = () => {
+          reveal("");
+          setOpened(previous => new Map(previous).set(section, !expanded));
+        };
+        const create = t("新建会话", "New session");
         return (
         <section className={workspace ? "project remote-project" : "project"} key={section}>
-          <h3><button type="button" className="project-toggle"
-            title={workspace ? (rows[0]?.projectPath || name) + " · " + workspace.host : rows[0].projectPath || key}
-            aria-expanded={expanded} onClick={() => {
-              reveal("");
-              setOpened(previous => new Map(previous).set(section, !expanded));
-            }}>
-            <ProjectName name={name} host={workspace?.host} t={t} />
-            <span className="project-summary">
-              {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
-              {count}
-              <Icon name="next" size={15} />
-            </span>
-          </button></h3>
+          <h3 className="project-heading">
+            <button type="button" className="project-toggle"
+              title={paths.size ? [...paths].join("\n") : rows[0]?.projectPath || name}
+              aria-expanded={expanded} onClick={toggle}>
+              <ProjectName name={name} host={workspace?.host} kind={workspace?.kind} t={t} />
+              <span className="project-summary">
+                {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
+                {count}
+              </span>
+            </button>
+            {!archiveMode && <button type="button" className="project-create" title={create}
+              aria-label={create + " · " + name} disabled={!targetRoots.length}
+              onClick={() => openProject({name,roots:targetRoots})}><Icon name="compose" size={17}/></button>}
+            <button type="button" className="project-chevron" aria-expanded={expanded}
+              aria-label={(expanded ? t("收起项目", "Collapse project") : t("展开项目", "Expand project")) + " · " + name}
+              onClick={toggle}><Icon name="next" size={15}/></button>
+          </h3>
+          {expanded && paths.size > 0 && <ul className="project-directories" aria-label={t("项目目录", "Project folders")}>
+            {[...paths].map(path => <li key={path}><Icon name="folder" size={15}/><code dir="ltr">{path}</code></li>)}
+          </ul>}
           {expanded && page?.data?.hasMore && !page.data.nextCursor && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
           {expanded && workspace?.showEmpty && !rows.length && page?.data && (
             <p className="sub">{t("没有匹配的任务", "No matches")}</p>
@@ -320,6 +371,8 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
             const state = status(row.status);
             const actions = canManage(row);
             const selection = selectionKey(row);
+            const historicalDirectory = !row.remote && paths.size > 0 &&
+              ![...paths].some(root => withinProject(root, row.projectPath ?? ""));
             const goal = goalLabel(row.goalStatus, t);
             const showGoal = row.goalOnly || (goal && state === "ready");
             const badge = row.externalRunning ? t("外部运行中", "Running externally")
@@ -363,6 +416,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                     <strong className="truncate block">
                       {row.agentNickname || row.title || row.id}
                     </strong>
+                    {historicalDirectory && <small className="block">{t("原会话目录", "Original session folder")}</small>}
                     <code className="project-location truncate block" title={row.projectPath}>
                       <bdi dir="ltr">{row.projectPath || "—"}</bdi>
                     </code>

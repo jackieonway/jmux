@@ -45,7 +45,38 @@ impl Workspace {
         let platform = (!self.cwd.is_empty()).then_some(self.windows());
         transport::connect(&h.hostname, h.port, &h.identity, platform).await
     }
+    pub(super) fn is_unc(&self) -> bool {
+        matches!(self.wsl, Some(wsl::Origin::WindowsUnc(_)))
+    }
+    pub(super) fn direct_thread_lookup(&self) -> bool {
+        self.account || self.wsl.is_some()
+    }
+    pub(super) fn same_directory(&self, left: &str, right: &str) -> bool {
+        left == right || (self.is_unc() && wsl::same_unc_path(left, right))
+    }
+    pub(super) fn project_root(&self, path: &str) -> Option<String> {
+        if let Some(origin) = &self.wsl {
+            return self
+                .paths
+                .iter()
+                .filter_map(|root| {
+                    origin
+                        .match_depth(std::slice::from_ref(root), path)
+                        .map(|depth| (depth, origin.launch_path(root)))
+                })
+                .max_by_key(|(depth, _)| *depth)
+                .map(|(_, root)| root);
+        }
+        if self.account {
+            folders::root(path).map(str::to_owned)
+        } else {
+            Some(self.cwd.clone())
+        }
+    }
     pub fn contains(&self, path: &str) -> bool {
+        if let Some(origin) = &self.wsl {
+            return origin.match_depth(&self.paths, path).is_some();
+        }
         if self.account {
             folders::valid_path(path)
                 && (self.cwd.is_empty() || self.windows() != path.starts_with('/'))
@@ -61,8 +92,13 @@ impl Workspace {
         }
     }
     pub fn writable(&self) -> bool {
+        if !crate::capabilities::Capability::Task.enabled() {
+            return false;
+        }
+        if self.wsl.is_some() {
+            return automatic_projects();
+        }
         self.host.is_some()
-            && crate::capabilities::Capability::Task.enabled()
             && if self.account {
                 automatic_projects()
             } else {
@@ -73,7 +109,18 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"desktopProjectId":self.desktop_project_id,"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
+        let kind = match &self.wsl {
+            Some(wsl::Origin::Native(_)) => "wsl",
+            Some(wsl::Origin::WindowsUnc(_)) => "wsl-unc",
+            None => "ssh",
+        };
+        let project_roots = self.wsl.as_ref().map(|origin| {
+            self.paths
+                .iter()
+                .map(|path| origin.launch_path(path))
+                .collect::<Vec<_>>()
+        });
+        json!({"id":self.id,"kind":kind,"projectRoots":project_roots,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"desktopProjectId":self.desktop_project_id,"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
     }
 }
 
@@ -409,7 +456,17 @@ fn apply_local_project_names(data: &Value, home: &Path, rows: &mut Vec<Value>) {
         let lookup = |id| Some((id, name(projects.get(id)?, "name")?));
         let Some((id, label)) = preferred.into_iter().chain(server).find_map(lookup)
             .or_else(|| by_root().and_then(lookup)) else { return false; };
-        row["desktopProject"] = json!({"id":desktop_project_key(id),"name":label.chars().take(120).collect::<String>()});
+        let local_roots = projects[id]["rootPaths"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str)
+            .filter(|path| windows_project_path(path).is_some() || wsl::unc(path).is_some())
+            .map(|path| {
+                if windows_project_path(path).is_some() {
+                    path.strip_prefix(r"\\?\").unwrap_or(path)
+                } else {
+                    path
+                }
+            }).collect::<Vec<_>>();
+        row["desktopProject"] = json!({"id":desktop_project_key(id),"name":label.chars().take(120).collect::<String>(),"roots":local_roots});
         true
     });
 }
