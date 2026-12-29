@@ -1,4 +1,4 @@
-//! Windows 远程项目。SSH 子进程与 WebSocket 由同一个 Connection 持有。
+//! Windows 远程项目。SSH 或 WSL 子进程与 WebSocket 由同一个 Connection 持有。
 use crate::{config::RUNNING_VERSION, errors::AppError};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
@@ -32,8 +32,8 @@ pub(super) struct Connection {
     pub home: Option<String>,
     codex_home: Option<String>,
     next_id: i64,
-    // 超时、握手失败和调用方取消都会释放管道并终止本次 ssh.exe。
-    _ssh: Child,
+    // 超时、握手失败和调用方取消都会释放管道并终止本次代理进程。
+    _process: Child,
 }
 
 fn offline() -> AppError {
@@ -50,18 +50,13 @@ fn system_directory() -> Result<PathBuf, AppError> {
     Ok(PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
-fn ssh_command(
-    hostname: &str,
-    port: u16,
-    identity: &Path,
-    windows: bool,
-) -> Result<Command, AppError> {
+fn system_command(executable: &str) -> Result<Command, AppError> {
     let system = system_directory()?;
     let system_root = system.parent().ok_or_else(offline)?;
-    if !system.is_absolute() || !identity.is_absolute() || port == 0 {
+    if !system.is_absolute() {
         return Err(offline());
     }
-    let mut cmd = Command::new(system.join("OpenSSH").join("ssh.exe"));
+    let mut cmd = Command::new(system.join(executable));
     cmd.current_dir(&system)
         .env_clear()
         .env("SystemRoot", system_root)
@@ -70,14 +65,57 @@ fn ssh_command(
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .args(["-T", "-F", "none"]);
+        .stderr(Stdio::null());
     // 保留该 Windows 用户的主机信任库位置，不继承 JMux 密钥、代理或 SSH agent。
     for name in ["USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA"] {
         if let Some(value) = std::env::var_os(name) {
             cmd.env(name, value);
         }
     }
+    Ok(cmd)
+}
+
+pub(super) fn wsl_command(guid: &str, script: &str) -> Result<Command, AppError> {
+    let mut cmd = system_command("wsl.exe")?;
+    // WSL 非交互 PATH 可能先命中 Windows 下的 npm 脚本。只查发行版内的 Linux 程序。
+    let script = format!(
+        r#"export PATH="$HOME/.local/bin:${{CODEX_HOME:-$HOME/.codex}}/packages/app-server-daemon/current/bin:${{CODEX_HOME:-$HOME/.codex}}/packages/standalone/current/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
+{script}"#
+    );
+    cmd.args([
+        "--distribution-id",
+        guid,
+        "--cd",
+        "~",
+        "--exec",
+        "/bin/bash",
+        "-c",
+        &script,
+        "jmux",
+    ]);
+    Ok(cmd)
+}
+
+pub(super) async fn connect_wsl(guid: &str) -> Result<Connection, AppError> {
+    let client = handshake(wsl_command(guid, "exec codex app-server proxy")?).await?;
+    if client.platform != "linux" {
+        return Err(offline());
+    }
+    Ok(client)
+}
+
+pub(super) fn ssh_command(
+    hostname: &str,
+    port: u16,
+    identity: &Path,
+    pty: bool,
+    command: &str,
+) -> Result<Command, AppError> {
+    if !identity.is_absolute() || port == 0 {
+        return Err(offline());
+    }
+    let mut cmd = system_command("OpenSSH/ssh.exe")?;
+    cmd.args([if pty { "-tt" } else { "-T" }, "-F", "none", "-e", "none"]);
     for setting in [
         "BatchMode=yes",
         "ConnectTimeout=6",
@@ -96,15 +134,7 @@ fn ssh_command(
         .arg(identity)
         .arg("-p")
         .arg(port.to_string())
-        .args([
-            "--",
-            hostname,
-            if windows {
-                "codex app-server proxy"
-            } else {
-                PROXY
-            },
-        ]);
+        .args(["--", hostname, command]);
     Ok(cmd)
 }
 
@@ -121,6 +151,24 @@ async fn send(socket: &mut Socket, frame: Value) -> Result<(), AppError> {
         .send(Message::text(text))
         .await
         .map_err(|_| offline())
+}
+
+pub(super) fn pin_identity(identity: &Path) -> Result<std::fs::File, AppError> {
+    // 只读元数据，拒绝缺失、跨用户、重解析或多链接密钥。防止 SSH 找不到
+    // 显式身份后改用默认密钥。私钥内容由系统 SSH 独立读取。
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
+    };
+    let pin = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(identity)
+        .map_err(|_| offline())?;
+    if !crate::workspace::windows::quota_file(&pin, identity) {
+        return Err(offline());
+    }
+    Ok(pin)
 }
 
 pub(super) async fn connect(
@@ -145,26 +193,24 @@ pub(super) async fn connect(
             return handshake(cmd).await;
         }
     }
-    // 只读元数据，拒绝缺失、跨用户、重解析或多链接密钥。防止 SSH 找不到
-    // 显式身份后改用默认密钥。私钥内容由系统 SSH 独立读取。
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
+    let _pin = pin_identity(identity)?;
+    let proxy = |windows| {
+        ssh_command(
+            hostname,
+            port,
+            identity,
+            false,
+            if windows {
+                "codex app-server proxy"
+            } else {
+                PROXY
+            },
+        )
     };
-    let pin = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .share_mode(FILE_SHARE_READ)
-        .open(identity)
-        .map_err(|_| offline())?;
-    if !crate::workspace::windows::quota_file(&pin, identity) {
-        return Err(offline());
-    }
     // 没有已保存项目时先用跨平台命令，找不到 CLI 时再尝试 Linux 登录 shell。
     let direct = windows.unwrap_or(true);
-    let conn = match handshake(ssh_command(hostname, port, identity, direct)?).await {
-        Err(_) if windows.is_none() => {
-            handshake(ssh_command(hostname, port, identity, false)?).await?
-        }
+    let conn = match handshake(proxy(direct)?).await {
+        Err(_) if windows.is_none() => handshake(proxy(false)?).await?,
         result => result?,
     };
     if !matches!(conn.platform.as_str(), "windows" | "linux")
@@ -176,9 +222,9 @@ pub(super) async fn connect(
 }
 
 async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
-    let mut ssh = cmd.spawn().map_err(|_| offline())?;
-    let stdout = ssh.stdout.take().ok_or_else(offline)?;
-    let stdin = ssh.stdin.take().ok_or_else(offline)?;
+    let mut process = cmd.spawn().map_err(|_| offline())?;
+    let stdout = process.stdout.take().ok_or_else(offline)?;
+    let stdin = process.stdin.take().ok_or_else(offline)?;
     let config = WebSocketConfig::default()
         .max_frame_size(Some(LIMIT))
         .max_message_size(Some(LIMIT));
@@ -212,7 +258,7 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
         home,
         codex_home: hello["codexHome"].as_str().map(str::to_owned),
         next_id: 2,
-        _ssh: ssh,
+        _process: process,
     })
 }
 
@@ -289,7 +335,7 @@ impl Connection {
             self.socket,
             id,
             Some(user),
-            Some((scope, self._ssh)),
+            Some((scope, self._process)),
         )
     }
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
@@ -336,7 +382,7 @@ mod tests {
             assert!(!allowed(method));
         }
         let identity = Path::new(r"C:\fixture user\key");
-        let command = ssh_command("fixture@host", 2222, identity, false).unwrap();
+        let command = ssh_command("fixture@host", 2222, identity, false, PROXY).unwrap();
         let cmd = command.as_std();
         assert_eq!(
             Path::new(cmd.get_program()),

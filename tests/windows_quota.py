@@ -1,6 +1,6 @@
 """Windows 11 离线配额契约。仅使用新建的临时 CLI 目录和本地套接字。"""
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -72,6 +72,11 @@ def run(binary, provider):
                      "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}}
             rollout.write_text(json.dumps(event) + "\n", encoding="utf-8")
             subprocess.run(command, env=dict(env, JMUX_TEST_ROLLOUT="1"), cwd=folder,
+                           check=True, timeout=30)
+            # 旧记录不能阻断实时查询。未登录时仍可显示上次采集时间和查询失败原因。
+            event["timestamp"] = (now - timedelta(minutes=16)).isoformat(timespec="milliseconds")
+            rollout.write_text(json.dumps(event) + "\n", encoding="utf-8")
+            subprocess.run(command, env=dict(env, JMUX_TEST_ROLLOUT="stale"), cwd=folder,
                            check=True, timeout=30)
         finally:
             server.terminate()

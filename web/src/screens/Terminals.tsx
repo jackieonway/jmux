@@ -118,7 +118,7 @@ export function Terminals({
                 : t("已连接", "Connected")}
           </div>
         </div>
-        <button className="primary" disabled={!owned || (!hasTerminal(server,"codex") && (codexOnly || (!canStartTask(server) && !hasTerminal(server,"claude"))))} onClick={() => go(codexOnly ? "new/codex-terminal" : "new")}>
+        <button className="primary" disabled={!owned || (!hasTerminal(server,"codex") && (codexOnly || (!canStartTask(server) && !hasTerminal(server,"claude") && !server.capabilities.remoteCodex)))} onClick={() => go(codexOnly ? "new/codex-terminal" : "new")}>
           <Icon name="plus" size={16} />
           {t("新建", "New")}
         </button>

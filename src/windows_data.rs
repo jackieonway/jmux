@@ -235,32 +235,59 @@ pub fn verify_env() -> io::Result<()> {
 }
 
 /// 只清理卸载向导显示并确认的默认目录，不跟随服务实例的自定义路径。
-pub fn purge_default(confirmed: &str) -> io::Result<()> {
+pub fn purge_default(confirmed: &str) -> Result<(), String> {
     for key in ["JMUX_DATA_DIR", "JMUX_ENV_FILE", "DATABASE_PATH"] {
         std::env::remove_var(key);
     }
-    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?;
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("无法确定当前用户的本地数据目录。")?;
     let parent = Path::new(&local).join("JMux");
     let root = parent.join("data");
     if !root.is_absolute() || root != Path::new(confirmed) {
-        return Err(denied());
+        return Err("指定路径与当前用户的默认数据目录不一致。".into());
     }
-    if !root.try_exists()? {
+    let inspect = |e: io::Error| format!("无法检查默认数据目录。{e}");
+    if !root.try_exists().map_err(inspect)? {
         return Ok(());
     }
-    if fs::symlink_metadata(&parent)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(denied());
+    if fs::symlink_metadata(&parent)
+        .map_err(inspect)?
+        .file_attributes()
+        & FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
+        return Err("JMux 目录是链接或重解析点，已停止清理。".into());
     }
-    prepare(false)?;
-    if root.join("claude-quota-owner.json").try_exists()? {
+    prepare(false).map_err(|e| format!("数据目录、jmux.env 或 jmux.db 安全检查失败。{e}"))?;
+    if root
+        .join("claude-quota-owner.json")
+        .try_exists()
+        .map_err(inspect)?
+    {
         if let Err(e) = crate::windows_quota::change(false) {
             if e.code.as_deref() != Some("CLAUDE_STATUSLINE_CHANGED") {
-                return Err(io::Error::other(e.message));
+                return Err(format!("无法移除 JMux 的 Claude 状态栏配置。{}", e.message));
             }
         }
     }
-    crate::windows_tray::remove_tunnel_secret()?;
-    fs::remove_dir_all(&root)?;
+    crate::windows_tray::remove_tunnel_secret()
+        .map_err(|e| format!("无法读取 jmux.env 或清理本实例的 FRP 凭据。{e}"))?;
+
+    // WebView 子进程退出后可能短暂持有缓存句柄。只重试目录删除，不重复修改外部配置。
+    for attempt in 0..=8 {
+        match fs::remove_dir_all(&root) {
+            Ok(()) => break,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !root.try_exists().map_err(inspect)? =>
+            {
+                break
+            }
+            Err(e) if attempt < 8 && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => return Err(format!("删除数据文件失败。{e}")),
+        }
+    }
     let _ = fs::remove_dir(parent);
     Ok(())
 }

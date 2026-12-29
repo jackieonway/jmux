@@ -44,9 +44,23 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(w)
 }
 
-fn environment(agent: Option<&str>) -> Vec<u16> {
+fn environment(agent: Option<&str>, remote: bool) -> Vec<u16> {
     let mut vars = env::vars_os()
-        .filter(|(key, _)| !private(key) && !key.eq_ignore_ascii_case("TERM"))
+        .filter(|(key, _)| {
+            if remote {
+                return [
+                    "SystemRoot",
+                    "WINDIR",
+                    "USERPROFILE",
+                    "HOMEDRIVE",
+                    "HOMEPATH",
+                    "PROGRAMDATA",
+                ]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name));
+            }
+            !private(key) && !key.eq_ignore_ascii_case("TERM")
+        })
         .collect::<Vec<_>>();
     vars.push(("TERM".into(), "xterm-256color".into()));
     if let Some(bootstrap) = agent {
@@ -96,7 +110,7 @@ pub fn spawn_agent(bootstrap: &str) -> io::Result<OwnedHandle> {
     };
     let exe = wide(program.exe.as_os_str())?;
     let mut line = program.command_line(&args)?;
-    let block = environment(Some(bootstrap));
+    let block = environment(Some(bootstrap), false);
     let mut pi = PROCESS_INFORMATION::default();
     let info = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -213,7 +227,13 @@ pub fn spawn(
     let mut line = program.command_line(args)?;
     let exe = wide(program.exe.as_os_str())?;
     let dir = wide(cwd.as_os_str())?;
-    let env = environment(None);
+    let env = environment(
+        None,
+        matches!(
+            program.exe.file_name().and_then(OsStr::to_str),
+            Some("ssh.exe" | "wsl.exe")
+        ),
+    );
     let job = new_job()?;
     let (reader, input) = pipe()?;
     let (mut out, writer) = pipe()?;

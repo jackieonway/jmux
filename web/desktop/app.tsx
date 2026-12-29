@@ -63,7 +63,7 @@ const permissions = [
   ["审批与提问", "允许响应当前任务中的审批或提问。", "JMUX_APPROVAL"],
   ["文件上传", "允许向已授权的会话上传附件。", "JMUX_UPLOAD"],
   ["全局只读", "开启后优先于所有写入权限。", "JMUX_READ_ONLY"],
-  ["自动打开共享桌面", "登录自启时也打开 Codex 共享桌面。", "JMUX_CODEX_DESKTOP"],
+  ["自动打开共享桌面", "启动 JMux 时打开 Codex 共享桌面，登录自启时也生效。", "JMUX_CODEX_DESKTOP"],
 ] as const;
 type Popup = {
   title: string;
@@ -73,7 +73,7 @@ type Popup = {
 };
 const exitPopup = (): Popup => ({
   title: "退出 JMux",
-  body: "手机连接将断开。请先保存工作，结束的专用终端无法恢复。",
+  body: "手机连接将断开，并请求退出由 JMux 打开的 Codex 共享桌面。请先保存工作，结束的专用终端无法恢复。",
   request: { op: "exit" },
 });
 function needsReview(request?: Request) {

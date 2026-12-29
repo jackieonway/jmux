@@ -102,6 +102,7 @@ fn task_route(path: &str) -> bool {
         "/api/jmux/codex-tasks"
             | "/api/jmux/codex-remote"
             | "/api/jmux/codex-remote/{workspace}/directories"
+            | "/api/jmux/codex-remote/{workspace}/claude"
             | "/api/jmux/codex-remote/{workspace}/models"
             | "/api/jmux/codex-remote/{workspace}/initial/{kind}"
             | "/api/jmux/codex-remote/{workspace}/start"

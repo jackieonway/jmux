@@ -1,0 +1,215 @@
+//! 只为已授权的会话补充桌面显示信息。路径、线程标识和控制权限仍来自原会话。
+use super::{catalog, digest, json, Value};
+use crate::codex::CodexTasks;
+use std::collections::HashMap;
+
+pub(in crate::codex) struct Index {
+    projects: HashMap<String, Value>,
+    assignments: HashMap<String, String>,
+    roots: Vec<(String, String)>,
+}
+
+fn normalize(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if path.as_bytes().get(1) == Some(&b':') {
+        let mut path = path.replace('\\', "/");
+        path[..1].make_ascii_uppercase();
+        path
+    } else {
+        path.to_owned()
+    }
+}
+
+impl Index {
+    pub(in crate::codex) async fn load(client: &CodexTasks, host: Option<&str>) -> Option<Self> {
+        let home = client.socket_path.parent()?.parent()?.to_owned();
+        let host = host.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let settings = catalog::settings(&home, true)?;
+            Some(Self::new(&settings, host.as_deref()))
+        })
+        .await
+        .ok()?
+    }
+
+    fn new(data: &Value, host: Option<&str>) -> Self {
+        let mut index = Self {
+            projects: HashMap::new(),
+            assignments: HashMap::new(),
+            roots: Vec::new(),
+        };
+        let order: HashMap<_, _> = data["project-order"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, id)| Some((id.as_str()?, i)))
+            .collect();
+        let mut add = |p: &Value, name: &Value, roots: &[Value]| {
+            let Some(id) = p["id"].as_str().filter(|s| !s.is_empty()) else {
+                return;
+            };
+            let Some(name) = name
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            else {
+                return;
+            };
+            let key = digest(json!([host, id]));
+            index.projects.insert(
+                id.into(),
+                json!({"id":key,"name":name,"order":order.get(id)}),
+            );
+            for root in roots.iter().filter_map(Value::as_str) {
+                if root.starts_with('/')
+                    || root.as_bytes().get(1) == Some(&b':')
+                    || root.starts_with(r"\\?\")
+                {
+                    index
+                        .roots
+                        .push((normalize(root).trim_end_matches('/').into(), id.into()));
+                }
+            }
+        };
+        if let Some(host) = host {
+            for p in data["remote-projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["hostId"] == host)
+            {
+                add(p, &p["label"], std::slice::from_ref(&p["remotePath"]));
+            }
+        } else if let Some(projects) = data["local-projects"].as_object() {
+            for p in projects.values() {
+                if let Some(roots) = p["rootPaths"].as_array() {
+                    add(p, &p["name"], roots);
+                }
+            }
+        }
+        index
+            .roots
+            .sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        if let Some(assignments) = data["thread-project-assignments"].as_object() {
+            for (thread, a) in assignments {
+                let Some(id) = a["projectId"].as_str() else {
+                    continue;
+                };
+                let member = &data["thread-project-membership-host-ids"][thread];
+                let same_host = match host {
+                    Some(h) => a["projectKind"] == "remote" && a["hostId"] == h,
+                    None => a["projectKind"] == "local",
+                };
+                if same_host
+                    && (member.is_null() || member == host.unwrap_or("local"))
+                    && index.projects.contains_key(id)
+                {
+                    index.assignments.insert(thread.clone(), id.into());
+                }
+            }
+        }
+        index
+    }
+
+    // 仅给已获新建权限的目标主机返回快捷入口。点击后仍走目录身份校验。
+    pub(super) fn shortcuts(&self) -> Vec<Value> {
+        let mut rows: Vec<_> = self
+            .roots
+            .iter()
+            .filter_map(|(root, id)| {
+                let path = if root.is_empty() { "/" } else { root.as_str() };
+                if !path.starts_with('/') || !super::folders::valid_path(path) {
+                    return None;
+                }
+                let project = self.projects.get(id)?;
+                Some((
+                    project["order"].as_u64().unwrap_or(u64::MAX),
+                    json!({"path":path,"label":project["name"]}),
+                ))
+            })
+            .collect();
+        rows.sort_by_key(|(order, _)| *order);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    pub(super) fn find(&self, thread: &str, cwd: &str) -> Option<&Value> {
+        let id = self.assignments.get(thread).or_else(|| {
+            let path = normalize(cwd);
+            self.roots
+                .iter()
+                .find(|(root, _)| {
+                    path.strip_prefix(root)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+                })
+                .map(|(_, id)| id)
+        })?;
+        self.projects.get(id)
+    }
+}
+
+pub(in crate::codex) async fn local(client: &CodexTasks, rows: &mut [Value]) {
+    if rows.is_empty() {
+        return;
+    }
+    let Some(index) = Index::load(client, None).await else {
+        return;
+    };
+    for row in rows {
+        if let (Some(id), Some(cwd)) = (row["id"].as_str(), row["cwd"].as_str()) {
+            if let Some(project) = index.find(id, cwd) {
+                row["desktopProject"] = project.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_project_labels() {
+        let data = json!({
+            "local-projects":{"l":{"id":"l","name":"本地项目","rootPaths":[r"D:\work\app","C:/other"]}},
+            "remote-projects":[
+                {"id":"a","hostId":"one","remotePath":"/work/app","label":"远程项目"},
+                {"id":"b","hostId":"one","remotePath":"/work/app/sub","label":"子项目"},
+                {"id":"c","hostId":"two","remotePath":"/work/app","label":"另一台主机"}
+            ],
+            "project-order":["b","l","a"],
+            "thread-project-assignments":{
+                "assigned":{"projectId":"a","projectKind":"remote","hostId":"one"},
+                "wrong":{"projectId":"a","projectKind":"remote","hostId":"one"},
+                "local":{"projectId":"l","projectKind":"local"}
+            },
+            "thread-project-membership-host-ids":{"assigned":"one","wrong":"two","local":"local"}
+        });
+        let local = Index::new(&data, None);
+        let project = local.find("other", "d:/work/app/src").unwrap();
+        assert_eq!(project["name"], "本地项目");
+        assert_eq!(project["order"], 1);
+        assert_eq!(local.find("local", "D:/worktree"), Some(project));
+        assert_eq!(local.find("other", "C:/other"), Some(project));
+        let one = Index::new(&data, Some("one"));
+        assert_eq!(
+            one.shortcuts(),
+            vec![
+                json!({"path":"/work/app/sub","label":"子项目"}),
+                json!({"path":"/work/app","label":"远程项目"})
+            ]
+        );
+        assert_eq!(
+            one.find("assigned", "/work/app/sub").unwrap()["name"],
+            "远程项目"
+        );
+        assert_eq!(one.find("other", "/work/app/sub/src").unwrap()["order"], 0);
+        assert!(one.find("wrong", "/work/app2").is_none());
+        let two = Index::new(&data, Some("two"));
+        assert_eq!(
+            two.find("assigned", "/work/app").unwrap()["name"],
+            "另一台主机"
+        );
+        assert!(two.find("assigned", "/worktree").is_none());
+    }
+}

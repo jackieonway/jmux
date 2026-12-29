@@ -387,6 +387,7 @@ impl Worker {
         }
         let (input, rx) = mpsc::sync_channel(32);
         let terminal = Arc::new(Terminal {
+            remote_permission: None,
             pid: link.pid,
             remote: Some(remote.clone()),
             codex: reg.binding,

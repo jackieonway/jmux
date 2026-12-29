@@ -240,6 +240,13 @@ pub(crate) async fn directories(
 ) -> Response {
     serve_new(state, headers, ws, Action::Browse(uri)).await
 }
+pub(crate) async fn claude_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+) -> Response {
+    serve_new(state, headers, ws, Action::Claude).await
+}
 pub(crate) async fn models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -292,6 +299,7 @@ pub(crate) async fn start(
 enum Action {
     Browse(Uri),
     Models,
+    Claude,
     Initial(String, Value),
     Start(Value),
 }
@@ -345,11 +353,32 @@ async fn serve_new(
                             }
                         }
                     }
-                    json!({"data":{"rootId":project.id,"drives":drives,
-                        "platform":client.platform,"home":initial_directory(&client, project)}})
+                    let mut data = json!({"rootId":project.id,"drives":drives,
+                        "platform":client.platform,"home":initial_directory(&client, project)});
+                    if matches!(project.host, Some(catalog::Host::Wsl { .. })) {
+                        if let Some(index) =
+                            labels::Index::load(&state.codex, project.desktop_host.as_deref()).await
+                        {
+                            data["projects"] = json!(index.shortcuts());
+                        }
+                    }
+                    json!({"data":data})
                 } else {
                     browse(project, &mut client, &uri, drives).await?
                 }
+            }
+            Action::Claude => {
+                if !Capability::Terminal.enabled() {
+                    return Err(denied());
+                }
+                let windows = if project.cwd.is_empty() {
+                    project.connect().await?.platform == "windows"
+                } else {
+                    project.windows()
+                };
+                let installed =
+                    claude::installed(project.host.as_ref().ok_or_else(denied)?, windows).await?;
+                json!({"available":installed})
             }
             Action::Models => model_list(&mut project.connect().await?).await?,
             Action::Initial(kind, body) => {
@@ -457,6 +486,73 @@ async fn launch_task(
     let mut client = project.connect().await?;
     let model = body["model"].as_str().unwrap_or("");
     let effort = body["effort"].as_str().unwrap_or("");
+    let verify = || {
+        let id = session.user.id;
+        if !Capability::Task.enabled()
+            || session.expires_at_seconds <= crate::util::now_ms() / 1000
+            || state
+                .db
+                .session_version(id, session.credential_id.as_deref())
+                != Some(session.version)
+        {
+            return Err(stale());
+        }
+        Ok(())
+    };
+    match body.get("cli").map(Value::as_str) {
+        None | Some(Some("codex")) => {}
+        Some(Some("claude")) => {
+            if !Capability::Terminal.enabled()
+                || !skill_ids.is_empty()
+                || !model.is_empty()
+                || !effort.is_empty()
+            {
+                return Err(denied());
+            }
+            let host = project.host.as_ref().ok_or_else(denied)?;
+            if !claude::installed(host, client.platform == "windows").await? {
+                return Err(AppError::new(
+                    503,
+                    "CLI_NOT_FOUND",
+                    "远程主机未找到 Claude。",
+                ));
+            }
+            if body["directoryId"] != identity(&mut client, project, cwd).await? {
+                return Err(changed());
+            }
+            let _pin = host.pin()?;
+            let spec = crate::windows_sessions::Launch {
+                user: session.user.id,
+                name: name.into(),
+                cli: "claude".into(),
+                cwd: cwd.into(),
+                permission: permission.into(),
+                root: Default::default(),
+                directory_id: String::new(),
+                prompt: String::new(),
+                model: String::new(),
+                effort: String::new(),
+            };
+            let scope = control::Scope::for_folder(&state.codex, project, cwd)?;
+            let info = state.terminals.launch_remote(
+                spec,
+                project.id.clone(),
+                Arc::new(move || scope.verify().is_ok()),
+                |id| {
+                    let argv =
+                        crate::provider_cli::arguments("claude", id, permission, "", "", prompt)
+                            .map_err(|_| bad())?;
+                    let cmd = claude::terminal(host, cwd, &argv)?;
+                    verify()?;
+                    Ok(cmd)
+                },
+            )?;
+            return Ok(
+                json!({"data":{"id":info["id"],"kind":"terminal","workspaceId":project.id}}),
+            );
+        }
+        _ => return Err(bad()),
+    }
     if !model.is_empty() || !effort.is_empty() {
         let models = model_list(&mut client).await?;
         if !models["models"].as_array().unwrap().iter().any(|m| {
@@ -486,17 +582,7 @@ async fn launch_task(
     let reply = client
         .create(params, || {
             scope.verify()?;
-            let id = session.user.id;
-            if !Capability::Task.enabled()
-                || session.expires_at_seconds <= crate::util::now_ms() / 1000
-                || state
-                    .db
-                    .session_version(id, session.credential_id.as_deref())
-                    != Some(session.version)
-            {
-                return Err(stale());
-            }
-            Ok(())
+            verify()
         })
         .await?;
     let thread = &reply["thread"];

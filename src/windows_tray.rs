@@ -194,6 +194,7 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
         _running: windows_data::running_marker()?,
     };
     if tray {
+        crate::codex::desktop::lifetime::restore();
         let silent = args.iter().any(|v| v == "--autostart");
         HOST.set(Host {
             silent,
@@ -261,11 +262,14 @@ pub async fn unavailable(message: String) {
     *host().status.lock().unwrap() = message;
     notify(REFRESH);
     notify(SETUP);
-    host().stop.notified().await;
+    wait_for_exit().await;
 }
 pub async fn wait_for_exit() -> bool {
     if let Some(ui) = HOST.get() {
         ui.stop.notified().await;
+        if !settings::restarting() {
+            let _ = tokio::task::spawn_blocking(crate::codex::desktop::lifetime::close).await;
+        }
         let tunnel = ui.tunnel.lock().unwrap().take();
         if let Some(task) = tunnel {
             task.abort();

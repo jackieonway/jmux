@@ -300,6 +300,7 @@ try {
   await see("手机访问正常");
   await click("偏好设置");
   await click("退出 JMux");
+  await page.getByRole("dialog").getByText(/请求退出由 JMux 打开的 Codex 共享桌面/).waitFor();
   await see("codex · WinCheck · 1234");
   await see("claude · Studio · 5678");
   await snap("exit-review");

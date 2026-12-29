@@ -178,7 +178,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
   type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
   const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
-    key, rows, name: names[index] || t("未分组", "Ungrouped"),
+    key, rows, name: rows[0].desktopProject?.name || names[index] || t("未分组", "Ungrouped"),
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
@@ -193,10 +193,14 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       const labels = projectLabels([...byPath.values()].map(project => project[0].projectPath || workspace.label));
       let index = 0;
       for (const [path, project] of byPath) {
-        groups.push({key:JSON.stringify([workspace.id, path]), name:labels[index++], rows:project, workspace});
+        groups.push({key:JSON.stringify([workspace.id, path]), name:project[0].desktopProject?.name || labels[index], rows:project, workspace});
+        index++;
       }
     }
   }
+  // 本地和远程共用桌面侧边栏顺序。未保存的项目保留原有相对顺序。
+  const order = (group: Group) => group.rows[0].desktopProject?.order ?? Number.MAX_SAFE_INTEGER;
+  groups.sort((a, b) => order(a) - order(b));
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
   const first = useRef<HTMLButtonElement | null>(null);
   const located = useRef(false);

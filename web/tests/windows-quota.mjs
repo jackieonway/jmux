@@ -37,7 +37,7 @@ await run(
     await page.getByText(/Codex · 实时查询 · .*09:00:00/).waitFor();
     for (const id of ["codex", "claude"]) {
       assert.match(await page.locator("#" + id + "0").innerText(), /10:00:00/);
-      assert.match(await page.locator("#" + id + "1").innerText(), /过期/);
+      assert.match(await page.locator("#" + id + "1").innerText(), /等待新周期数据/);
       assert.doesNotMatch(await page.locator("#" + id + "1").innerText(), /%|距重置|已用尽/);
     }
     await page.setViewportSize({ width: 320, height: 640 });
@@ -56,7 +56,7 @@ await run(
     assert.match(await page.locator("#codex1").innerText(), /已用 57\.0%[\s\S]*剩余 43\.0%/);
     assert.match(await page.locator("#codex1").innerText(), /重置时间 · .*27.*10:00:00/);
     codexSample = {
-      state: "ok", source: "rollout", capturedAt: now - 901000,
+      state: "ok", source: "rollout", capturedAt: now - 901000, reason: "offline",
       windows: [
         { id: "primary", usedPercent: 100, resetsAt: now + 300000 },
         { id: "secondary", usedPercent: 99, expired: true, resetsAt: now + 600000 },
@@ -64,9 +64,13 @@ await run(
     };
     await btn("刷新").click();
     await page.getByText(/Codex · 本地记录 · .*08:44:59/).waitFor();
-    assert.match(await page.locator("#codex0").innerText(), /已过期/);
-    assert.doesNotMatch(await page.locator("#codex0").innerText(), /%|距重置|已用尽/);
+    assert.match(await page.locator("#codex0").innerText(), /等待更新[\s\S]*上次已用 100\.0%/);
+    assert.match(await page.locator(".metrics").innerText(), /控制服务离线/);
+    assert.doesNotMatch(await page.locator("#codex0").innerText(), /剩余|距重置|已用尽/);
+    assert.equal(await page.locator("#codex0 progress").count(), 0);
+    assert.doesNotMatch(await page.locator("#codex1").innerText(), /%|已用尽/);
     assert.match(await page.locator(".metrics button[data-state=error]").innerText(), /Claude/);
+    delete codexSample.reason;
     codexSample.capturedAt = now;
     codexSample.windows[0] = { id: "primary", usedPercent: 38, exhausted: true };
     await btn("刷新").click();
@@ -78,7 +82,7 @@ await run(
     assert.match(limited, /重置时间 · 未知/);
     assert.doesNotMatch(limited, /已用尽|距重置/);
     assert.equal(await page.locator("#codex0 h2").innerText(), "Codex · 主窗口");
-    assert.match(await page.locator("#codex1").innerText(), /已过期/);
+    assert.match(await page.locator("#codex1").innerText(), /等待新周期数据/);
     assert(await page.locator(".metrics").evaluate(el => el.scrollWidth <= el.clientWidth));
     codexSample = undefined;
     for (const [state, label] of [

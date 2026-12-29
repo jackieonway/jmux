@@ -126,7 +126,9 @@ fn search_dirs(cli: &str) -> [Vec<PathBuf>; 3] {
         if let Some(dir) = env::var_os("APPDATA") {
             known.push(PathBuf::from(dir).join("npm"))
         }
-        known.push(home.join(".local/bin"));
+        if cli == "codex" {
+            known.push(home.join(".local/bin"));
+        }
     }
     #[cfg(not(windows))]
     if cli == "codex" {
@@ -139,7 +141,105 @@ fn search_dirs(cli: &str) -> [Vec<PathBuf>; 3] {
             codex_home.join("packages/standalone/current/bin"),
         ]);
     }
+    if cli == "claude" {
+        known.extend([
+            home.join(".local/bin"),
+            home.join(".claude/local"),
+            home.join(".bun/bin"),
+            home.join(".volta/bin"),
+            home.join(".local/share/pnpm"),
+            home.join(".npm-global/bin"),
+        ]);
+        #[cfg(windows)]
+        {
+            for key in ["NPM_CONFIG_PREFIX", "PNPM_HOME", "NVM_SYMLINK"] {
+                if let Some(dir) = env::var_os(key) {
+                    known.push(dir.into());
+                }
+            }
+            if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                known.extend([
+                    local.join("Microsoft/WinGet/Links"),
+                    local.join("Programs/Claude"),
+                    local.join("pnpm"),
+                ]);
+            }
+            known.push(home.join("scoop/shims"));
+            for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(dir) = env::var_os(key) {
+                    known.push(PathBuf::from(dir).join("nodejs"));
+                }
+            }
+        }
+        #[cfg(unix)]
+        known.extend([
+            home.join(".claude/local/node_modules/.bin"),
+            "/usr/local/bin".into(),
+            "/usr/bin".into(),
+        ]);
+    }
     [paths("JMUX_CLI_PATH"), paths("PATH"), known]
+}
+
+// 只检查当前用户已知安装目录的直接子项。版本按数字排序，避免 2.1.9 覆盖 2.1.10。
+fn bundled_claude(home: &std::path::Path, roaming: Option<PathBuf>) -> Option<Program> {
+    let mut candidates = Vec::new();
+    let mut collect = |dir: PathBuf, prefix: &str, suffix: &str| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(version) = name.to_str().and_then(|s| s.strip_prefix(prefix)) else {
+                continue;
+            };
+            let version = version
+                .trim_end_matches(".exe")
+                .split('-')
+                .next()
+                .unwrap_or_default();
+            let Some(numbers) = version
+                .split('.')
+                .map(|n| n.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if numbers.len() != 3 {
+                continue;
+            }
+            let mut path = entry.path();
+            if !suffix.is_empty() {
+                path.push(suffix);
+            }
+            if config::executable(&path) {
+                candidates.push((numbers, path));
+            }
+        }
+    };
+    collect(home.join(".local/share/claude/versions"), "", "");
+    for editor in [
+        ".vscode",
+        ".vscode-insiders",
+        ".cursor",
+        ".cursor-server",
+        ".windsurf",
+        ".vscode-server",
+        ".vscode-server-insiders",
+    ] {
+        collect(
+            home.join(editor).join("extensions"),
+            "anthropic.claude-code-",
+            &format!("resources/native-binary/claude{}", env::consts::EXE_SUFFIX),
+        );
+    }
+    if let Some(roaming) = roaming {
+        collect(roaming.join("Claude/claude-code"), "", "claude.exe");
+    }
+    candidates
+        .into_iter()
+        .max()
+        .map(|(_, exe)| Program { exe, script: None })
 }
 
 #[cfg(windows)]
@@ -235,6 +335,12 @@ pub fn resolve(cli: &str) -> Option<Program> {
             .ok()?
             .join("resources/codex.exe");
         return exe.is_file().then_some(Program { exe, script: None });
+    }
+    if cli == "claude" && found.is_none() {
+        return bundled_claude(
+            &config::home_dir(),
+            env::var_os("APPDATA").map(PathBuf::from),
+        );
     }
     found
 }
@@ -370,6 +476,30 @@ mod tests {
         assert!(private("jmux_secret".as_ref()) && private("Jwt_Secret".as_ref()));
         assert!(!private("CODEX_HOME".as_ref()));
     }
+    #[test]
+    fn claude_editor_versions() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let extensions = root.join(".vscode/extensions");
+        for version in ["2.1.10", "2.1.9", "not-a-version"] {
+            let dir = extensions.join(format!(
+                "anthropic.claude-code-{version}-win32-x64/resources/native-binary"
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(format!("claude{}", env::consts::EXE_SUFFIX));
+            std::fs::write(&exe, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        assert!(bundled_claude(&root, None)
+            .unwrap()
+            .exe
+            .starts_with(extensions.join("anthropic.claude-code-2.1.10-win32-x64")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn missing_and_priority() {
         let root = env::temp_dir().join(Uuid::new_v4().to_string());

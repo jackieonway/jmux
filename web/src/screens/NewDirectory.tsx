@@ -23,6 +23,7 @@ export type Selection = {
   remote?: RemoteRoot;
 };
 type Page = {
+  projects?: {label:string; path:string}[];
   home: string;
   roots?: Root[];
   rootId?: string;
@@ -123,7 +124,7 @@ function Folders({ root, windows, t, back, choose, initialPath }: {
   const selectable = valid && !!current && (root?.remote ? data?.exact === true : data?.exact !== false);
   return <>
     {back && <button type="button" className="directory-back" onClick={back}>
-      <Icon name="back" size={16}/>{windows ? t("所有盘符", "All drives") : t("授权目录", "Authorized folders")}
+      <Icon name="back" size={16}/>{windows ? t("所有盘符", "All drives") : root?.remote?.account ? t("已保存的项目", "Saved projects") : t("授权目录", "Authorized folders")}
     </button>}
     <label className="workspace-path"><span className="sr-only">{t("目录路径", "Directory path")}</span>
       <input value={prefix === "~" ? home || "~" : prefix} onChange={e => move(e.target.value)} autoComplete="off" spellCheck={false} />
@@ -195,8 +196,17 @@ function RemoteAccount({ remote, t, choose }: { remote: RemoteRoot; t: Translate
     !Array.isArray(data.drives)) return <ErrorRow remote t={t} retry={() => refresh(n => n + 1)}/>;
   const windows = data.platform === "windows";
   const root: Root = {id: remote.id, path: data.home, remote: {...remote, platform: data.platform}};
+  if (!windows && !path && data.projects?.length) return <>
+    <h3>{t("已保存的项目", "Saved projects")}</h3>
+    <div className="workspace-results">
+      {data.projects.map(project => <button type="button" key={project.path} onClick={() => setPath(project.path)}>
+        <Icon name="folder" size={18}/><span>{project.label}</span><Icon name="next" size={16}/>
+      </button>)}
+    </div>
+    <button type="button" className="directory-back" onClick={() => setPath("~")}>{t("浏览其他目录","Browse other folders")}</button>
+  </>;
   if (!windows || path) return <Folders root={root} windows={windows} t={t} choose={choose}
-    initialPath={path || "~"} back={windows ? () => setPath("") : undefined}/>;
+    initialPath={path || "~"} back={windows || data.projects?.length ? () => setPath("") : undefined}/>;
   return <>
     <button type="button" className="directory-back" onClick={() => setPath("~")}>{t("主目录", "Home")}</button>
     <DrivePicker roots={data.drives.filter(letter => typeof letter === "string" && drive(letter)).map(letter => ({path:drive(letter)}))}

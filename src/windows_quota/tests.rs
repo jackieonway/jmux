@@ -401,6 +401,17 @@ async fn isolated_account_quota() {
         assert_eq!(value["windows"][1]["usedPercent"], 57.0);
         assert_eq!(value["windows"][1]["windowMinutes"], 10080.0);
         assert_eq!(value["windows"][1]["expired"], false);
+        if env::var("JMUX_TEST_ROLLOUT").as_deref() == Ok("stale") {
+            let reason = if env::var_os("JMUX_TEST_PROVIDER").is_some() {
+                "provider_no_account"
+            } else {
+                "login_required"
+            };
+            assert_eq!(value["reason"], reason);
+            assert!(value["capturedAt"].as_i64().unwrap() < now_ms() - 900_000);
+        } else {
+            assert!(value.get("reason").is_none());
+        }
         return;
     }
     let provider = env::var_os("JMUX_TEST_PROVIDER").is_some();

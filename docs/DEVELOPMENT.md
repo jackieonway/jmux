@@ -43,6 +43,8 @@ Windows 防火墙可能按程序路径拦截本机回环 TCP。若确认发生�
 
 `python -X utf8 tests/windows_tasks.py` 默认还会让官方 Windows CLI 先发起任务，分别在执行、等待提问和等待审批时通过 JMux 加入。只接受同一线程和轮次，验证错轮拒绝、追问、中断、回答回读、取消审批和重放拒绝。此时 JMux 的终端写入关闭。测试不操作日常桌面，不自动批准命令。
 
+在隔离的 Windows 用户目录、工作区和 `CODEX_HOME` 下设置 `JMUX_CODEX_DESKTOP=0`，分别验证没有端点时后台启动、已有普通服务和已有 daemon 时复用。用 `doctor` 核对仅安装编辑器扩展时的 Claude 版本。运行 `node web/tests/windows-project-labels.mjs` 验证桌面项目名称、子目录归组、跨主机隔离、排序及改名刷新。运行 `node web/tests/windows-remote-new.mjs` 验证本机缺失、远程可用和提供方切换。跨机验收需用已授权的 Linux 和 Windows SSH 测试主机，检查缺少 CLI、目录替换、创建、终端输入及权限撤销。
+
 自动启动专项运行 `python -X utf8 tests/windows_desktop.py --auto`，用独立配置和临时回环端口，仅执行原服务启动命令。测试进程标准流被重定向，显式设置 `JMUX_CODEX_DESKTOP=1`。具备独立桌面测试条件时再加 `--gui`。
 
 桌面共享专项在 Windows 原生运行 `cargo test --locked --bin jmux desktop_` 和 `python -X utf8 tests/windows_desktop.py`。前者核对启动协商、不可用端点和 JSONL 消息边界，后者隔离 PATH 和用户目录，验证桌面包内置服务、重复启动和非桌面管道拒绝。`--gui` 需要允许首次桌面设置的独立 Windows 测试账号及英文可交互桌面，使用系统可访问性控件在临时窗口提交合成请求。详见[桌面共享验证](validation/windows-desktop-share.md)。
@@ -53,7 +55,7 @@ Windows 项目列表在前台每 5 秒刷新。桌面端与 JMux 控制端可能
 
 Windows 从 goals_1.sqlite 读取最近 100 条目标状态，详情通过当前线程的 `thread/goal/get` 获取。已保存线程按原权限编辑，外部运行时只读。目标进行中可以没有正在执行的轮次。用 `python -X utf8 tests/windows_interactions.py` 和 `node web/tests/windows-live-status.mjs` 检查目标与任务的独立状态和操作回读。
 
-Windows 先读取与控制端相同的 `CODEX_HOME/sessions`，按事件时间选取最新的 `token_count.rate_limits`。没有可用窗口时才调用 `account/rateLimits/read` 读取 `rateLimits`，认证失败时只读诊断账号类型。全过程共用 3 秒。运行 `python -X utf8 tests/windows_quota.py` 及 `node web/tests/windows-quota.mjs`，详见[额度验证](validation/windows-quota.md)。
+Windows 先读取与控制端相同的 `CODEX_HOME/sessions`，按事件时间选取最新的 `token_count.rate_limits`。没有可用窗口、采样已超过 15 分钟、采样时间比主机快超过 1 分钟或任一窗口已到重置时间时，调用 `account/rateLimits/read` 读取 `rateLimits`，认证失败时只读诊断账号类型。全过程共用 3 秒。运行 `python -X utf8 tests/windows_quota.py` 及 `node web/tests/windows-quota.mjs`，详见[额度验证](validation/windows-quota.md)。
 
 文件读取回归使用 `cargo test --locked --bin jmux -- workspace::windows windows_image_scope windows_contract`。在 Windows 原生控制台单独执行 `cargo test --locked --bin jmux claude_binding_contract`，再运行 `python -X utf8 tests/windows_tasks.py`。该夹具把测试工作区与 CLI 私有目录分开。浏览器用例见 `web/tests/windows-files.mjs` 和 `web/tests/document-preview.mjs`。
 
@@ -73,7 +75,7 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 在 Codex 的未归档列表直接展开项目。本地使用普通文件夹，远程使用带地球角标的文件夹，名称右侧显示桌面的主机显示名。显示名缺失、重复或不合适时使用主机代号。同名项目分别按本地路径或远程工作区标识分组。未归档和已归档分别统计。只显示筛选后仍有会话的项目，空目录仍可用于新建和文件选择。搜索和状态统计覆盖本地及已读取的远程会话，项目折叠时也显示计数和运行标记，失联或读取失败时在列表外提示。详见[验证记录](validation/windows-remote-workspaces.md#r10-空项目和远程归档)。
 
-未归档列表在前台每 12 秒按主机汇总已授权会话，最多同时访问两台主机。旧服务按项目读取。使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。仅支持桌面保存的 Codex 管理型 SSH 连接、显式用户名与身份文件。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。当前标签下的会话列表自动读取全部可用分页，已归档与未归档分别加载。桌面托管主机先展示首批，随后按游标补齐。同一主机内按线程标识去重，首批标识和游标未变时复用已读取的旧页，手动刷新会重新获取。显式授权的旧版项目按主机在一次查询中读取所有页，沿用连接超时和目录授权。远程会话及归档先取最近 20 条记录，旧格式先取最近 3 轮。点击「更早消息」才向前读取一页，工具调用也计入条数。可写视图的轮次、状态和内容版本未变化时，刷新不重复传输正文。
+未归档列表在前台每 12 秒按主机汇总已授权会话，最多同时访问两台主机。旧服务按项目读取。使用 Windows 系统 OpenSSH，通过已信任主机上的 `codex app-server proxy` 访问运行中的服务。SSH 仅支持桌面保存的 Codex 管理型连接、显式用户名与身份文件。WSL 通过系统 `wsl.exe --distribution-id` 接入桌面已保存的发行版。运行 `cargo test --locked --bin jmux wsl_saved_projects` 和 `node web/tests/windows-remote-new.mjs` 验证发行版隔离、同名重装及已保存项目选择。实机另核对默认用户、Linux CLI、跨页列表和 Claude 检测。缺少主机配置、信任或正在运行的服务时，请先用桌面端核实。JMux 不会代为建立信任、安装或启动远端服务。当前标签下的会话列表自动读取全部可用分页，已归档与未归档分别加载。桌面托管主机先展示首批，随后按游标补齐。同一主机内按线程标识去重，首批标识和游标未变时复用已读取的旧页，手动刷新会重新获取。显式授权的旧版项目按主机在一次查询中读取所有页，沿用连接超时和目录授权。远程会话及归档先取最近 20 条记录，旧格式先取最近 3 轮。点击「更早消息」才向前读取一页，工具调用也计入条数。可写视图的轮次、状态和内容版本未变化时，刷新不重复传输正文。
 
 远程会话的图片预览工具可以显示当前线程专属的 Codex 图片。服务端根据已验证的 imageView 条目和连接提供的 Codex 目录定位 visualizations/年/月/日/线程标识/图片。如果 imageView 指向当前工作目录之外的普通文件，只有同一远程主机上已授权浏览和控制的工作区根覆盖该文件时才读取。例如 WSL 的已授权根可以覆盖挂载盘上的临时截图。读取前后复核授权，不接受浏览器传入的文件路径。普通文件浏览、下载及 Markdown 引用不能借此访问私有目录。原图已删除、属于其他线程或超过 10 MiB 时仍可能显示「图片不可用」。
 
@@ -144,11 +146,15 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate P -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-P-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 P 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
+先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate S -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-S-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 S 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
 
 O 版起使用原生 x64 安装向导，避免 32 位进程访问系统目录时重定向到缺少 conhost.exe 的目录。安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
 
-P 版使用 Windows 自带的 .NET Framework 4.x 编译器构建卸载入口。安装目录中的 `uninstall.exe` 会核对当前用户的安装记录和同目录的 Inno 卸载文件，再打开与 Windows「已安装的应用」相同的向导。普通静默卸载保留数据。交互向导使用 `/SILENT /NORESTART /JMUXUI=1` 替代 Inno 的通用确认和完成弹窗。换目录升级额外传入 `/JMUXKEEPDATA=1`，禁止删除数据。
+P 版起使用 Windows 自带的 .NET Framework 4.x 编译器构建卸载入口。安装目录中的 `uninstall.exe` 会核对当前用户的安装记录和同目录的 Inno 卸载文件，再打开与 Windows「已安装的应用」相同的向导。普通静默卸载保留数据。交互向导使用 `/SILENT /NORESTART /JMUXUI=1` 替代 Inno 的通用确认和完成弹窗。换目录升级额外传入 `/JMUXKEEPDATA=1`，禁止删除数据。
+
+Q 版在卸载器检查互斥量前以及删除程序前检查占用。交互卸载通过已登记摘要的卸载入口查询同用户、同会话、指定程序路径的进程。托盘请求复用菜单退出命令，Codex 共享连接还需核对父进程、启动时间和官方 MSIX 安装路径。确认后才请求正常关闭，随后再次检查占用。静默卸载遇到占用直接中止。验证时覆盖用户取消、关闭被拒、仅后台运行、同名但不同路径的程序、旧镜像仍在使用，以及数据文件短暂和持续锁定。清理程序只向卸载向导返回失败步骤和错误信息，不输出配置内容。
+
+R 版运行 `python -X utf8 tests/windows_desktop.py --tray-exit`，使用独立用户目录、CODEX_HOME 和 Electron 配置验证托盘启动。省略 `JMUX_CODEX_DESKTOP` 应默认打开共享桌面，显式设为 `0` 时不打开。验证收起、取消退出、配置重启、确认退出和普通窗口共存。仅允许向本次测试启动的进程发出退出请求。
 
 本次安装包需分别在 Windows 10 和 11 的隔离环境验证。验证两个卸载入口、取消卸载、默认保留、主动清空、静默保留和换目录升级，检查外部自定义路径和目录链接的目标未被删除。检查自选目录、原地升级、换目录时确认或取消旧版卸载，跳过、同意、拒绝及取消防火墙授权均可保留程序。静默安装不弹窗，升级清理旧版防火墙快捷方式。按[同机与跨机配置](DEPLOYMENT.md#windows-防火墙与-frp)验证回环访问、受信代理访问、其他来源被拒和改回同机后撤销局域网规则。卸载前后核对规则的程序路径、地址、端口和归属，同时保留其他应用的规则。
 

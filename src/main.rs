@@ -70,8 +70,14 @@ fn main() {
     if args.first().is_some_and(|s| s == "--purge-default-data") {
         // 卸载向导已确认删除，启动前不加载服务环境或打开数据库。
         match args.as_slice() {
-            [_, yes, path] if yes == "--yes" && windows_data::purge_default(path).is_ok() => return,
-            _ => std::process::exit(1),
+            [_, yes, path] if yes == "--yes" => {
+                if let Err(reason) = windows_data::purge_default(path) {
+                    eprintln!("{reason}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            _ => std::process::exit(2),
         }
     }
     #[cfg(windows)]
@@ -438,6 +444,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/codex-remote/{workspace}/directories",
             get(codex::remote::directories),
+        )
+        .route(
+            "/codex-remote/{workspace}/claude",
+            get(codex::remote::claude_status),
         )
         .route(
             "/codex-remote/{workspace}/models",

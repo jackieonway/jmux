@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { read } from "../transport/read";
 import { status, type Row } from "./filter";
+export type DesktopProject = { id: string; name: string; order?: number | null };
 export type Task = Row & {
+  desktopProject?: DesktopProject;
   cwd?: string;
   externalRunning?: boolean;
   goalStatus?: string;
@@ -135,7 +137,8 @@ export function mergeTasks(
         state = "notLoaded";
       const goalStatus = activity ? a?.goalStatus : undefined;
       const goalOnly = goalStatus === "active" && status(state) === "ready";
-      const projectId = projectKey(a?.projectId || b?.projectId || a?.cwd || b?.cwd || "");
+      const desktopProject = a?.desktopProject ?? b?.desktopProject;
+      const projectId = desktopProject ? "desktop:" + desktopProject.id : projectKey(a?.projectId || b?.projectId || a?.cwd || b?.cwd || "");
       return {
         ...row,
         externalRunning,
@@ -144,8 +147,9 @@ export function mergeTasks(
         status: goalOnly ? "active" : state,
         title: row.title || b?.title,
         projectId,
+        desktopProject,
         projectPath: row.cwd || b?.cwd,
-        alias: projectId,
+        alias: desktopProject?.name ?? projectId,
         stored: !a || externalRunning || row.status === "notLoaded",
         updatedAt: row.updatedAt ?? b?.updatedAt,
       };

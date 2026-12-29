@@ -8,8 +8,13 @@ using System.Windows.Forms;
 // 只启动当前用户在本目录登记的 Inno 卸载器，立即退出以便卸载器移除此入口。
 internal static class Uninstall
 {
-    private static int Main()
+    private static int Main(string[] arguments)
     {
+        if (arguments.Length == 2 && arguments[0] == "--resolve-lock")
+        {
+            try { return UninstallLock.Resolve(arguments[1]); }
+            catch (Exception) { return 1; }
+        }
         const string key = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMux.Windows.x64_is1";
         try
         {

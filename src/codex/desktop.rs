@@ -1,4 +1,5 @@
 //! 仅供 Windows 本机用户启动。网页和手机不能调用此入口。
+pub(crate) mod lifetime;
 use super::CodexTasks;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
@@ -82,12 +83,7 @@ fn program(path: PathBuf) -> std::process::Command {
 fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::{
         Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
-        System::{
-            Pipes::GetNamedPipeServerProcessId,
-            Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-        },
+        System::Pipes::GetNamedPipeServerProcessId,
     };
     let mut peer = 0;
     for pipe in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()] {
@@ -102,6 +98,13 @@ fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
         }
         peer = pid;
     }
+    official_process(peer, app)
+}
+
+fn official_process(peer: u32, app: &Path) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     // SAFETY: 查询权限，仅在非空时取得所有权，核验期间保持引用。
     let process = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, peer);
@@ -198,9 +201,17 @@ fn bridge_name(generation: [u32; 5]) -> Vec<u16> {
         .collect()
 }
 
-pub(super) fn mark_connected(generation: [u32; 5]) -> io::Result<OwnedHandle> {
+pub(super) fn mark_connected(
+    generation: [u32; 5],
+) -> io::Result<(OwnedHandle, Option<OwnedHandle>)> {
+    Ok((
+        create_marker(&bridge_name(generation))?,
+        lifetime::confirm(),
+    ))
+}
+
+fn create_marker(name: &[u16]) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = bridge_name(generation);
     crate::windows_data::with_user_acl(|acl| {
         // SAFETY: 仅持有具名对象的句柄，转发连接结束时自动释放。
         let handle = unsafe { CreateMutexW(acl, 0, name.as_ptr()) };
@@ -212,17 +223,17 @@ pub(super) fn mark_connected(generation: [u32; 5]) -> io::Result<OwnedHandle> {
 }
 
 pub(crate) fn connected(client: &CodexTasks) -> bool {
-    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     let Ok((_pins, generation)) = client.resume_endpoint() else {
         return false;
     };
+    has_marker(&bridge_name(generation))
+}
+
+fn has_marker(name: &[u16]) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     // SAFETY: 名称以 NUL 结尾，只查询存在性，非空句柄立即归还。
     unsafe {
-        let handle = OpenMutexW(
-            SYNCHRONIZATION_SYNCHRONIZE,
-            0,
-            bridge_name(generation).as_ptr(),
-        );
+        let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
         if handle.is_null() {
             return false;
         }
@@ -238,7 +249,7 @@ pub(crate) async fn launch_shared() -> Result<(), &'static str> {
     let generation = match preferred(&client).await {
         Some(current) => current,
         None => {
-            start_local(&app, &client)
+            start_local(&client)
                 .await
                 .map_err(|_| "共享服务未就绪，请检查 Codex 服务和 CLI 搜索路径。")?
                 .generation
@@ -289,6 +300,11 @@ pub(crate) async fn launch() -> io::Result<()> {
 
 async fn open(app: PathBuf, generation: Option<[u32; 5]>) -> io::Result<tokio::process::Child> {
     let mut cmd = program(app.join("ChatGPT.exe"));
+    let owner = (generation.is_some() && crate::windows_tray::automatic_projects())
+        .then(uuid::Uuid::new_v4);
+    if let Some(id) = owner {
+        cmd.env(lifetime::OWNER, id.to_string());
+    }
     if let Some(generation) = generation {
         cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
             .env(LINK, serde_json::to_string(&generation)?);
@@ -316,11 +332,14 @@ async fn open(app: PathBuf, generation: Option<[u32; 5]>) -> io::Result<tokio::p
             return Err(io::Error::other("启动进程异常退出。"));
         }
         eprintln!("桌面进程已退出或已有窗口。若要切换共享，请在保存工作并完全退出后重新打开。");
+    } else if let Some(id) = owner {
+        // 单实例转交后立即退出的启动器不能覆盖已接入的桌面。
+        lifetime::remember(id, &child);
     }
     Ok(child)
 }
 
-// 默认只在交互式启动中拉起图形窗口。无工作区、无人值守或显式关闭时保持原服务模式。
+// 安装版托盘默认开启共享，命令行仍区分交互和后台启动。
 fn enabled(setting: Option<&std::ffi::OsStr>, interactive: bool) -> bool {
     match setting {
         None => interactive,
@@ -361,16 +380,19 @@ impl OwnedServer {
     }
 }
 
-async fn start_local(app: &Path, client: &CodexTasks) -> io::Result<OwnedServer> {
+async fn start_local(client: &CodexTasks) -> io::Result<OwnedServer> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     // 已有或无法检查的端点一律禁止替换。上游自己持有启动锁。
     if client.socket_path.try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let mut cmd = program(app.join("resources/codex.exe"));
+    let cli = crate::provider_cli::codex_control()
+        .await
+        .ok_or_else(unavailable)?;
+    let mut cmd = program(cli.exe.clone());
     cmd.args(["app-server", "--listen", "unix://"])
-        .current_dir(app)
+        .current_dir(cli.exe.parent().ok_or_else(unavailable)?)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -402,30 +424,39 @@ async fn start_local(app: &Path, client: &CodexTasks) -> io::Result<OwnedServer>
 
 pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<OwnedServer> {
     use std::io::IsTerminal;
-    if !enabled(
+    let open_desktop = enabled(
         std::env::var_os("JMUX_CODEX_DESKTOP").as_deref(),
-        !args.iter().any(|arg| arg == "--autostart")
-            && (io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive")),
-    ) || crate::workspace::windows::workspaces().is_none()
-    {
+        args.first().is_some_and(|arg| arg == "tray")
+            || (!args.iter().any(|arg| arg == "--autostart")
+                && (io::stdin().is_terminal() || args.iter().any(|arg| arg == "--interactive"))),
+    );
+    if crate::workspace::windows::workspaces().is_none() {
         return None;
     }
-    let app = package_dir().ok()?;
+
     let mut owned = None;
     let generation = if let Some(existing) = preferred(client).await {
         println!("复用已就绪的本机 Codex 共享端点。");
         Some(existing)
     } else {
-        match start_local(&app, client).await {
+        match start_local(client).await {
             Ok(server) => {
                 let generation = server.generation;
-                println!("已通过桌面包启动 Codex 本地共享服务。");
+                println!("已启动 Codex 本地共享服务。");
                 owned = Some(server);
                 Some(generation)
             }
             Err(_) => preferred(client).await,
         }
     };
+    if !open_desktop || lifetime::attached() {
+        return owned;
+    }
+    let Ok(app) = package_dir() else { return owned };
+    if generation.is_none() && crate::windows_tray::automatic_projects() {
+        eprintln!("共享端点未就绪，稍后可从「会话」打开共享桌面。");
+        return owned;
+    }
     match open(app, generation).await {
         Ok(child) => {
             if let Some(server) = &mut owned {
