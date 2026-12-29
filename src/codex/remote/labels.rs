@@ -57,20 +57,24 @@ impl Index {
                 return;
             };
             let key = digest(json!([host, id]));
-            index.projects.insert(
-                id.into(),
-                json!({"id":key,"name":name,"order":order.get(id)}),
-            );
+            let mut project = json!({"id":key,"name":name,"order":order.get(id)});
             for root in roots.iter().filter_map(Value::as_str) {
                 if root.starts_with('/')
                     || root.as_bytes().get(1) == Some(&b':')
                     || root.starts_with(r"\\?\")
                 {
-                    index
-                        .roots
-                        .push((normalize(root).trim_end_matches('/').into(), id.into()));
+                    let mut path = normalize(root);
+                    let min = if path.starts_with('/') { 1 } else { 3 };
+                    while path.len() > min && path.ends_with('/') {
+                        path.pop();
+                    }
+                    if project["root"].is_null() {
+                        project["root"] = json!(path);
+                    }
+                    index.roots.push((path, id.into()));
                 }
             }
+            index.projects.insert(id.into(), project);
         };
         if let Some(host) = host {
             for p in data["remote-projects"]
@@ -118,7 +122,7 @@ impl Index {
             .roots
             .iter()
             .filter_map(|(root, id)| {
-                let path = if root.is_empty() { "/" } else { root.as_str() };
+                let path = root.as_str();
                 if !path.starts_with('/') || !super::folders::valid_path(path) {
                     return None;
                 }
@@ -133,18 +137,22 @@ impl Index {
         rows.into_iter().map(|(_, row)| row).collect()
     }
 
-    pub(super) fn find(&self, thread: &str, cwd: &str) -> Option<&Value> {
-        let id = self.assignments.get(thread).or_else(|| {
-            let path = normalize(cwd);
-            self.roots
-                .iter()
-                .find(|(root, _)| {
-                    path.strip_prefix(root)
-                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    pub(super) fn find(&self, thread: &str, cwd: &str) -> Option<Value> {
+        let assigned = self.assignments.get(thread);
+        let path = normalize(cwd);
+        // 多根项目优先选中覆盖本次会话的最具体根。显式归属的工作树可位于根外。
+        let matched = self.roots.iter().find(|(root, id)| {
+            assigned.is_none_or(|a| a == id)
+                && path.strip_prefix(root).is_some_and(|tail| {
+                    root.ends_with('/') || tail.is_empty() || tail.starts_with('/')
                 })
-                .map(|(_, id)| id)
-        })?;
-        self.projects.get(id)
+        });
+        let id = assigned.or_else(|| matched.map(|(_, id)| id))?;
+        let mut project = self.projects.get(id)?.clone();
+        if let Some((root, _)) = matched {
+            project["root"] = json!(root);
+        }
+        Some(project)
     }
 }
 
@@ -158,7 +166,7 @@ pub(in crate::codex) async fn local(client: &CodexTasks, rows: &mut [Value]) {
     for row in rows {
         if let (Some(id), Some(cwd)) = (row["id"].as_str(), row["cwd"].as_str()) {
             if let Some(project) = index.find(id, cwd) {
-                row["desktopProject"] = project.clone();
+                row["desktopProject"] = project;
             }
         }
     }
@@ -189,8 +197,12 @@ mod tests {
         let project = local.find("other", "d:/work/app/src").unwrap();
         assert_eq!(project["name"], "本地项目");
         assert_eq!(project["order"], 1);
-        assert_eq!(local.find("local", "D:/worktree"), Some(project));
-        assert_eq!(local.find("other", "C:/other"), Some(project));
+        assert_eq!(project["root"], "D:/work/app");
+        assert_eq!(
+            local.find("local", "D:/worktree").unwrap()["name"],
+            "本地项目"
+        );
+        assert_eq!(local.find("other", "C:/other").unwrap()["root"], "C:/other");
         let one = Index::new(&data, Some("one"));
         assert_eq!(
             one.shortcuts(),

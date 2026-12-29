@@ -4,7 +4,8 @@ import { blockedTaskCommand, validSkills } from "../features/input";
 import { Suggestions } from "../features/Suggestions";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
-import { NewDirectory, remoteUrl, useLocalHome, type Selection } from "./NewDirectory";
+import type { ProjectTarget } from "../app/navigation";
+import { NewDirectory, projectDirectory, remoteUrl, useLocalHome, type Selection } from "./NewDirectory";
 import { useState, useEffect, useRef } from "react";
 import { Panel } from "../design/kit";
 import type { Translate } from "../app/shell";
@@ -21,12 +22,14 @@ export function NewSession({
   menu,
   go,
   terminalCwd,
+  project,
 }: {
   t: Translate;
   server: Server;
   menu: Menu;
   go: (path: string, replace?: boolean) => void;
   terminalCwd?: string;
+  project?: ProjectTarget;
 }) {
   const windows = server.platform === "windows";
   const terminalOnly = terminalCwd !== undefined;
@@ -52,6 +55,18 @@ export function NewSession({
   const available = (cli:string) => remote && cli === "claude"
     ? canProbe && probe === "ready" : localAvailable(cli) || (cli === "codex" && allowRemote);
   const home = useLocalHome(localAllowed, windows);
+  const projectHome = project && !project.workspaceId && windows && localAllowed ? home : undefined;
+  const [locating, locate] = useState(!!project);
+  const [projectError, setProjectError] = useState(false);
+  useEffect(() => {
+    if (!project || !locating || projectHome?.loading) return;
+    const c = new AbortController();
+    projectDirectory(project, windows, projectHome?.page, AbortSignal.any([c.signal, AbortSignal.timeout(25000)]))
+      .then(next => { if (!c.signal.aborted) select(next); })
+      .catch(() => { if (!c.signal.aborted) setProjectError(true); })
+      .finally(() => { if (!c.signal.aborted) locate(false); });
+    return () => c.abort();
+  }, [locating, project?.cwd, project?.workspaceId, windows, projectHome?.page, projectHome?.loading]);
   const { claudeChat, fileRead } = server.capabilities;
   const codexControl = server.capabilities.codexControl && server.capabilities.taskModels;
   const [created, finish] = useState<{id: string; kind: string; workspaceId?: string}>();
@@ -90,21 +105,21 @@ export function NewSession({
   useEffect(() => {
     const c = new AbortController();
     setModels([]); setModelError(false);
-    if (remoteClaude) return;
+    if (locating || (remoteClaude && probe !== "ready")) return;
     if (remote ? !remoteAllowed : !local || (!codexControl && form.cli === "codex")) return;
-    const url = remote ? remoteUrl(remote.id) + "/models" : form.cli === "codex" ? "/api/providers/models" : "/api/jmux/claude/models";
+    const url = remote ? remoteUrl(remote.id) + (remoteClaude ? "/models?cli=claude" : "/models") : form.cli === "codex" ? "/api/providers/models" : "/api/jmux/claude/models";
     read<{models: {model?: string; value?: string; displayName?: string; efforts?: string[]; default?: boolean; defaultEffort?: string}[]}>(url, c.signal)
       .then(r => { if (c.signal.aborted) return; setModelError(!r.models?.length); setModels((r.models || []).flatMap(m => { const model = m.model || m.value; return model ? [{model, displayName: form.cli === "claude" ? m.displayName : undefined, efforts: m.efforts ?? (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : []), default: m.default ?? (model === "default"), defaultEffort: m.defaultEffort}] : []; })); })
       .catch(() => { if (!c.signal.aborted) setModelError(true); });
     return () => c.abort();
-  }, [form.cli,local,remoteAllowed,remote?.id,codexControl,server.providers,modelRetry]);
+  }, [form.cli,local,remoteAllowed,remote?.id,codexControl,server.providers,modelRetry,locating,remoteClaude && probe]);
   const [state, set] = useState<"ready" | "busy" | "invalid" | "exited" | "unknown">("ready");
   const locked = useRef(false),
     [life] = useState(() => new AbortController());
   useEffect(() => () => life.abort(), [life]);
   const [staleDirectory, markStale] = useState(false);
   const localHome = terminalCwd && terminalCwd !== "~" ? terminalCwd : home.page?.home;
-  const cwd = selection?.cwd ?? (windows || needsRemote ? "" : localHome ?? "");
+  const cwd = selection?.cwd ?? (windows || needsRemote || project ? "" : localHome ?? "");
   const { rootId, directoryId } = selection ?? {};
   const references = useDraftReferences(form.prompt, !!remote);
   const commands = !task || !!server.capabilities.taskGoal;
@@ -126,6 +141,7 @@ export function NewSession({
     const changed = switched || changeProvider || next?.cwd !== cwd || next?.directoryId !== directoryId || next?.rootId !== rootId;
     if (next?.remote !== remote) setProbe("checking");
     select(next);
+    if (next) setProjectError(false);
     markStale(false);
     setLaunchError("");
     set("ready");
@@ -187,7 +203,7 @@ export function NewSession({
           setLaunchError(t("远程主机未找到 Claude。", "Claude was not found on the remote host."));
         } else if (reason?.code === "PTY_LIMIT_REACHED") {
           setLaunchError(terminalLimitMessage(t,reason));
-        } else if (reason?.code === "MODEL_UNAVAILABLE") {
+        } else if (reason?.code === "MODEL_UNAVAILABLE" || reason?.code === "CLAUDE_MODELS_FAILED") {
           setModelStale(true);
           refreshModels(n=>n+1);
         } else if (reason?.code === "SKILL_CHANGED") {
@@ -269,7 +285,7 @@ export function NewSession({
       >
         <fieldset
           className="fields launch"
-          disabled={!allowed || state === "busy" || state === "unknown"}
+          disabled={locating || !allowed || state === "busy" || state === "unknown"}
         >
           {terminalOnly ? <>
             <h2>{t("新建独立 Codex 终端", "New standalone Codex terminal")}</h2>
@@ -314,6 +330,8 @@ export function NewSession({
               <Icon name="folder" size={18} /><span>{remote && remote.host + " · "}{cwd || (needsRemote ? t("选择远程目录", "Choose a remote folder") : t("选择目录", "Choose a directory"))}</span><Icon name="next" size={16} />
             </button>
           </div>
+          {locating && <p role="status">{t("正在确认项目目录…","Checking project folder…")}</p>}
+          {projectError && <p role="alert">{t("项目目录不可用，请重新选择目录。","Project folder unavailable. Select a folder again.")}</p>}
           {remote && !remoteAllowed && <p role="alert">{t("远程服务不可用，草稿已保留。","Remote service unavailable. Draft kept.")}</p>}
           <div className="initial-prompt">
             <label>
@@ -371,8 +389,9 @@ export function NewSession({
             {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
             {blockedCommand && <small role="alert">{t("当前服务未启用这条命令。","This command is disabled on the server.")}</small>}
           </div>
-          {remoteClaude && <p>{t("打开远程 Claude 专用终端，使用目标主机的默认模型。","Open a dedicated terminal with Claude’s default model on the selected host.")}</p>}
-          {!remoteClaude && (!!remote || (!needsRemote && (form.cli === "claude" || codexControl || models.length > 0))) && <>
+          {remoteClaude && probe === "ready" && !models.length && !modelError &&
+            <p role="status">{t("正在读取远程 Claude 模型…","Loading remote Claude models…")}</p>}
+          {(!!remote || (!needsRemote && (form.cli === "claude" || codexControl || models.length > 0))) && <>
           <label>
             {t("模型", "Model")}{models.length > 0 && ` (${models.length})`}
             <select value={form.model} onChange={(e) => chooseModel(e.target.value)}>
@@ -383,7 +402,7 @@ export function NewSession({
           </label>
           <label>
             {t("思考强度", "Reasoning effort")}
-            <select value={form.effort} onChange={(e) => chooseModel(form.model,e.target.value)}>
+            <select disabled={remoteClaude && !models.some(m => form.model ? m.model === form.model : m.default)} value={form.effort} onChange={(e) => chooseModel(form.model,e.target.value)}>
               <option value="">{t("默认强度", "Default effort")}</option>
               {(models.find(m => m.model === form.model || (!form.model && m.default))?.efforts || (form.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"] : [])).map(e => <option key={e} value={e}>{e === "ultra" ? "Ultra" : e}</option>)}
               {!models.find(m => m.model === form.model || (!form.model && m.default))?.efforts.includes("ultra") && <option disabled value="ultra">Ultra · {t("不支持", "Unavailable")}</option>}

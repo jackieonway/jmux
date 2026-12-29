@@ -11,7 +11,7 @@ if [[ $cli != /* || ! -x $cli ]]; then
 fi
 [[ -n $cli ]] || exit 44
 if (( $# == 0 )); then exit 0; fi
-cd -- "$1" || exit 45
+cd -- "${1:-${TMPDIR:-/tmp}}" || exit 45
 shift
 export PATH="${cli%/*}:$PATH"
 exec "$cli" "$@"

@@ -30,7 +30,7 @@ Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额�
 
 Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。授权后点击已绑定的卡片进入聊天，未绑定时使用原始终端。聊天使用 `/shell` 的专用模式和 `purpose=claude`，与终端共用同一个独占名额，建连及派发输入前均校验转录绑定。模型与强度依据同会话原命令及其子事件确认，只有读取到相应的原生目标事件后才能标注暂停或删除状态。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
 
-Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/claude` 检测目标主机，`POST .../start` 以 `cli=claude` 创建独占 SSH 或 WSL 终端，省略 cli 时保持 Codex 任务行为。SSH 复用 Codex 保存的主机、密钥和系统 OpenSSH 严格主机校验。WSL 将桌面端的 `remote-wsl:<发行版>` 与当前用户 Lxss 注册表匹配，以发行版 GUID 和注册的默认 UID 参与工作区标识计算。系统 `wsl.exe` 按 GUID 调用 Linux 程序，目录和提示词以独立参数传递。创建前重新检查 CLI、远程目录身份、当前设备及任务和终端写权限。SSH 禁用转发和本地转义命令，复用专用终端的限额和设备撤销，连接与输入时复核远端授权。远程终端不绑定本机 Claude 转录或本地恢复代理。
+Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/claude` 检测目标主机。选择 Claude 时，`GET .../models?cli=claude` 通过无 PTY 的 SSH 或 WSL 在目标账号下执行 Claude 初始化请求，复用本机模型解析逻辑，隔离本机网关配置。指定模型或强度时创建前重新校验。项目快捷新建按当前主机授权重新取得目录标识。`POST .../start` 以 `cli=claude` 创建独占 SSH 或 WSL 终端，省略 cli 时保持 Codex 任务行为。SSH 复用 Codex 保存的主机、密钥和系统 OpenSSH 严格主机校验。WSL 将桌面端的 `remote-wsl:<发行版>` 与当前用户 Lxss 注册表匹配，以发行版 GUID 和注册的默认 UID 参与工作区标识计算。系统 `wsl.exe` 按 GUID 调用 Linux 程序，目录和提示词以独立参数传递。创建前重新检查 CLI、远程目录身份、当前设备及任务和终端写权限。SSH 禁用转发和本地转义命令，复用专用终端的限额和设备撤销，连接与输入时复核远端授权。远程终端不绑定本机 Claude 转录或本地恢复代理。
 
 ### Windows Codex 控制端点
 

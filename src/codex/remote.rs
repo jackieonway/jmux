@@ -490,7 +490,7 @@ async fn query(
                     .as_ref()
                     .and_then(|index| index.find(row.id, row.cwd))
                 {
-                    row.public["desktopProject"] = label.clone();
+                    row.public["desktopProject"] = label;
                 }
                 threads.push(row.public);
             }

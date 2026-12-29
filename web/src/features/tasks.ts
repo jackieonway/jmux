@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { read } from "../transport/read";
 import { status, type Row } from "./filter";
-export type DesktopProject = { id: string; name: string; order?: number | null };
+export type DesktopProject = { id: string; name: string; root?: string; order?: number | null };
 export type Task = Row & {
   desktopProject?: DesktopProject;
   cwd?: string;

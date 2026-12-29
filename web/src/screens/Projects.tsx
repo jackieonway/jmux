@@ -4,6 +4,7 @@ import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
+import type { ProjectTarget } from "../app/navigation";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
 import { canStartTask, type Server } from "../transport/read";
@@ -32,7 +33,7 @@ function projectLabels(paths:string[]) {
 }
 
 type ProjectProps = {
-  go: (path: string) => void;
+  go: (path: string, replace?: boolean, target?: ProjectTarget) => void;
   openTerminals: () => void;
   t: Translate;
   catalog: boolean;
@@ -286,6 +287,8 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       )}
       {groups.map(group => {
         const { key, name, rows, workspace } = group;
+        const cwd = workspace && !workspace.account ? workspace.path : rows[0].desktopProject?.root || rows[0].projectPath;
+        const canCreate = workspace ? workspace.available && workspace.writable : server.capabilities.terminalWrite && canStartTask(server);
         const page = workspace ? remote.pages.get(workspace.id) : undefined;
         const section = (workspace ? "remote:" : "local:") + key;
         const expanded = opened.get(section) ?? (!workspace && !compact);
@@ -306,7 +309,13 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
               {count}
               <Icon name="next" size={15} />
             </span>
-          </button></h3>
+          </button>
+          {cwd && canCreate && <button type="button" className="project-new"
+            aria-label={t("新建会话", "New session") + " · " + name} title={cwd}
+            onClick={() => go("new", false, {cwd, workspaceId:workspace?.id})}>
+            <Icon name="plus" size={18}/>
+          </button>}
+          </h3>
           {expanded && page?.data?.hasMore && !page.data.nextCursor && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
           {expanded && rows.map((row) => {
             const state = status(row.status);

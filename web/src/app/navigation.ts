@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+export type ProjectTarget = { cwd: string; workspaceId?: string };
 export const tabs = ["list", "codex", "status", "settings"] as const;
 export type Tab = (typeof tabs)[number];
 export const isTab = (name: string): name is Tab =>
@@ -13,7 +14,8 @@ function read() {
   if (name === "codex-remote" && id && mode && [id,mode].every(v=>/^[a-zA-Z0-9_-]+$/.test(v))) {
     return {name,id,thread:mode,panel,fromAgent:history.state?.jmuxRemoteChild === true};
   }
-  if (isTab(name) || name === "new") return { name, id, panel };
+  if (name === "new") return {name, id, panel, project: history.state?.project as ProjectTarget | undefined};
+  if (isTab(name)) return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
     try {
       const value = decodeURIComponent(id);
@@ -34,14 +36,15 @@ export function useNavigation() {
       window.removeEventListener("hashchange", sync);
     };
   }, []);
-  function go(path: string, replace = false, terminalCwd?: string) {
+  function go(path: string, replace = false, target?: string | ProjectTarget) {
     if ("#/" + path === location.hash) return;
     // 子会话需要返回同工作区的父会话。项目、新建和 /clear 仍沿用原返回目标。
     const jmuxRemoteChild = !replace && route.name === "codex-remote" &&
       path.startsWith("codex-remote/" + route.id + "/");
     // 从弹层选中目标时替换弹层，返回键直接回到原页面。
     history[replace || route.panel ? "replaceState" : "pushState"](
-      { from: !replace || !!history.state?.from, terminalCwd, jmuxRemoteChild },
+      { from: !replace || !!history.state?.from, terminalCwd: typeof target === "string" ? target : undefined,
+        project: typeof target === "object" ? target : undefined, jmuxRemoteChild },
       "",
       "#/" + path,
     );

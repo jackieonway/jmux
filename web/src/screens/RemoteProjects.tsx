@@ -14,6 +14,7 @@ const base = "/api/jmux/codex-remote";
 export type Workspace = {
   id: string;
   label: string;
+  path?: string;
   host: string;
   hostKey?: string;
   available: boolean;

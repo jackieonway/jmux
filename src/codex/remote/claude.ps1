@@ -25,7 +25,7 @@ if (!$request) { exit 0 }
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.UseShellExecute = $false
 $start.FileName = $cli
-$start.WorkingDirectory = $request.cwd
+$start.WorkingDirectory = if ($request.cwd) { $request.cwd } else { [IO.Path]::GetTempPath() }
 $start.Arguments = (($prefix + $request.argv | ForEach-Object {
     '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }) -join ' ')

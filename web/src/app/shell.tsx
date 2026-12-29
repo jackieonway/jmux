@@ -216,6 +216,7 @@ export function Shell({ server }: { server: Server }) {
             <NewSession
               key={route.terminalCwd === undefined ? "session" : "codex-terminal"}
               terminalCwd={route.terminalCwd}
+              project={route.project}
               t={t}
               go={go}
               server={server}

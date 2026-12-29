@@ -251,8 +251,17 @@ pub(crate) async fn models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(ws): Path<String>,
+    uri: Uri,
 ) -> Response {
-    serve_new(state, headers, ws, Action::Models).await
+    let action = match crate::routes::query_params(&uri)
+        .get("cli")
+        .map(String::as_str)
+    {
+        None | Some("codex") => Action::Models,
+        Some("claude") => Action::ClaudeModels,
+        _ => return bad().into_response(),
+    };
+    serve_new(state, headers, ws, action).await
 }
 pub(crate) async fn initial(
     State(state): State<Arc<AppState>>,
@@ -299,6 +308,7 @@ pub(crate) async fn start(
 enum Action {
     Browse(Uri),
     Models,
+    ClaudeModels,
     Claude,
     Initial(String, Value),
     Start(Value),
@@ -320,6 +330,11 @@ async fn serve_new(
         return denied().into_response();
     }
     let launch = matches!(action, Action::Start(_));
+    let timeout = match action {
+        Action::Start(_) => 40,
+        Action::ClaudeModels => 35,
+        _ => 18,
+    };
     let work = async {
         let list = catalog::authorized(&state).await?;
         let project = list
@@ -367,7 +382,7 @@ async fn serve_new(
                     browse(project, &mut client, &uri, drives).await?
                 }
             }
-            Action::Claude => {
+            Action::Claude | Action::ClaudeModels => {
                 if !Capability::Terminal.enabled() {
                     return Err(denied());
                 }
@@ -376,9 +391,12 @@ async fn serve_new(
                 } else {
                     project.windows()
                 };
-                let installed =
-                    claude::installed(project.host.as_ref().ok_or_else(denied)?, windows).await?;
-                json!({"available":installed})
+                let host = project.host.as_ref().ok_or_else(denied)?;
+                if matches!(action, Action::ClaudeModels) {
+                    claude::models(host, windows).await?
+                } else {
+                    json!({"available":claude::installed(host, windows).await?})
+                }
             }
             Action::Models => model_list(&mut project.connect().await?).await?,
             Action::Initial(kind, body) => {
@@ -419,8 +437,7 @@ async fn serve_new(
         }
         Ok::<_, AppError>(value)
     };
-    let result =
-        tokio::time::timeout(Duration::from_secs(if launch { 40 } else { 18 }), work).await;
+    let result = tokio::time::timeout(Duration::from_secs(timeout), work).await;
     if let Err(r) = require_auth(&state, &headers) {
         return r;
     }
@@ -502,11 +519,7 @@ async fn launch_task(
     match body.get("cli").map(Value::as_str) {
         None | Some(Some("codex")) => {}
         Some(Some("claude")) => {
-            if !Capability::Terminal.enabled()
-                || !skill_ids.is_empty()
-                || !model.is_empty()
-                || !effort.is_empty()
-            {
+            if !Capability::Terminal.enabled() || !skill_ids.is_empty() {
                 return Err(denied());
             }
             let host = project.host.as_ref().ok_or_else(denied)?;
@@ -516,6 +529,16 @@ async fn launch_task(
                     "CLI_NOT_FOUND",
                     "远程主机未找到 Claude。",
                 ));
+            }
+            if !model.is_empty() || !effort.is_empty() {
+                let catalog = claude::models(host, client.platform == "windows").await?;
+                if !claude::supports(&catalog, model, effort) {
+                    return Err(AppError::new(
+                        409,
+                        "MODEL_UNAVAILABLE",
+                        "远程 Claude 模型或强度不可用。",
+                    ));
+                }
             }
             if body["directoryId"] != identity(&mut client, project, cwd).await? {
                 return Err(changed());
@@ -530,8 +553,8 @@ async fn launch_task(
                 root: Default::default(),
                 directory_id: String::new(),
                 prompt: String::new(),
-                model: String::new(),
-                effort: String::new(),
+                model: model.into(),
+                effort: effort.into(),
             };
             let scope = control::Scope::for_folder(&state.codex, project, cwd)?;
             let info = state.terminals.launch_remote(
@@ -539,9 +562,10 @@ async fn launch_task(
                 project.id.clone(),
                 Arc::new(move || scope.verify().is_ok()),
                 |id| {
-                    let argv =
-                        crate::provider_cli::arguments("claude", id, permission, "", "", prompt)
-                            .map_err(|_| bad())?;
+                    let argv = crate::provider_cli::arguments(
+                        "claude", id, permission, model, effort, prompt,
+                    )
+                    .map_err(|_| bad())?;
                     let cmd = claude::terminal(host, cwd, &argv)?;
                     verify()?;
                     Ok(cmd)

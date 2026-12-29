@@ -173,6 +173,8 @@ async fn remote_routes() {
     assert_eq!(get(&app, "", &probe).await.0, 401);
     assert_eq!(get(&app, &unpaired, &probe).await.0, 404);
     assert_eq!(get(&app, &token, &probe).await.0, 404);
+    let models = format!("{BASE}/{}/models?cli=claude", source.id);
+    assert_eq!(get(&app, &token, &models).await.0, 404);
     assert!(scope.image_root(image).is_none());
     std::env::set_var(
         "JMUX_CODEX_REMOTE_ROOTS",
