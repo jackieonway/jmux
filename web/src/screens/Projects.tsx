@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ProjectLaunch, ProjectRoot, RemoteRoot } from "./NewDirectory";
 import { ProjectName, RemoteDetail, updateRemoteArchive, useRemoteProjects, type RemoteSelection, type Workspace } from "./RemoteProjects";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
@@ -20,6 +21,16 @@ function goalLabel(value: string | undefined, t: Translate) {
 }
 
 // Keep the leaf visible on narrow screens. Include parents only for namesakes.
+function withinProject(root: string, path: string) {
+  const normalize = (value: string) => {
+    const plain = value.replaceAll("\\", "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+    return (/^[a-z]:/i.test(plain) ? plain.toLowerCase() : plain).replace(/\/+$/, "");
+  };
+  const base = normalize(root);
+  const cwd = normalize(path);
+  return cwd === base || cwd.startsWith(base + "/");
+}
+
 function projectLabels(paths:string[]) {
   const suffixes = paths.map(path=>{
     const parts=path.split(/[\\/]/).filter(Boolean);
@@ -35,6 +46,7 @@ function projectLabels(paths:string[]) {
 type ProjectProps = {
   go: (path: string, replace?: boolean, target?: ProjectTarget) => void;
   openTerminals: () => void;
+  openProject: (project: ProjectLaunch) => void;
   t: Translate;
   catalog: boolean;
   isActive: boolean;
@@ -54,7 +66,7 @@ function selectionKey(row: ProjectTask) {
     : JSON.stringify([row.id]);
 }
 
-function ProjectList({ go, openTerminals, t, catalog, isActive, server }: ProjectProps) {
+function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, server }: ProjectProps) {
   const [detail, openDetail] = useState<RemoteSelection>();
   const [archiveMode, setArchiveMode] = useState(false);
   const remoteEnabled = server.capabilities.remoteCodex === true && isActive;
@@ -156,7 +168,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     : undefined;
   const rows = archiveMode ? mergeTasks([], library.rows)
     : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id));
-  const { controls, visible } = useFilter<ProjectTask>(
+  const { controls, visible, includeProject } = useFilter<ProjectTask>(
     [...rows, ...remote.tasks], t, true, archiveMode,
   );
   useEffect(() => {
@@ -172,19 +184,27 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   const remoteGroups = new Map<string, ProjectTask[]>();
   for (const row of visible) {
     const groups = row.remote ? remoteGroups : localGroups;
-    const key = row.remote?.id ?? row.projectId;
+    const key = row.remote?.id ?? (row.desktopProject ? 'desktop:' + row.desktopProject.id : row.projectId);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(row);
   }
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
-  type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
+  type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace; linked?: Workspace[] };
   const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
     key, rows, name: rows[0].desktopProject?.name || names[index] || t("未分组", "Ungrouped"),
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
-    if (!workspace.account && rows.length) {
-      groups.push({ key: workspace.id, name: workspace.label, rows, workspace });
+    const showEmpty = workspace.showEmpty && !archiveMode &&
+      includeProject({id: workspace.id, title: workspace.label, alias: workspace.host});
+    if (!workspace.account && (rows.length || showEmpty)) {
+      const key = workspace.desktopProjectId ? 'desktop:' + workspace.desktopProjectId : workspace.id;
+      const existing = workspace.desktopProjectId && groups.find(group => group.key === key);
+      if (existing) {
+        existing.rows.push(...rows);
+        if (existing.workspace) (existing.linked ??= []).push(workspace);
+        else existing.workspace = workspace;
+      } else groups.push({ key, name: workspace.label, rows, workspace });
     } else if (workspace.account) {
       const byPath = new Map<string, ProjectTask[]>();
       for (const row of rows) {
@@ -200,7 +220,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     }
   }
   // 本地和远程共用桌面侧边栏顺序。未保存的项目保留原有相对顺序。
-  const order = (group: Group) => group.rows[0].desktopProject?.order ?? Number.MAX_SAFE_INTEGER;
+  const order = (group: Group) => group.rows[0]?.desktopProject?.order ?? Number.MAX_SAFE_INTEGER;
   groups.sort((a, b) => order(a) - order(b));
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
   const first = useRef<HTMLButtonElement | null>(null);
@@ -287,46 +307,94 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       )}
       {groups.map(group => {
         const { key, name, rows, workspace } = group;
-        const cwd = workspace && !workspace.account ? workspace.path : rows[0].desktopProject?.root || rows[0].projectPath;
-        const canCreate = workspace ? workspace.available && workspace.writable : server.capabilities.terminalWrite && canStartTask(server);
         const page = workspace ? remote.pages.get(workspace.id) : undefined;
-        const section = (workspace ? "remote:" : "local:") + key;
+        const remoteGroup = workspace && !workspace.desktopProjectId;
+        const section = (remoteGroup ? "remote:" : "local:") + key;
         const expanded = opened.get(section) ?? (!workspace && !compact);
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
-        const count = !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const count = workspace?.showEmpty && !page?.data && !rows.length ? "—"
+          : !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const local = rows.find(row => !row.remote);
+        const localRoot = local?.desktopProject?.root;
+        const savedRoots = local?.desktopProject?.roots ?? (localRoot ? [localRoot] : []);
+        const targetRoots: ProjectRoot[] = [];
+        const paths = new Set(savedRoots);
+        if (server.capabilities.terminalWrite && canStartTask(server)) {
+          const choices = local?.desktopProject ? savedRoots : local?.projectPath ? [local.projectPath] : [];
+          for (const path of choices) {
+            if (server.platform === "windows" ? /^[a-z]:[\\/]/i.test(path) : path.startsWith("/")) {
+              targetRoots.push({path});
+            }
+          }
+        }
+        for (const source of workspace ? [workspace, ...(group.linked ?? [])] : []) {
+          const row = rows.find(row => row.remote?.id === source.id);
+          const current = row?.desktopProject?.root ?? row?.cwd;
+          const choices = source.projectRoots ?? (source.path ? [source.path] : source.account && current ? [current] : []);
+          for (const path of choices) {
+            paths.add(path);
+            if (source.available && source.writable) {
+              const platform = source.platform === "unknown" || !source.platform
+                ? path.startsWith("/") ? "linux" : "windows" : source.platform;
+              if (platform !== "windows" && platform !== "linux") continue;
+              const remote: RemoteRoot = {...source, path, platform, writable:true};
+              targetRoots.push({path, remote});
+            }
+          }
+        }
+        const toggle = () => {
+          reveal("");
+          setOpened(previous => new Map(previous).set(section, !expanded));
+        };
+        const create = t("新建会话", "New session");
+        const launch = () => {
+          const first = targetRoots[0];
+          if (!first) return;
+          if (targetRoots.length > 1 || workspace?.projectRoots?.length || local?.desktopProject?.roots?.length) {
+            openProject({name,roots:targetRoots});
+          } else {
+            go("new", false, {cwd:first.path, workspaceId:first.remote?.id});
+          }
+        };
         return (
         <section className={workspace ? "project remote-project" : "project"} key={section}>
-          <h3><button type="button" className="project-toggle"
-            title={workspace ? rows[0].projectPath + " · " + workspace.host : rows[0].projectPath || key}
-            aria-expanded={expanded} onClick={() => {
-              reveal("");
-              setOpened(previous => new Map(previous).set(section, !expanded));
-            }}>
-            <ProjectName name={name} host={workspace?.host} t={t} />
-            <span className="project-summary">
-              {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
-              {count}
-              <Icon name="next" size={15} />
-            </span>
-          </button>
-          {cwd && canCreate && <button type="button" className="project-new"
-            aria-label={t("新建会话", "New session") + " · " + name} title={cwd}
-            onClick={() => go("new", false, {cwd, workspaceId:workspace?.id})}>
-            <Icon name="plus" size={18}/>
-          </button>}
+          <h3 className="project-heading">
+            <button type="button" className="project-toggle"
+              title={paths.size ? [...paths].join("\n") : rows[0]?.projectPath || name}
+              aria-expanded={expanded} onClick={toggle}>
+              <ProjectName name={name} host={workspace?.host} kind={workspace?.kind} t={t} />
+              <span className="project-summary">
+                {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
+                {count}
+              </span>
+            </button>
+            {!archiveMode && <button type="button" className="project-create project-new" title={create}
+              aria-label={create + " · " + name} disabled={!targetRoots.length}
+              onClick={launch}><Icon name="compose" size={17}/></button>}
+            <button type="button" className="project-chevron" aria-expanded={expanded}
+              aria-label={(expanded ? t("收起项目", "Collapse project") : t("展开项目", "Expand project")) + " · " + name}
+              onClick={toggle}><Icon name="next" size={15}/></button>
           </h3>
+          {expanded && paths.size > 0 && <ul className="project-directories" aria-label={t("项目目录", "Project folders")}>
+            {[...paths].map(path => <li key={path}><Icon name="folder" size={15}/><code dir="ltr">{path}</code></li>)}
+          </ul>}
           {expanded && page?.data?.hasMore && !page.data.nextCursor && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
+          {expanded && workspace?.showEmpty && !rows.length && page?.data && (
+            <p className="sub">{t("没有匹配的任务", "No matches")}</p>
+          )}
           {expanded && rows.map((row) => {
             const state = status(row.status);
             const actions = canManage(row);
             const selection = selectionKey(row);
+            const historicalDirectory = !row.remote && paths.size > 0 &&
+              ![...paths].some(root => withinProject(root, row.projectPath ?? ""));
             const goal = goalLabel(row.goalStatus, t);
             const showGoal = row.goalOnly || (goal && state === "ready");
             const badge = row.externalRunning ? t("外部运行中", "Running externally")
               : showGoal ? goal : label(t)[state];
             return (
-              <div className="task-swipe" key={row.id} onTouchStart={e => {
+              <div className="task-swipe" key={selection} onTouchStart={e => {
                 if (!actions || archiving) return;
                 const p = e.touches[0];
                 touch.current = {x:p.clientX,y:p.clientY,id:selection};
@@ -347,10 +415,11 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                 ref={row === firstSaved ? first : null}
                 onClick={() => {
                   if (suppressClick.current || archiving) return;
-                  if (workspace) {
-                    if (!archiveMode && workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
-                      go("codex-remote/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(row.id));
-                    else openDetail({ workspace, thread: row, archived: archiveMode });
+                  const source = row.remote;
+                  if (source) {
+                    if (!archiveMode && source.conversation === true && source.writable === true && server.capabilities.taskWrite)
+                      go("codex-remote/" + encodeURIComponent(source.id) + "/" + encodeURIComponent(row.id));
+                    else openDetail({ workspace: source, thread: row, archived: archiveMode });
                   } else if (archiveMode) reveal(selection);
                   else go("codex-task/" + encodeURIComponent(row.id));
                 }}
@@ -363,6 +432,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                     <strong className="truncate block">
                       {row.agentNickname || row.title || row.id}
                     </strong>
+                    {historicalDirectory && <small className="block">{t("原会话目录", "Original session folder")}</small>}
                     <code className="project-location truncate block" title={row.projectPath}>
                       <bdi dir="ltr">{row.projectPath || "—"}</bdi>
                     </code>

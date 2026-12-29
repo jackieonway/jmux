@@ -5,7 +5,7 @@ import { Suggestions } from "../features/Suggestions";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { Icon } from "../design/kit";
 import type { ProjectTarget } from "../app/navigation";
-import { NewDirectory, projectDirectory, remoteUrl, useLocalHome, type Selection } from "./NewDirectory";
+import { NewDirectory, projectDirectory, remoteUrl, useLocalHome, useProjectFolder, type ProjectLaunch, type Selection } from "./NewDirectory";
 import { useState, useEffect, useRef } from "react";
 import { Panel } from "../design/kit";
 import type { Translate } from "../app/shell";
@@ -23,26 +23,35 @@ export function NewSession({
   go,
   terminalCwd,
   project,
+  shortcut,
 }: {
   t: Translate;
   server: Server;
   menu: Menu;
   go: (path: string, replace?: boolean) => void;
   terminalCwd?: string;
-  project?: ProjectTarget;
+  project?: ProjectLaunch;
+  shortcut?: ProjectTarget;
 }) {
   const windows = server.platform === "windows";
   const terminalOnly = terminalCwd !== undefined;
   const taskMode = !terminalOnly && !!server.capabilities.taskWrite;
   const localAllowed = !!server.capabilities.terminalWrite;
   const allowRemote = !terminalOnly && server.capabilities.remoteCodex === true;
-  const allowed = localAllowed || allowRemote;
+  const [projectIndex, pickProjectRoot] = useState(0);
+  const target = project?.roots[projectIndex];
+  const allowed = project
+    ? !!target && !!server.capabilities.taskWrite && (target.remote ? allowRemote && target.remote.writable : localAllowed && canStartTask(server))
+    : localAllowed || allowRemote;
   const localAvailable = (cli:string) => localAllowed && (cli === "codex" && taskMode
     ? canStartTask(server) : hasTerminal(server, cli));
-  const [selection, select] = useState<Selection>();
-  const remote = selection?.remote;
+  const [manualSelection, select] = useState<Selection>();
+  const home = useLocalHome(localAllowed, windows);
+  const projectFolder = useProjectFolder(allowed ? target : undefined, windows, home);
+  const selection = project ? projectFolder.selection : manualSelection;
+  const remote = selection?.remote ?? target?.remote;
   const [probe, setProbe] = useState<"checking" | "ready" | "missing" | "error">("checking");
-  const canProbe = allowRemote && localAllowed && !!remote?.writable && remote.available;
+  const canProbe = allowRemote && localAllowed && !!remote?.writable && remote.available && remote.kind !== "wsl-unc";
   useEffect(() => {
     if (!remote || !canProbe) return;
     const c = new AbortController();
@@ -51,22 +60,21 @@ export function NewSession({
       .then(result => { if (!c.signal.aborted) setProbe(result.available === true ? "ready" : result.available === false ? "missing" : "error"); })
       .catch(() => { if (!c.signal.aborted) setProbe("error"); });
     return () => c.abort();
-  }, [remote,canProbe]);
+  }, [remote?.id,canProbe]);
   const available = (cli:string) => remote && cli === "claude"
     ? canProbe && probe === "ready" : localAvailable(cli) || (cli === "codex" && allowRemote);
-  const home = useLocalHome(localAllowed, windows);
-  const projectHome = project && !project.workspaceId && windows && localAllowed ? home : undefined;
-  const [locating, locate] = useState(!!project);
+  const projectHome = shortcut && !shortcut.workspaceId && windows && localAllowed ? home : undefined;
+  const [locating, locate] = useState(!!shortcut);
   const [projectError, setProjectError] = useState(false);
   useEffect(() => {
-    if (!project || !locating || projectHome?.loading) return;
+    if (!shortcut || !locating || projectHome?.loading) return;
     const c = new AbortController();
-    projectDirectory(project, windows, projectHome?.page, AbortSignal.any([c.signal, AbortSignal.timeout(25000)]))
+    projectDirectory(shortcut, windows, projectHome?.page, AbortSignal.any([c.signal, AbortSignal.timeout(25000)]))
       .then(next => { if (!c.signal.aborted) select(next); })
       .catch(() => { if (!c.signal.aborted) setProjectError(true); })
       .finally(() => { if (!c.signal.aborted) locate(false); });
     return () => c.abort();
-  }, [locating, project?.cwd, project?.workspaceId, windows, projectHome?.page, projectHome?.loading]);
+  }, [locating, shortcut?.cwd, shortcut?.workspaceId, windows, projectHome?.page, projectHome?.loading]);
   const { claudeChat, fileRead } = server.capabilities;
   const codexControl = server.capabilities.codexControl && server.capabilities.taskModels;
   const [created, finish] = useState<{id: string; kind: string; workspaceId?: string}>();
@@ -78,7 +86,7 @@ export function NewSession({
     else go("dedicated/" + id + (created.workspaceId || form.cli === "codex" || !claudeChat ? "/terminal" : ""), true);
   }, [created, menu.panel]);
   const [form, edit] = useState({
-    cli: terminalOnly || available("codex") || !available("claude") ? "codex" : "claude",
+    cli: project || shortcut || terminalOnly || available("codex") || !available("claude") ? "codex" : "claude",
     name: terminalOnly ? "codex-terminal" : "",
     permission: "restricted",
     model: "",
@@ -119,11 +127,11 @@ export function NewSession({
   useEffect(() => () => life.abort(), [life]);
   const [staleDirectory, markStale] = useState(false);
   const localHome = terminalCwd && terminalCwd !== "~" ? terminalCwd : home.page?.home;
-  const cwd = selection?.cwd ?? (windows || needsRemote || project ? "" : localHome ?? "");
+  const cwd = selection?.cwd ?? target?.path ?? (windows || needsRemote || shortcut ? "" : localHome ?? "");
   const { rootId, directoryId } = selection ?? {};
   const references = useDraftReferences(form.prompt, !!remote);
   const commands = !task || !!server.capabilities.taskGoal;
-  const suggestions = !terminalOnly && !remoteClaude && (task || fileRead);
+  const suggestions = !terminalOnly && !remoteClaude && remote?.kind !== "wsl-unc" && (task || fileRead);
   const ready = !staleDirectory && !!cwd && (remote
     ? remoteAllowed && available(form.cli) && remote.available && remote.writable && !!directoryId
     : local && (!windows || !!directoryId));
@@ -287,6 +295,7 @@ export function NewSession({
           className="fields launch"
           disabled={locating || !allowed || state === "busy" || state === "unknown"}
         >
+          {project && <h2>{project.name}</h2>}
           {terminalOnly ? <>
             <h2>{t("新建独立 Codex 终端", "New standalone Codex terminal")}</h2>
             <p>{t("启动新的 Codex CLI，不会接管当前任务或发送对话内容。", "Starts a new Codex CLI without attaching to the task or sending its messages.")}</p>
@@ -310,7 +319,7 @@ export function NewSession({
               ))}
             </div>
           </div>}
-          {localAllowed && taskMode && !canStartTask(server) && hasTerminal(server, "codex") &&
+          {!project && localAllowed && taskMode && !canStartTask(server) && hasTerminal(server, "codex") &&
             <button type="button" onClick={() => go("new/codex-terminal")}>
               {t("新建独立 Codex 终端", "New standalone Codex terminal")}
             </button>}
@@ -326,9 +335,25 @@ export function NewSession({
           </label>
           <div className="workspace-field">
             <strong>{t("工作目录", "Working directory")}</strong>
-            <button type="button" aria-label={t("选择目录", "Choose a directory")} onClick={() => menu.open("directory")}>
+            {project ? <>
+              <select aria-label={t("项目目录", "Project folder")} value={projectIndex} onChange={e => {
+                const index = Number(e.target.value);
+                const next = project.roots[index];
+                if (!next || index === projectIndex) return;
+                selectTarget({cwd:next.path, remote:next.remote});
+                pickProjectRoot(index);
+              }}>
+                {project.roots.map((root, index) => <option key={index} value={index}>{root.path}</option>)}
+              </select>
+              <code dir="ltr">{cwd}</code>
+              {projectFolder.loading && <p role="status">{t("正在验证工作目录…", "Verifying working directory…")}</p>}
+              {allowed && !projectFolder.loading && (!selection || staleDirectory) &&
+                <button type="button" onClick={() => { markStale(false); projectFolder.retry(); }}>
+                  {t("目录不可用 · 重试", "Folder unavailable · Retry")}
+                </button>}
+            </> : <button type="button" aria-label={t("选择目录", "Choose a directory")} onClick={() => menu.open("directory")}>
               <Icon name="folder" size={18} /><span>{remote && remote.host + " · "}{cwd || (needsRemote ? t("选择远程目录", "Choose a remote folder") : t("选择目录", "Choose a directory"))}</span><Icon name="next" size={16} />
-            </button>
+            </button>}
           </div>
           {locating && <p role="status">{t("正在确认项目目录…","Checking project folder…")}</p>}
           {projectError && <p role="alert">{t("项目目录不可用，请重新选择目录。","Project folder unavailable. Select a folder again.")}</p>}

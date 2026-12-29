@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { ProjectLaunch } from "../screens/NewDirectory";
 export type ProjectTarget = { cwd: string; workspaceId?: string };
 export const tabs = ["list", "codex", "status", "settings"] as const;
 export type Tab = (typeof tabs)[number];
@@ -11,10 +12,13 @@ function read() {
     const cwd = history.state?.terminalCwd;
     return { name, id, panel, terminalCwd: typeof cwd === "string" ? cwd : "~" };
   }
+  if (name === "new" && id === "project") {
+    return { name, id, panel, project: history.state?.jmuxProject as ProjectLaunch | undefined };
+  }
   if (name === "codex-remote" && id && mode && [id,mode].every(v=>/^[a-zA-Z0-9_-]+$/.test(v))) {
     return {name,id,thread:mode,panel,fromAgent:history.state?.jmuxRemoteChild === true};
   }
-  if (name === "new") return {name, id, panel, project: history.state?.project as ProjectTarget | undefined};
+  if (name === "new") return {name, id, panel, shortcut: history.state?.project as ProjectTarget | undefined};
   if (isTab(name)) return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
     try {
@@ -50,6 +54,10 @@ export function useNavigation() {
     );
     set(read());
   }
+  function openProject(project: ProjectLaunch) {
+    history.pushState({from:true, jmuxProject:project}, "", "#/new/project");
+    set(read());
+  }
   function panel(key: string) {
     history.pushState({ ...history.state, jmuxPanel: key }, "");
     set(read());
@@ -58,5 +66,5 @@ export function useNavigation() {
     if (route.panel || history.state?.from) history.back();
     else go(route.name === "codex-task" || route.name === "codex-remote" ? "codex" : "list", true);
   }
-  return { route, go, back, panel };
+  return { route, go, back, panel, openProject };
 }

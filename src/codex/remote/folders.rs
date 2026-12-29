@@ -96,11 +96,19 @@ pub(super) async fn identity(
     {
         return Err(denied());
     }
-    let mut current = root(path).ok_or_else(denied)?.to_owned();
+    let volume = if project.is_unc() {
+        wsl::unc_volume(path)
+    } else {
+        root(path)
+    };
+    let mut current = volume.ok_or_else(denied)?.to_owned();
     let mut ids = vec![json!(project.id)];
     let mut parts = path[current.len()..]
         .split(separator(path))
         .filter(|p| !p.is_empty());
+    if project.is_unc() && !parts.clone().all(|part| component(part, true)) {
+        return Err(denied());
+    }
     loop {
         let meta = client
             .request("fs/getMetadata", json!({"path":current}))
@@ -157,11 +165,7 @@ async fn browse(
         Some(s) => s,
     };
     let id = identity(client, project, current).await?;
-    let boundary = if project.account {
-        root(current).ok_or_else(denied)?
-    } else {
-        &project.cwd
-    };
+    let boundary = project.project_root(current).ok_or_else(denied)?;
     let page = client
         .request("fs/readDirectory", json!({"path":current}))
         .await?;
@@ -196,7 +200,7 @@ async fn browse(
         .collect();
     Ok(
         json!({"data":{"rootId":project.id,"home":home,"current":current,"directoryId":id,
-        "parent":parent(boundary,current),"platform":client.platform,"drives":drives,
+        "parent":parent(&boundary,current),"platform":client.platform,"drives":drives,
         "entries":entries,"exact":true,"suggestions":entries.iter().map(|v|&v["path"]).collect::<Vec<_>>(),
         "hasMore":names.len()>offset.saturating_add(50)}}),
     )
@@ -612,12 +616,20 @@ async fn launch_task(
     let thread = &reply["thread"];
     let id = thread["id"].as_str().ok_or_else(stale)?;
     super::super::validate_thread_id(id)?;
-    if thread["cwd"] != cwd {
+    let actual_cwd = thread["cwd"].as_str().ok_or_else(stale)?;
+    if !project.same_directory(actual_cwd, cwd) {
         return Err(stale());
     }
-    let key = thread_key(&project.id, id, cwd, project.account, false);
+    let key = thread_key(
+        &project.id,
+        id,
+        actual_cwd,
+        project.direct_thread_lookup(),
+        false,
+    );
+    let scope = control::Scope::for_folder(&state.codex, project, actual_cwd)?;
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
-    let rt = client.attach(id, session.user.id, scope);
+    let rt = client.attach(id, session.user.id, scope)?;
     Scope::remember_created(&rt, thread).await?;
     let _ = rt.subscribed.set(());
     let view = rt.bind(session)?;
@@ -646,7 +658,7 @@ async fn launch_task(
     .await;
     rt.release(&view);
     sent.map_err(|_| AppError::new(502, "OUTCOME_UNKNOWN", "远程任务已创建，请核对首轮。"))?;
-    if !project.account && cwd != project.cwd {
+    if !project.direct_thread_lookup() && cwd != project.cwd {
         state.db.set_config(
             &format!("remote-dir:{}:{}", project.id, digest(json!(cwd))),
             cwd,

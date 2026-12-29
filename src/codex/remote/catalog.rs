@@ -47,8 +47,10 @@ pub(super) struct Workspace {
     pub id: String,
     pub cwd: String,
     pub host: Option<Host>,
-    label: String,
-    alias: String,
+    pub wsl: Option<wsl::Origin>,
+    pub desktop_project_id: Option<String>,
+    pub(super) label: String,
+    pub(super) alias: String,
     pub host_key: String,
     pub paths: Vec<String>,
     pub account: bool,
@@ -60,6 +62,9 @@ impl Workspace {
         !self.cwd.is_empty() && !self.cwd.starts_with('/')
     }
     pub async fn connect(&self) -> Result<transport::Connection, AppError> {
+        if self.is_unc() {
+            return transport::connect_windows().await;
+        }
         let h = self.host.as_ref().ok_or_else(denied)?;
         let platform = (!self.cwd.is_empty()).then_some(self.windows());
         match h {
@@ -71,7 +76,38 @@ impl Workspace {
             Host::Wsl { guid, .. } => transport::connect_wsl(guid).await,
         }
     }
+    pub(super) fn is_unc(&self) -> bool {
+        matches!(self.wsl, Some(wsl::Origin::WindowsUnc(_)))
+    }
+    pub(super) fn direct_thread_lookup(&self) -> bool {
+        self.account || self.wsl.is_some()
+    }
+    pub(super) fn same_directory(&self, left: &str, right: &str) -> bool {
+        left == right || (self.is_unc() && wsl::same_unc_path(left, right))
+    }
+    pub(super) fn project_root(&self, path: &str) -> Option<String> {
+        if let Some(origin) = &self.wsl {
+            return self
+                .paths
+                .iter()
+                .filter_map(|root| {
+                    origin
+                        .match_depth(std::slice::from_ref(root), path)
+                        .map(|depth| (depth, origin.launch_path(root)))
+                })
+                .max_by_key(|(depth, _)| *depth)
+                .map(|(_, root)| root);
+        }
+        if self.account {
+            folders::root(path).map(str::to_owned)
+        } else {
+            Some(self.cwd.clone())
+        }
+    }
     pub fn contains(&self, path: &str) -> bool {
+        if let Some(origin) = &self.wsl {
+            return origin.match_depth(&self.paths, path).is_some();
+        }
         if self.account {
             folders::valid_path(path)
                 && (self.cwd.is_empty() || self.windows() != path.starts_with('/'))
@@ -80,15 +116,20 @@ impl Workspace {
         }
     }
     pub fn readable(&self) -> bool {
-        if self.account {
+        if self.account || self.wsl.is_some() {
             automatic_projects()
         } else {
             readable(&self.id)
         }
     }
     pub fn writable(&self) -> bool {
+        if !crate::capabilities::Capability::Task.enabled() {
+            return false;
+        }
+        if self.wsl.is_some() {
+            return automatic_projects();
+        }
         self.host.is_some()
-            && crate::capabilities::Capability::Task.enabled()
             && if self.account {
                 automatic_projects()
             } else {
@@ -99,11 +140,23 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
+        let kind = match &self.wsl {
+            Some(wsl::Origin::Native(_)) => "wsl",
+            Some(wsl::Origin::WindowsUnc(_)) => "wsl-unc",
+            None if matches!(self.host, Some(Host::Wsl { .. })) => "wsl",
+            None => "ssh",
+        };
+        let project_roots = self.wsl.as_ref().map(|origin| {
+            self.paths
+                .iter()
+                .map(|path| origin.launch_path(path))
+                .collect::<Vec<_>>()
+        });
+        json!({"id":self.id,"kind":kind,"projectRoots":project_roots,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"desktopProjectId":self.desktop_project_id,"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
     }
 }
 
-fn name<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn name<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
@@ -173,6 +226,7 @@ fn host_label(hosts: &[Value], id: &str) -> String {
 }
 
 // 主机不依赖已固定的项目。保存过的路径只用于选择代理启动命令和初始目录。
+#[cfg(test)]
 fn accounts(hosts: &[Value], projects: &[Value]) -> Vec<Workspace> {
     accounts_with_wsl(hosts, projects, wsl_hosts(projects))
 }
@@ -220,6 +274,8 @@ fn accounts_with_wsl(
                 alias,
                 host_key,
                 host: Some(host),
+                wsl: None,
+                desktop_project_id: None,
             }
         })
         .collect()
@@ -229,10 +285,11 @@ fn accounts_with_wsl(
 fn wsl_hosts(projects: &[Value]) -> std::collections::HashMap<String, Host> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let mut result = std::collections::HashMap::new();
-    if !projects
-        .iter()
-        .any(|p| name(p, "hostId").is_some_and(|s| s.starts_with("remote-wsl:")))
-    {
+    if !projects.iter().any(|p| {
+        name(p, "hostId").is_some_and(|s| {
+            s.starts_with("remote-wsl:") || s.starts_with("remote-ssh-discovered:wsl-")
+        })
+    }) {
         return result;
     }
     let Ok(root) = RegKey::predef(HKEY_CURRENT_USER)
@@ -271,10 +328,34 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     }
     let projects = data["remote-projects"].as_array();
     if automatic_projects() {
-        return Some(accounts(
-            hosts,
-            projects.map_or(&[], |p| &p[..p.len().min(1024)]),
-        ));
+        let projects = projects.map_or(&[][..], |p| &p[..p.len().min(1024)]);
+        let mut registered = wsl_hosts(projects);
+        registered.retain(|host, _| !wsl::native_connection_disabled(data, host));
+        let mut result = accounts_with_wsl(hosts, projects, registered);
+        let registry = wsl_hosts(projects);
+        result.extend(
+            wsl::projects(hosts, projects, &data["local-projects"], data)
+                .into_iter()
+                .filter_map(|mut project| {
+                    if let Some(wsl::Origin::Native(distribution)) = &project.wsl {
+                        if project
+                            .desktop_host
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("remote-wsl:"))
+                        {
+                            // Registered native connections use the desktop account view.
+                            return None;
+                        }
+                        let host = registry.get(&format!("remote-wsl:{distribution}"))?.clone();
+                        let identity = host.fingerprint();
+                        project.id = digest(json!([project.id, identity]));
+                        project.host_key = digest(json!([project.host_key, identity]));
+                        project.host = Some(host);
+                    }
+                    Some(project)
+                }),
+        );
+        return Some(result);
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;
     let mut seen = HashSet::new();
@@ -318,6 +399,8 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     desktop_host: None,
                     label: label.chars().take(120).collect(),
                     host,
+                    wsl: None,
+                    desktop_project_id: None,
                 })
             })
             .collect(),
@@ -352,19 +435,37 @@ fn sqlite_settings(home: &Path, path: &Path, labels: bool) -> Option<Value> {
     // 终端输入等授权检查无需读取会话归属表。
     let sql = if labels {
         "SELECT key,value FROM settings WHERE scope='global' AND key IN
-        ('local-projects','remote-projects','project-order','thread-project-assignments','thread-project-membership-host-ids')
+        ('local-projects','remote-projects','project-order','thread-project-assignments',
+         'thread-project-membership-host-ids','app-server-project-id-by-legacy-project-id-by-host')
         AND length(value)<=?1"
     } else {
-        "SELECT key,value FROM settings WHERE scope='global' AND key IN
-        ('remote-projects','codex-managed-remote-connections') AND length(value)<=?1"
+        "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
+        AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
+          (key='local-projects' OR key GLOB ?3)))"
     };
     let mut stmt = db.prepare(sql).ok()?;
-    let mut rows = stmt.query([LIMIT]).ok()?;
+    let mut rows = if labels {
+        stmt.query([LIMIT]).ok()?
+    } else {
+        stmt.query(rusqlite::params![
+            LIMIT,
+            automatic_projects(),
+            format!("{}*", wsl::CONNECTION_PREFERENCE)
+        ])
+        .ok()?
+    };
     let mut data = json!({});
     while let Some(row) = rows.next().ok()? {
         let key: String = row.get(0).ok()?;
         let value: String = row.get(1).ok()?;
-        data[key] = serde_json::from_str(&value).ok()?;
+        if matches!(
+            key.as_str(),
+            "remote-projects" | "codex-managed-remote-connections"
+        ) {
+            data[key] = serde_json::from_str(&value).ok()?;
+        } else if let Ok(value) = serde_json::from_str::<Value>(&value) {
+            data[key] = value;
+        }
     }
     Some(data)
 }
@@ -401,6 +502,8 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
                 account: false,
                 desktop_host: None,
                 host: source.host.clone(),
+                wsl: None,
+                desktop_project_id: None,
                 label: path.into(),
                 alias: source.alias.clone(),
                 host_key: source.host_key.clone(),
@@ -430,6 +533,89 @@ pub(super) fn settings(home: &Path, labels: bool) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn desktop_project_key(id: &str) -> String {
+    digest(json!(["desktop-local-project", id]))
+}
+
+fn windows_project_path(path: &str) -> Option<String> {
+    let path = path.replace('/', "\\");
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let root = folders::root(path)?;
+    if root == "/" {
+        return None;
+    }
+    let normalized = if path.len() == root.len() {
+        path
+    } else {
+        path.trim_end_matches('\\')
+    };
+    folders::valid_path(normalized).then(|| normalized.to_lowercase())
+}
+
+// The desktop catalogue is authoritative for the Projects view. Directory
+// authorization has already run before this metadata is used for grouping.
+fn apply_local_project_names(data: &Value, home: &Path, rows: &mut Vec<Value>) {
+    let Some(projects) = data["local-projects"].as_object() else {
+        return;
+    };
+    let legacy_ids = data["app-server-project-id-by-legacy-project-id-by-host"]
+        .as_object()
+        .and_then(|hosts| {
+            hosts.iter().find_map(|(key, value)| {
+                let path = key.strip_prefix("local:")?;
+                path.eq_ignore_ascii_case(home.to_str()?)
+                    .then_some(value)
+                    .and_then(Value::as_object)
+            })
+        });
+    let roots = projects
+        .iter()
+        .filter_map(|(id, project)| Some((id.as_str(), project["rootPaths"].as_array()?)))
+        .flat_map(|(id, roots)| {
+            roots
+                .iter()
+                .filter_map(move |root| Some((id, windows_project_path(root.as_str()?)?)))
+        })
+        .collect::<Vec<_>>();
+    rows.retain_mut(|row| {
+        let Some(thread) = row["id"].as_str() else { return false; };
+        let assignment = &data["thread-project-assignments"][thread];
+        let membership = &data["thread-project-membership-host-ids"][thread];
+        let preferred = (assignment["projectKind"] == "local" && (membership.is_null() || membership == "local"))
+            .then_some(assignment["projectId"].as_str())
+            .flatten();
+        let server = row["projectId"].as_str().map(|id| {
+            legacy_ids.and_then(|ids| ids.iter().find_map(|(legacy, current)| (current == id).then_some(legacy.as_str())))
+                .unwrap_or(id)
+        });
+        let by_root = || windows_project_path(row["cwd"].as_str()?).and_then(|cwd| {
+            roots.iter().filter(|(_, root)| folders::within(root, &cwd))
+                .max_by_key(|(_, root)| root.len()).map(|(id, _)| *id)
+        });
+        let lookup = |id| Some((id, name(projects.get(id)?, "name")?));
+        let Some((id, label)) = preferred.into_iter().chain(server).find_map(lookup)
+            .or_else(|| by_root().and_then(lookup)) else { return false; };
+        let local_roots = projects[id]["rootPaths"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str)
+            .filter(|path| windows_project_path(path).is_some() || wsl::unc(path).is_some())
+            .map(|path| {
+                if windows_project_path(path).is_some() {
+                    path.strip_prefix(r"\\?\").unwrap_or(path)
+                } else {
+                    path
+                }
+            }).collect::<Vec<_>>();
+        row["desktopProject"] = json!({"id":desktop_project_key(id),"name":label.chars().take(120).collect::<String>(),"roots":local_roots});
+        true
+    });
+}
+
+pub(super) fn label_local_tasks(data: &Value, home: &Path, rows: &mut Vec<Value>) {
+    if automatic_projects() {
+        apply_local_project_names(data, home, rows);
+    }
 }
 
 fn allowlist(input: &str) -> Option<HashSet<&str>> {
@@ -511,6 +697,41 @@ pub(crate) fn list_local() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_desktop_assignment_survives_a_project_root_move() {
+        let home = Path::new(r"C:\fixture\.codex");
+        let data = json!({
+            "local-projects":{
+                "legacy":{"name":"二维码生产","rootPaths":[r"\\wsl.localhost\Ubuntu\home\repo"]},
+                "keep":{"name":"工具排查","rootPaths":[r"C:\Documents\tools"]}
+            },
+            "thread-project-assignments":{
+                "old-drive":{"projectKind":"local","projectId":"legacy"},
+                "other-host":{"projectKind":"remote","projectId":"legacy"}
+            },
+            "app-server-project-id-by-legacy-project-id-by-host":{
+                "local:C:\\fixture\\.codex":{"legacy":"server-project"}
+            }
+        });
+        let mut rows = vec![
+            json!({"id":"old-drive","cwd":r"D:\old\repo"}),
+            json!({"id":"assigned-by-server","projectId":"server-project"}),
+            json!({"id":"other-host","cwd":r"D:\old\repo"}),
+            json!({"id":"unassigned","cwd":r"D:\old\repo"}),
+            json!({"id":"current-root","cwd":r"\\?\C:\Documents\tools\src"}),
+            json!({"id":"adjacent","cwd":r"C:\Documents\tools-old"}),
+        ];
+        apply_local_project_names(&data, home, &mut rows);
+        for row in &rows[..2] {
+            assert_eq!(row["desktopProject"]["id"], desktop_project_key("legacy"));
+            assert_eq!(row["desktopProject"]["name"], "二维码生产");
+        }
+        assert_eq!(rows[0]["cwd"], r"D:\old\repo");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["id"], "current-root");
+        assert_eq!(rows[2]["desktopProject"]["name"], "工具排查");
+    }
+
     #[test]
     fn desktop_sqlite_replaces_stale_json() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

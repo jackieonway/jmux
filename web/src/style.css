@@ -617,6 +617,7 @@ nav button[aria-current] svg {
 }
 .project-toggle .project-name { min-width: 0; white-space: normal; overflow-wrap: anywhere; font-weight: 650; color: var(--ink); }
 .project-location { direction: rtl; text-align: left; }
+.workspace-field > code { overflow-wrap: anywhere; font-size: 12px; color: var(--sub); }
 .initial-prompt { min-width: 0; display: grid; gap: 6px; }
 .initial-prompt .suggestions { max-height: min(32dvh, 220px); }
 .project-toggle > :last-child { flex: none; }

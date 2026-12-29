@@ -242,20 +242,31 @@ async fn connect(
 ) -> Result<Arc<Runtime>, AppError> {
     let mut connection = p.connect().await?;
     if let Some(binding) = client.agents.lookup(user, key) {
-        if thread_key(&p.id, &binding.id, &binding.cwd, p.account, false) != key
-            || (!p.account && !p.paths.contains(&binding.cwd))
+        let known_folder = if p.wsl.is_some() {
+            p.contains(&binding.cwd)
+        } else {
+            p.account || p.paths.contains(&binding.cwd)
+        };
+        if thread_key(
+            &p.id,
+            &binding.id,
+            &binding.cwd,
+            p.direct_thread_lookup(),
+            false,
+        ) != key
+            || !known_folder
             || (p.account && (connection.platform == "windows") == binding.cwd.starts_with('/'))
         {
             return Err(denied());
         }
         let scope = Scope::for_folder(client, p, &binding.cwd)?;
-        let next = connection.attach(&binding.id, user, scope);
+        let next = connection.attach(&binding.id, user, scope)?;
         binding.bind(&next)?;
         return Ok(next);
     }
     let (id, cwd, _) = find_thread(&mut connection, p, key, false).await?;
     let scope = Scope::for_folder(client, p, &cwd)?;
-    Ok(connection.attach(&id, user, scope))
+    connection.attach(&id, user, scope)
 }
 
 async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {

@@ -56,7 +56,10 @@ impl Index {
             else {
                 return;
             };
-            let key = digest(json!([host, id]));
+            let key = host.map_or_else(
+                || catalog::desktop_project_key(id),
+                |host| digest(json!([host, id])),
+            );
             let mut project = json!({"id":key,"name":name,"order":order.get(id)});
             for root in roots.iter().filter_map(Value::as_str) {
                 if root.starts_with('/')
@@ -156,18 +159,38 @@ impl Index {
     }
 }
 
-pub(in crate::codex) async fn local(client: &CodexTasks, rows: &mut [Value]) {
+pub(in crate::codex) async fn local(client: &CodexTasks, rows: &mut Vec<Value>) {
     if rows.is_empty() {
         return;
     }
-    let Some(index) = Index::load(client, None).await else {
+    let Some(home) = client
+        .socket_path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_owned)
+    else {
         return;
     };
+    let path = home.clone();
+    let Ok(Some(settings)) =
+        tokio::task::spawn_blocking(move || catalog::settings(&path, true)).await
+    else {
+        return;
+    };
+    catalog::label_local_tasks(&settings, &home, rows);
+    let index = Index::new(&settings, None);
     for row in rows {
-        if let (Some(id), Some(cwd)) = (row["id"].as_str(), row["cwd"].as_str()) {
-            if let Some(project) = index.find(id, cwd) {
-                row["desktopProject"] = project;
-            }
+        let (Some(id), Some(cwd)) = (row["id"].as_str(), row["cwd"].as_str()) else {
+            continue;
+        };
+        let Some(project) = index.find(id, cwd) else {
+            continue;
+        };
+        if row["desktopProject"].is_null() {
+            row["desktopProject"] = project;
+        } else if row["desktopProject"]["id"] == project["id"] {
+            row["desktopProject"]["order"] = project["order"].clone();
+            row["desktopProject"]["root"] = project["root"].clone();
         }
     }
 }

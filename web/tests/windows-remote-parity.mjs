@@ -97,7 +97,7 @@ await run(async ({ browser, base, state }) => {
   await p.locator(".remote-project").filter({hasText:"atlas-web"}).locator(".project-toggle").click();
   const other = p.locator(".remote-project").filter({hasText:"older-project"});
   await other.locator(".project-toggle").click();
-  await other.getByText("/work/older-project", {exact:true}).waitFor();
+  await other.locator(".project-location").filter({hasText:"/work/older-project"}).waitFor();
   assert.equal(await p.locator(".remote-project").count(), 2);
   assert.equal(await p.locator(".remote-project .task-card").count(), 2);
   await p.locator(".remote-project .task-card").filter({hasText:title}).click();

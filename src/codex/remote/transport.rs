@@ -1,4 +1,4 @@
-//! Windows 远程项目。SSH 或 WSL 子进程与 WebSocket 由同一个 Connection 持有。
+//! Windows 远程项目的 SSH、WSL 和本机控制端点。
 use crate::{config::RUNNING_VERSION, errors::AppError};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
@@ -9,8 +9,8 @@ use std::{
     process::Stdio,
 };
 use tokio::{
-    io::{join, Join},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{join, AsyncRead, AsyncWrite},
+    process::{Child, Command},
 };
 use tokio_tungstenite::{
     client_async_with_config,
@@ -25,15 +25,17 @@ const LIMIT: usize = 32 * 1024 * 1024;
 // 远端命令不拼接主机、密钥、线程或请求内容。仅缺少 PATH 入口时使用登录 shell。
 const PROXY: &str = "if command -v codex >/dev/null 2>&1; then exec codex app-server proxy; else exec bash -lc 'exec codex app-server proxy'; fi";
 
-type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+type Socket = WebSocketStream<Box<dyn Stream>>;
 pub(super) struct Connection {
     socket: Socket,
     pub platform: String,
     pub home: Option<String>,
     codex_home: Option<String>,
     next_id: i64,
-    // 超时、握手失败和调用方取消都会释放管道并终止本次代理进程。
-    _process: Child,
+    // 超时、握手失败和调用方取消都会释放本次代理。
+    proxy: Option<Child>,
 }
 
 fn offline() -> AppError {
@@ -221,17 +223,33 @@ pub(super) async fn connect(
     Ok(conn)
 }
 
+pub(super) async fn connect_windows() -> Result<Connection, AppError> {
+    let client = crate::codex::CodexTasks::new();
+    let stream = crate::codex::connect_control(&client.socket_path).await?;
+    let connection = handshake_stream(Box::new(stream), None).await?;
+    if connection.platform != "windows" {
+        return Err(offline());
+    }
+    Ok(connection)
+}
+
 async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
-    let mut process = cmd.spawn().map_err(|_| offline())?;
-    let stdout = process.stdout.take().ok_or_else(offline)?;
-    let stdin = process.stdin.take().ok_or_else(offline)?;
+    let mut proxy = cmd.spawn().map_err(|_| offline())?;
+    let stdout = proxy.stdout.take().ok_or_else(offline)?;
+    let stdin = proxy.stdin.take().ok_or_else(offline)?;
+    handshake_stream(Box::new(join(stdout, stdin)), Some(proxy)).await
+}
+
+async fn handshake_stream(
+    stream: Box<dyn Stream>,
+    proxy: Option<Child>,
+) -> Result<Connection, AppError> {
     let config = WebSocketConfig::default()
         .max_frame_size(Some(LIMIT))
         .max_message_size(Some(LIMIT));
-    let (mut socket, _) =
-        client_async_with_config("ws://localhost/", join(stdout, stdin), Some(config))
-            .await
-            .map_err(|_| offline())?;
+    let (mut socket, _) = client_async_with_config("ws://localhost/", stream, Some(config))
+        .await
+        .map_err(|_| offline())?;
     send(
         &mut socket,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize",
@@ -258,7 +276,7 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
         home,
         codex_home: hello["codexHome"].as_str().map(str::to_owned),
         next_id: 2,
-        _process: process,
+        proxy,
     })
 }
 
@@ -329,14 +347,17 @@ impl Connection {
         id: &str,
         user: i64,
         mut scope: super::Scope,
-    ) -> std::sync::Arc<crate::codex::runtime::Runtime> {
+    ) -> Result<std::sync::Arc<crate::codex::runtime::Runtime>, AppError> {
+        if self.proxy.is_none() && self.platform != "windows" {
+            return Err(offline());
+        }
         scope.remote_codex_home = self.codex_home;
-        crate::codex::runtime::Runtime::attach_stream(
+        Ok(crate::codex::runtime::Runtime::attach_stream(
             self.socket,
             id,
             Some(user),
-            Some((scope, self._process)),
-        )
+            Some((scope, self.proxy)),
+        ))
     }
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
         if !allowed(method) {

@@ -14,7 +14,6 @@ const base = "/api/jmux/codex-remote";
 export type Workspace = {
   id: string;
   label: string;
-  path?: string;
   host: string;
   hostKey?: string;
   available: boolean;
@@ -23,7 +22,12 @@ export type Workspace = {
   archiveRead?: boolean;
   archiveWrite?: boolean;
   platform?: string;
+  kind?: 'ssh' | 'wsl' | 'wsl-unc';
+  projectRoots?: string[] | null;
+  path?: string | null;
   account?: boolean;
+  showEmpty?: boolean;
+  desktopProjectId?: string | null;
 };
 type Thread = { desktopProject?: DesktopProject; id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
 
@@ -307,7 +311,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   };
 }
 
-export function ProjectName({ name, host, t }: { name: string; host?: string; t: Translate }) {
+export function ProjectName({ name, host, kind, t }: { name: string; host?: string; kind?: Workspace["kind"]; t: Translate }) {
   const tone = host && Array.from(host).reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) >>> 0, 0) % 3;
   return (
     <span className="project-identity">
@@ -315,11 +319,13 @@ export function ProjectName({ name, host, t }: { name: string; host?: string; t:
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round">
           <path d="M2.5 7a3 3 0 0 1 3-3h4l2.5 2.5h6.5a3 3 0 0 1 3 3V17a3 3 0 0 1-3 3h-13a3 3 0 0 1-3-3zM3 10h18"/>
         </svg>
-        {host && <svg className="project-globe" data-tone={tone} viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.45">
-          <circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="2.7" ry="6.5"/><path d="M2 8h12"/>
-        </svg>}
+        {kind === "wsl-unc" || !host
+          ? <span className="project-device" data-wsl={kind === "wsl-unc"}><Icon name={kind === "wsl-unc" ? "link" : "monitor"} size={12}/></span>
+          : <svg className="project-globe" data-tone={kind === "wsl" ? 2 : tone} viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.45">
+            <circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="2.7" ry="6.5"/><path d="M2 8h12"/>
+          </svg>}
       </span>
-      <span className="sr-only">{host ? t("远程项目", "Remote project") : t("本地项目", "Local project")}</span>
+      <span className="sr-only">{kind === "wsl-unc" ? t("WSL 连接目录", "WSL linked folder") : host ? t("远程项目", "Remote project") : t("本地项目", "Local project")}</span>
       <bdi className="project-name truncate">{name}</bdi>
       {host && <bdi className="project-host truncate">{host}</bdi>}
     </span>
@@ -337,7 +343,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
   selection: RemoteSelection; server: Server; t: Translate; back: () => void;
 }) {
   const { workspace, thread, archived } = selection;
-  const scope = (cwd?: string) => <ProjectName name={thread.desktopProject?.name || (workspace.account && cwd) || workspace.label} host={workspace.host} t={t}/>;
+  const scope = (cwd?: string) => <ProjectName name={thread.desktopProject?.name || (workspace.account && cwd) || workspace.label} host={workspace.host} kind={workspace.kind} t={t}/>;
   const [version, refresh] = useState(0);
   const [released, leave] = useState(false);
   const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + (archived ? "?archived=true" : "");

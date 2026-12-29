@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { fileURLToPath } from "node:url";
 import { readFile, readdir, mkdir } from "node:fs/promises";
 const root = new URL("../desktop-dist/", import.meta.url);
 const resources = await readdir(new URL("assets/", root));
@@ -35,7 +36,7 @@ try {
         resources.map((n) => "assets/" + n).includes(path),
     );
     return route.fulfill({
-      path: decodeURIComponent(new URL(path, root).pathname),
+      path: fileURLToPath(new URL(path, root)),
     });
   });
   await page.addInitScript(() => {

@@ -15,8 +15,12 @@ export type RemoteRoot = {
   writable: boolean;
   platform: "windows" | "linux" | "unknown";
   account?: boolean;
+  kind?: "ssh" | "wsl" | "wsl-unc";
 };
 type Root = { id?: string; path: string; remote?: RemoteRoot };
+export type ProjectRoot = { path: string; remote?: RemoteRoot };
+export type ProjectLaunch = { name: string; roots: ProjectRoot[] };
+
 export type Selection = {
   cwd: string;
   directoryId?: string;
@@ -82,6 +86,37 @@ export function useLocalHome(enabled: boolean, windows: boolean) {
   const page = result?.data?.data;
   const valid = page && typeof page.home === "string" && Array.isArray(page.suggestions);
   return { page: valid ? page : undefined, loading: !result, retry: () => refresh(n => n + 1) };
+}
+
+export function useProjectFolder(
+  target: ProjectRoot | undefined, windows: boolean, home: ReturnType<typeof useLocalHome>,
+) {
+  const [attempt, refresh] = useState(0);
+  const remote = target?.remote;
+  const platformWindows = remote ? remote.platform === "windows" : windows;
+  const path = target?.path ?? "";
+  const localRoot = (home.page?.roots ?? []).filter(root => contains(root.path, path, true))
+    .sort((a,b) => b.path.length - a.path.length)[0];
+  const remoteRoot = remote && {id:remote.id,path,remote};
+  const requestRoot = remoteRoot || localRoot;
+  const enabled = !!target && (remote ? remote.writable && remote.available : !windows || !!localRoot);
+  const reply = useQuery<{data:Page}>(enabled ? directoryUrl(platformWindows,requestRoot,path) : "", attempt);
+  const data = reply?.data?.data;
+  const current = typeof data?.current === "string" ? data.current
+    : !remote && !windows && data?.suggestions?.includes(path) ? path : undefined;
+  const samePath = current && (remote?.kind === "wsl-unc" ? current === path
+    : normalized(current, platformWindows) === normalized(path, platformWindows));
+  const found = !!current && samePath &&
+    (!remote || data?.platform === remote.platform && data?.rootId === remote.id) &&
+    (!localRoot || remote || data?.rootId === localRoot.id) &&
+    (remote || windows ? data?.exact === true && !!data.directoryId : data?.exact !== false);
+  const selection: Selection | undefined = found ? {
+    cwd:current, directoryId:data?.directoryId, rootId:requestRoot?.id, remote,
+  } : undefined;
+  return {
+    selection, loading: !!target && (enabled ? !reply : !remote && windows && home.loading),
+    retry: () => { refresh(n=>n+1); if (!remote && !localRoot) home.retry(); },
+  };
 }
 
 // 快捷入口只携带目录和主机标识，按当前授权重新取得目录身份。
