@@ -43,13 +43,14 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     config = (data / "jmux.env").read_text(encoding="utf8")
     assert "JMUX_TERMINAL_WRITE=1" in config and str(project) in config
     assert f"127.0.0.1:{port}".encode() in run("status")
-    # 即使清空 PATH，已注册的 Codex 桌面包仍可提供 CLI。用不可运行的
-    # 本地入口隔离版本探测失败场景，避免意外调用用户的桌面包。
+    # 损坏的 PATH 入口不能遮住可用的桌面包。没有桌面包时仍报告缺失。
+    desktop_only = run("doctor", code=1)
     invalid_cli = root / "codex.exe"
     invalid_cli.write_bytes(b"invalid fixture")
     missing = run("doctor", code=1)
     invalid_cli.unlink()
-    assert b"warn  codex" in missing and b"warn  claude" in missing
+    expected = b"ok    codex (exe)" if b"ok    codex (exe)" in desktop_only else b"warn  codex"
+    assert expected in missing and b"warn  claude" in missing
     node = shutil.which("node.exe")
     assert node
     for cli,name,entry in [("codex","@openai/codex","bin/codex.js"),("claude","@anthropic-ai/claude-code","cli.js")]:
@@ -60,6 +61,10 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     env["PATH"]=tmp+os.pathsep+str(Path(node).parent)
     report = run("doctor", JMUX_READ_ONLY="1")
     assert b"skip" in report and b"false" in report
+    if b"ok    codex (exe)" in desktop_only:
+        assert b"ok    codex (exe)" in report
+    else:
+        assert b"ok    codex (npm) 1.2.3" in report
     # 模拟托盘创建的配置和一条在 TLS 握手时断开的公网入口，不连接真实站点。
     def respond(listener, health):
         with listener.accept()[0] as conn:

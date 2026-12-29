@@ -2,7 +2,7 @@
 use crate::config;
 use std::{env, io, path::PathBuf, process::Command};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub exe: PathBuf,
     pub script: Option<PathBuf>,
@@ -46,29 +46,37 @@ fn native(dirs: &[PathBuf], cli: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn npm(dir: &std::path::Path, cli: &str, node: Option<&std::path::Path>) -> Option<Program> {
-    let (name, entry) = match cli {
-        "codex" => ("@openai/codex", "bin/codex.js"),
-        "claude" => ("@anthropic-ai/claude-code", "cli.js"),
+fn npm_entry(dir: &std::path::Path, cli: &str) -> Option<PathBuf> {
+    let name = match cli {
+        "codex" => "@openai/codex",
+        "claude" => "@anthropic-ai/claude-code",
         _ => return None,
     };
     let package = dir.join("node_modules").join(name);
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
     let bin = manifest["bin"][cli].as_str()?;
-    if manifest["name"] == name
-        && cli == "claude"
-        && bin.strip_prefix("./").unwrap_or(bin) == "bin/claude.exe"
-    {
-        let exe = package.join("bin/claude.exe");
-        return config::executable(&exe).then_some(Program { exe, script: None });
-    }
-    let script = package.join(entry);
+    let entry = bin.strip_prefix("./").unwrap_or(bin);
     if manifest["name"] != name
-        || bin.strip_prefix("./").unwrap_or(bin) != entry
-        || !script.is_file()
+        || !matches!(
+            (cli, entry),
+            ("codex", "bin/codex.js") | ("claude", "bin/claude.exe" | "cli.js")
+        )
     {
         return None;
+    }
+    let path = package.join(entry);
+    path.is_file().then_some(path)
+}
+
+#[cfg(windows)]
+fn npm(dir: &std::path::Path, cli: &str, node: Option<&std::path::Path>) -> Option<Program> {
+    let script = npm_entry(dir, cli)?;
+    if script.extension().is_some_and(|ext| ext == "exe") {
+        return Some(Program {
+            exe: script,
+            script: None,
+        });
     }
     Some(Program {
         exe: node?.into(),
@@ -99,7 +107,7 @@ fn search(cli: &str, groups: &[Vec<PathBuf>]) -> Option<Program> {
     None
 }
 
-pub fn resolve(cli: &str) -> Option<Program> {
+fn search_dirs(cli: &str) -> [Vec<PathBuf>; 3] {
     let paths = |key: &str| {
         env::split_paths(&env::var_os(key).unwrap_or_default())
             .filter(|p| p.is_absolute())
@@ -131,7 +139,95 @@ pub fn resolve(cli: &str) -> Option<Program> {
             codex_home.join("packages/standalone/current/bin"),
         ]);
     }
-    let found = search(cli, &[paths("JMUX_CLI_PATH"), paths("PATH"), known]);
+    [paths("JMUX_CLI_PATH"), paths("PATH"), known]
+}
+
+#[cfg(windows)]
+static CONTROL: tokio::sync::OnceCell<Option<Program>> = tokio::sync::OnceCell::const_new();
+
+#[cfg(windows)]
+pub async fn codex_control() -> Option<&'static Program> {
+    CONTROL.get_or_init(find_control).await.as_ref()
+}
+
+#[cfg(windows)]
+pub fn control_exe() -> Option<&'static std::path::Path> {
+    CONTROL.get()?.as_ref().map(|p| p.exe.as_path())
+}
+
+#[cfg(windows)]
+async fn find_control() -> Option<Program> {
+    let [manual, path, known] = search_dirs("codex");
+    let packages = crate::codex::codex_home().join("packages");
+    let managed = vec![
+        packages.join("app-server-daemon/current/bin"),
+        packages.join("standalone/current/bin"),
+    ];
+    let desktop = crate::codex::desktop::package_dir()
+        .map(|dir| vec![dir.join("resources")])
+        .unwrap_or_default();
+    let mut tried = std::collections::HashSet::new();
+    for dirs in [manual, managed, path, known, desktop] {
+        let native = dirs.iter().map(|dir| dir.join("codex.exe"));
+        let bundled = dirs.iter().filter_map(|dir| npm_codex(dir));
+        for exe in native.chain(bundled) {
+            if !exe.is_absolute() || !config::executable(&exe) || !tried.insert(exe.clone()) {
+                continue;
+            }
+            let program = Program { exe, script: None };
+            if supports_proxy(&program).await {
+                return Some(program);
+            }
+        }
+    }
+    None
+}
+
+// 官方 npm 包可能将平台依赖安装在自身目录或提升到同一 node_modules。
+#[cfg(windows)]
+fn npm_codex(dir: &std::path::Path) -> Option<PathBuf> {
+    let modules = dir.join("node_modules");
+    let package = modules.join("@openai/codex");
+    npm_entry(dir, "codex")?;
+    [package.join("node_modules"), modules]
+        .into_iter()
+        .find_map(|root| {
+            let platform = root.join("@openai/codex-win32-x64");
+            let meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(platform.join("package.json")).ok()?).ok()?;
+            if meta["name"] != "@openai/codex" {
+                return None;
+            }
+            let vendor = platform.join("vendor/x86_64-pc-windows-msvc");
+            native(&[vendor.join("bin"), vendor.join("codex")], "codex")
+        })
+}
+
+#[cfg(windows)]
+async fn supports_proxy(program: &Program) -> bool {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::from(program.command());
+    cmd.args(["app-server", "proxy", "--help"])
+        .current_dir(env::temp_dir())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await,
+        Ok(Ok(out)) if out.status.success()
+            && String::from_utf8_lossy(&out.stdout).split_whitespace().any(|s| s == "--sock")
+    )
+}
+
+pub fn resolve(cli: &str) -> Option<Program> {
+    #[cfg(windows)]
+    if cli == "codex" {
+        if let Some(Some(program)) = CONTROL.get() {
+            return Some(program.clone());
+        }
+    }
+    let found = search(cli, &search_dirs(cli));
     #[cfg(windows)]
     if cli == "codex" && found.is_none() {
         // 仅在未安装独立 CLI 时使用当前用户注册的官方桌面包。保留原有显式路径优先级。
@@ -146,6 +242,9 @@ pub fn resolve(cli: &str) -> Option<Program> {
 #[cfg(windows)]
 pub async fn version(cli: &str) -> Option<(&'static str, String)> {
     use std::process::Stdio;
+    if cli == "codex" {
+        codex_control().await;
+    }
     let p = resolve(cli)?;
     let source = if p.script.is_some() { "npm" } else { "exe" };
     let mut cmd = tokio::process::Command::from(p.command());

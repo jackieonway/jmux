@@ -177,7 +177,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   }
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
   type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
-  const groups: (Group | {more: Workspace})[] = [...localGroups].map(([key, rows], index) => ({
+  const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
     key, rows, name: names[index] || t("未分组", "Ungrouped"),
   }));
   for (const workspace of remote.projects) {
@@ -195,7 +195,6 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       for (const [path, project] of byPath) {
         groups.push({key:JSON.stringify([workspace.id, path]), name:labels[index++], rows:project, workspace});
       }
-      if (remote.pages.get(workspace.id)?.data?.nextCursor) groups.push({more:workspace});
     }
   }
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
@@ -282,14 +281,6 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         <p className="sub text-center">{t("没有匹配的任务", "No matches")}</p>
       )}
       {groups.map(group => {
-        if ("more" in group) {
-          const page = remote.pages.get(group.more.id);
-          return <button type="button" className="notice" key={"more:" + group.more.id}
-            disabled={page?.moreBusy} onClick={() => remote.more(group.more)}>
-            {page?.moreBusy ? t("正在读取…", "Loading…") : page?.moreError ? t("读取失败 · 重试", "Could not load · Retry") : t("更早会话", "Older sessions")}
-            {" · "}<bdi>{group.more.host}</bdi>
-          </button>;
-        }
         const { key, name, rows, workspace } = group;
         const page = workspace ? remote.pages.get(workspace.id) : undefined;
         const section = (workspace ? "remote:" : "local:") + key;

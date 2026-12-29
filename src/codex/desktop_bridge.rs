@@ -141,6 +141,7 @@ pub(super) async fn forward(generation: [u32; 5]) -> io::Result<()> {
     })
     .await?;
     drop(pins); // 官方代理已独立持有同代端点。
+    let mut connected = None;
     let mut input = input()?;
     let output = output()?;
     let mut deadline = Instant::now() + IDLE;
@@ -171,6 +172,9 @@ pub(super) async fn forward(generation: [u32; 5]) -> io::Result<()> {
                     Message::Frame(_) => return Err(invalid()),
                 };
                 let msg = packet(raw)?;
+                if connected.is_none() {
+                    connected = super::desktop::mark_connected(generation).ok();
+                }
                 timed(async {
                     let (tx, rx) = oneshot::channel();
                     output.send((msg, tx)).await.map_err(|_| closed())?;

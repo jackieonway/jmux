@@ -80,12 +80,13 @@ await run(async ({ browser, base, state }) => {
     await p.screenshot({ path: join(preview, "remote-parity-" + name + ".png"), animations: "disabled" });
   };
   await p.goto(base + "/#/codex");
-  const earlier = button("更早会话 · " + workspace.host);
-  await earlier.waitFor();
+  await p.getByText("远程内容加载失败，请检查连接。").waitFor();
+  assert.equal(await button("更早会话 · " + workspace.host).count(), 0);
+  await button("重试").click();
+  await p.locator(".remote-project").filter({hasText:"older-project"}).waitFor();
   await button("已归档").click();
   // 即使首个批次没有可展示的记录，也能继续加载归档。
   await p.locator(".archive-summary").waitFor();
-  await earlier.click();
   await p.locator(".remote-project .project-toggle").click();
   await p.getByText("其他目录的归档会话").click();
   await p.getByText("远程归档正文").waitFor();
@@ -93,9 +94,7 @@ await run(async ({ browser, base, state }) => {
   assert.equal(posts.length, 0);
   await button("返回会话列表").click();
   await button("未归档").click();
-  await p.locator(".remote-project .project-toggle").click();
-  await earlier.click();
-  await button("读取失败 · 重试 · " + workspace.host).click();
+  await p.locator(".remote-project").filter({hasText:"atlas-web"}).locator(".project-toggle").click();
   const other = p.locator(".remote-project").filter({hasText:"older-project"});
   await other.locator(".project-toggle").click();
   await other.getByText("/work/older-project", {exact:true}).waitFor();

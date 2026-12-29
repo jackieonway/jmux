@@ -137,14 +137,13 @@ impl CodexTasks {
 
 pub(super) async fn connect_control(path: &Path) -> Result<ControlStream, AppError> {
     let held = pin(path)?;
-    let cli = crate::provider_cli::resolve("codex").ok_or_else(codex_offline)?;
-    if cli.script.is_some() {
-        return Err(AppError::new(
+    let cli = crate::provider_cli::codex_control().await.ok_or_else(|| {
+        AppError::new(
             503,
             "CODEX_UNSUPPORTED",
-            "控制代理需要 Windows 原生 Codex 可执行文件。",
-        ));
-    }
+            "未找到支持 app-server proxy --sock 的原生 Codex。",
+        )
+    })?;
     let mut process = tokio::process::Command::from(cli.command());
     let mut child = process
         .args(["app-server", "proxy", "--sock"])

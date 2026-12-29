@@ -264,27 +264,24 @@ pub(crate) async fn summary(
         let mut params = list_params(&group_paths.concat());
         params["archived"] = json!(archived);
         let mut groups = vec![Vec::new(); projects.len()];
-        let mut more = false;
-        for _ in 0..32 {
+        let mut cursors = HashSet::new();
+        loop {
             let page = client.request("thread/list", params.clone()).await?;
+            check_page(&page, params["cursor"].as_str())?;
             for ((p, paths), entries) in projects.iter().zip(&group_paths).zip(&mut groups) {
-                if !archived && entries.len() > 100 {
-                    continue;
-                }
                 entries.extend(
                     scoped_rows(&page, &p.id, Selection::Directories(paths), archived)?
                         .into_iter()
                         .map(|r| r.public),
                 );
             }
-            more = page["nextCursor"].is_string();
-            if !more || (!archived && groups.iter().all(|g| g.len() > 100)) {
+            let Some(cursor) = page["nextCursor"].as_str() else {
                 break;
-            }
-            if page["nextCursor"] == params["cursor"] {
+            };
+            if !cursors.insert(cursor.to_owned()) {
                 return Err(invalid());
             }
-            params["cursor"] = page["nextCursor"].clone();
+            params["cursor"] = json!(cursor);
         }
         let allowed = catalog::authorized(&state).await?;
         let mut result = Vec::new();
@@ -294,11 +291,7 @@ pub(crate) async fn summary(
             }
             let mut seen = HashSet::new();
             threads.retain(|row| seen.insert(row["id"].clone()));
-            let truncated = more || (!archived && threads.len() > 100);
-            if !archived {
-                threads.truncate(100);
-            }
-            result.push(json!({"id":project.id,"threads":threads,"hasMore":truncated}));
+            result.push(json!({"id":project.id,"threads":threads,"hasMore":false}));
         }
         Ok(json!({"archived":archived,"projects":result}))
     };

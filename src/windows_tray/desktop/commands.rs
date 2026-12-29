@@ -13,6 +13,7 @@ use std::collections::HashMap;
 )]
 pub(super) enum Request {
     Status,
+    PickCliFolder,
     Firewall,
     Check,
     Pair,
@@ -151,14 +152,50 @@ fn status() -> Value {
     let [path, server, port, subdomain] = tunnel::KEYS.map(env);
     json!({
         "ready":app.is_some(),"problem":host().status.lock().unwrap().clone(),
+        "desktopShared":app.as_ref().is_some_and(|s| crate::codex::desktop::connected(&s.codex)),
         "computer":std::env::var("COMPUTERNAME").unwrap_or_else(|_|"本机".into()),"version":config::RUNNING_VERSION,
         "origin":env("PUBLIC_ORIGIN"),"rp":env("RP_ID"),"port":cfg.port,"bind":cfg.bind_host,
         "paused":app.is_some_and(|s|s.paused()),"devices":devices,"sessions":sessions,"flags":flags,
         "startup":autostart::active(),
-        "tools":tools,"overrides":overrides,"dataDir":config::data_dir(),
+        "tools":tools,"codexExe":crate::provider_cli::control_exe(),"overrides":overrides,"dataDir":config::data_dir(),
         "env":fields,
         "tunnel":{"enabled":env("JMUX_FRPC_ENABLED")=="1","path":path,"server":server,"port":port,"subdomain":subdomain,"status":tunnel::status()}
     })
+}
+
+fn pick_cli_folder(window: &WebviewWindow) -> Result<Value, String> {
+    use windows::{
+        core::{w, HRESULT},
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            UI::Shell::{
+                FileOpenDialog, IFileOpenDialog, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
+                FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            },
+        },
+    };
+    let owner = window.hwnd().map_err(|_| "无法获取管理窗口。")?;
+    // SAFETY: 在 WebView2 的 STA 线程上运行模态对话框，复制路径后释放 Shell 分配的内存。
+    let choose = || unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetTitle(w!("选择 CLI 所在文件夹"))?;
+        dialog.Show(Some(HWND(owner.0)))?;
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok::<_, windows::core::Error>(text)
+    };
+    match choose() {
+        Ok(Ok(path)) if !path.contains(';') => Ok(Value::String(path)),
+        Ok(_) => Err("请选择不含分号的有效文件夹。".into()),
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(Value::Null),
+        Err(_) => Err("无法选择文件夹，请手动输入 CLI 搜索路径。".into()),
+    }
 }
 
 fn service() -> Result<Arc<AppState>, String> {
@@ -275,6 +312,16 @@ pub(super) async fn run(
 ) -> Result<Value, String> {
     use Request::*;
     match request {
+        PickCliFolder => {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let owner = window.clone();
+            window
+                .run_on_main_thread(move || {
+                    let _ = send.send(pick_cli_folder(&owner));
+                })
+                .map_err(|_| "无法打开文件夹选择窗口。")?;
+            return receive.await.map_err(|_| "文件夹选择已中断。")?;
+        }
         WatchExit { channel } => {
             let listener = channel.channel_on(window.as_ref().clone());
             let old = std::mem::replace(
@@ -321,10 +368,8 @@ pub(super) async fn run(
             return Ok(Value::Null);
         }
         OpenDesktop => {
-            return crate::codex::desktop::launch()
-                .await
-                .map(|_| json!("已请求打开共享桌面。"))
-                .map_err(|_| "无法打开 Codex，请检查官方桌面包。".into())
+            crate::codex::desktop::launch_shared().await?;
+            return Ok(json!("桌面已接入本机共享服务。"));
         }
         _ => {}
     }

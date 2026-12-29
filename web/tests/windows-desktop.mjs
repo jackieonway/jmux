@@ -59,6 +59,7 @@ try {
       flags: [false, false, false, false, false, false],
       startup: false,
       tools: "Codex",
+      codexExe: "C:\\Programs\\Codex\\bin\\codex.exe",
       overrides: ["TRUSTED_PROXY_HOPS"],
       dataDir: "test",
       env: {
@@ -97,6 +98,8 @@ try {
         switch (r.op) {
           case "status":
             return structuredClone(data);
+          case "pickCliFolder":
+            return window.selectedFolder ?? null;
           case "watchExit":
             window.trayExit = r.channel.onmessage;
             return;
@@ -257,7 +260,20 @@ try {
   assert.equal(await page.getByLabel("手机访问地址").inputValue(), "https://jmux.example.com");
   await click("关闭弹窗");
   assert.equal(await page.getByLabel("代理跳数").isEditable(), false);
+  await see("当前 Codex：C:\\Programs\\Codex\\bin\\codex.exe");
+  assert.equal(await page.getByLabel("CLI 搜索路径").inputValue(), "");
+  await click("选择文件夹");
   assert.equal(await btn("保存环境变量并重启").isDisabled(), true);
+  const cli = page.getByLabel("CLI 搜索路径");
+  await cli.fill("C:\\Tools");
+  await page.evaluate(() => { window.selectedFolder = "D:\\命令行 工具"; });
+  await click("选择文件夹");
+  await click("选择文件夹");
+  assert.equal(await cli.inputValue(), "D:\\命令行 工具;C:\\Tools");
+  await page.evaluate(() => { window.selectedFolder = null; });
+  await click("选择文件夹");
+  assert.equal(await cli.inputValue(), "D:\\命令行 工具;C:\\Tools");
+  assert.equal(await page.evaluate(() => window.calls.some((r) => r.op === "env")), false);
   await page.getByLabel("监听地址 HOST").fill("0.0.0.0");
   await page.getByLabel("受信代理").fill("192.168.28.1");
   await page.getByLabel("客户端 IP 头").selectOption("x-real-ip");

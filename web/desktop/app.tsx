@@ -25,6 +25,7 @@ import {
   Pause,
   Play,
   PanelsTopLeft,
+  FolderOpen,
   RefreshCw,
 } from "lucide-react";
 import Art from "./art";
@@ -211,6 +212,27 @@ function Environment({
   const t = data.tunnel;
   const [managed, enable] = useState(t.enabled);
   const [draft, setDraft] = useState<Record<string, string>>({});
+  const [picking, setPicking] = useState(false);
+  const [folderError, setFolderError] = useState("");
+  async function pickFolder() {
+    setPicking(true);
+    setFolderError("");
+    try {
+      const folder = await command<string | null>({ op: "pickCliFolder" });
+      if (folder) {
+        setDraft((current) => {
+          const paths = (current.JMUX_CLI_PATH ?? data.env.JMUX_CLI_PATH ?? "")
+            .split(";").map((dir) => dir.trim()).filter(Boolean);
+          const rest = paths.filter((dir) => dir.toLowerCase() !== folder.toLowerCase());
+          return { ...current, JMUX_CLI_PATH: [folder, ...rest].join(";") };
+        });
+      }
+    } catch (e) {
+      setFolderError(String(e));
+    } finally {
+      setPicking(false);
+    }
+  }
   const changes = Object.fromEntries(
     Object.entries(draft)
       .map(([key, value]) => [key, value.trim()])
@@ -293,8 +315,25 @@ function Environment({
           {field("JMUX_ORIGIN_IP", "入口解析 IP", "可选，仅用于本机核验 HTTPS 域名，留空使用系统 DNS")}
         </div>
         <Title>命令行</Title>
-        <div className="panel form env-fields p-5">
-          {field("JMUX_CLI_PATH", "CLI 搜索路径", "多个目录以分号分隔")}
+        <div className="panel form p-5">
+          <div className="cli-path">
+            {field("JMUX_CLI_PATH", "CLI 搜索路径（可选）", "留空自动查找，多个目录以分号分隔")}
+            <button
+              className="secondary shrink-0"
+              type="button"
+              onClick={pickFolder}
+              disabled={busy || picking || data.overrides.includes("JMUX_CLI_PATH")}
+              title="将所选文件夹添加到搜索路径最前面"
+            >
+              <FolderOpen size={16} />选择文件夹
+            </button>
+          </div>
+          {folderError && <p role="alert">{folderError}</p>}
+          <p className="break-all">
+            {data.codexExe
+              ? `当前 Codex：${data.codexExe.replaceAll("/", "\\")}`
+              : "未找到支持控制连接的 Codex。可输入或选择 codex.exe 所在文件夹。"}
+          </p>
         </div>
         {data.overrides.length > 0 && (
           <p className="mt-4 break-all">启动环境覆盖　{data.overrides.join("、")}</p>
@@ -906,9 +945,8 @@ function App() {
               {ready && page === 1 && (
                 <button
                   className="secondary"
-                  onClick={() =>
-                    command({ op: "openDesktop" }).catch((e) => toast(String(e)))
-                  }
+                  disabled={busy}
+                  onClick={() => perform({ op: "openDesktop" })}
                 >
                   <PanelsTopLeft size={16} />
                   打开共享桌面
@@ -929,6 +967,11 @@ function App() {
                   <div className="panel">
                     <Row name={data.computer} desc={data.bind + ":" + data.port}>
                       {paused ? "手机访问已暂停" : "本机服务运行中"}
+                    </Row>
+                    <Row name="Codex 桌面" desc={data.desktopShared
+                      ? "同一共享服务中的任务可按权限从手机操作。"
+                      : "请在任务结束后完全退出 Codex，再点上方「打开共享桌面」。"}>
+                      {data.desktopShared ? "共享已连接" : "未接入共享"}
                     </Row>
                   </div>
                   <Title>专用终端 <em>{sessions.length}</em></Title>

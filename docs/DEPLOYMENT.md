@@ -4,7 +4,9 @@
 
 下文的安装脚本和 systemd 操作适用于 Linux / WSL。Windows x64 仍在[原生验收](DEVELOPMENT.md#windows-x64-原生构建验证)阶段，使用普通用户和隔离数据目录，跳过服务安装。不要在 Windows 上启用 Linux 的 Claude 额度采集脚本。
 
-Windows 验证版在 `doctor` 和启动时先查 `JMUX_CLI_PATH`（分号分隔的可信绝对目录），再查 PATH 和已知目录，含官方独立版 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`、旧版 `%LOCALAPPDATA%\OpenAI\Codex\bin`、`%APPDATA%\npm` 与用户的 `.local\bin`。同组优先 exe。npm 仅识别官方包名及对应入口。Claude Code 的 `bin/claude.exe` 直接运行，旧版 `cli.js` 交给 Node，忽略 cmd 和 ps1 脚本。版本检查不验证登录。保持 CLI 的用户配置目录，子进程不继承 JMux 私有变量。
+Windows 的「环境变量 → 命令行 → CLI 搜索路径」可以留空。安装版启动时自动选取支持 `app-server proxy --sock` 的原生 `codex.exe`，并在这里显示实际路径。仅安装 Codex 桌面版也可使用其内置程序，无需自行创建 `packages` 目录。安装或升级 CLI 后重启 JMux 重新查找。可手动输入可信的绝对目录，也可以点击「选择文件夹」将目录加到最前面。多个目录用分号分隔。取消选择会保留原值，选择后点击「保存环境变量并重启」才生效。清空并保存即可恢复自动查找。
+
+启动和 `doctor` 依次检查手动目录（`JMUX_CLI_PATH`）、当前 Codex 用户目录下的 `packages/app-server-daemon/current/bin` 和 `packages/standalone/current/bin`、PATH、已知安装目录和当前用户注册的 Codex 桌面包。已知目录包括 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`、`%LOCALAPPDATA%\OpenAI\Codex\bin`、`%APPDATA%\npm` 和用户的 `.local\bin`。同组先查直接安装的程序，再查官方 npm 包内的原生程序。只有 JavaScript 入口时仍可用于普通终端。Claude Code 的 `bin/claude.exe` 直接运行，旧版 `cli.js` 交给 Node，忽略 cmd 和 ps1 脚本。CLI 检查不验证登录或共享服务是否在线。
 
 Windows 开始菜单和托盘版自动识别可用固定盘及 Codex 已保存的受管主机，首次启动无需选择工作区。以下目录限制仅用于独立命令行模式。使用命令行可通过 `setup --no-service --workspace "C:\work"` 指定。仅配置 `JMUX_WORKSPACE_HOME` 时仍是单根。需要更多目录时，在私有 `jmux.env` 中添加 `JMUX_WORKSPACE_ROOTS`，值为一行 JSON 字符串数组。也可用 `setup --workspace-roots` 传入相同 JSON。路径中的反斜杠需要按 JSON 规则转义。
 
@@ -25,7 +27,9 @@ Windows Codex 任务使用当前用户的本机官方控制端点。用 `codex a
 
 **从 Windows 电脑发起，离开后用手机继续**。在已授权的项目目录用同一 Windows 用户、相同 `CODEX_HOME` 打开 Windows Terminal，运行 `codex --remote unix://`。启动任务后保持电脑唤醒、JMux 和守护进程在线。在已配对的手机上打开「Codex」，选中同一会话即可追问或中断。处理待审批或工具提问还需 `JMUX_APPROVAL=1`，选项以控制端实际返回为准。
 
-若显示「外部运行中」，说明当前控制端没有该活动轮次。此时可查看进度，等原客户端完成或在原客户端停止后，再从手机继续会话。不要在另一实例上同时恢复同一线程。
+Windows 安装版请在 JMux 的「会话」页点「打开共享桌面」。如果尚无控制端点，JMux 会尝试启动桌面包内置服务。看到「共享已连接」后，从该窗口开始新一轮任务，手机就能在权限范围内追加指令、中断并处理共享服务提供的审批。已有普通窗口无法切换时，请在当前任务完成后完全退出 Codex，再从这里打开。
+
+手机显示「外部运行中」时，JMux 会向当前共享服务复核线程和工作目录。该服务尚未接入的活动轮次只能查看进度、起草消息。等原客户端完成或在原客户端停止后，再从手机继续会话。不要在另一实例上同时恢复同一线程。
 
 Windows 打开任务终端需 `JMUX_TERMINAL_WRITE=1`，归档、恢复和确认删除需 `JMUX_TASK_WRITE=1`。请把项目放在 Codex 配置目录之外。若项目目录与 `CODEX_HOME` 重叠且锁定了配置目录，JMux 会拒绝删除，需在本机管理线程。删除结果未确认时先核对本机会话和归档列表，详见[验收记录](validation/windows-task-terminal.md)。
 
@@ -81,7 +85,9 @@ Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态�
 
 ### Windows 防火墙与 FRP
 
-安装器写入程序后会询问是否允许本机代理连接。选择允许时，Windows 会另行请求管理员确认，为当前安装路径的 `jmux.exe` 添加 `JMux Loopback` 入站 TCP 规则，来源和目标仅限本机回环地址。跳过或授权失败不影响程序安装，静默安装跳过询问。安装后可在「环境变量 → Windows 防火墙 → 重试授权」按当前生效配置更新规则。卸载时先删除本次安装管理的规则，清理失败可重试或取消卸载。手动创建的规则需自行核对。
+安装向导可输入目录或点击「浏览」选择本地文件夹。默认安装到 `%LOCALAPPDATA%\Programs\JMux`，请使用当前用户可写且其他普通用户无法修改的目录。原目录升级会沿用已有设置。更换位置时，安装器先打开旧版卸载向导，需要本人确认。旧版卸载会清理原路径管理的防火墙规则和登录启动项，保留默认数据目录中的配置和配对。新位置安装完成后，按需重新开启登录启动，并在「环境变量」中重试授权。静默安装无法自动迁移已有安装。
+
+「允许本机代理通过 Windows 防火墙连接 JMux」默认不勾选。勾选后，Windows 会按需请求管理员确认，为当前安装路径的 `jmux.exe` 添加 `JMux Loopback` 入站 TCP 规则，来源和目标均为 `127.0.0.1`。跳过、取消或失败时程序仍会安装，完成页显示结果。静默安装跳过授权。卸载时只删除本次安装管理的规则，清理失败可重试或取消卸载。
 
 **frpc 与 JMux 同机**时，保持 `HOST=127.0.0.1` 和 `SERVER_PORT=3001`，将 frpc 的 `localIP` 设为 `"127.0.0.1"`、`localPort` 设为 `3001`。可使用已有 HTTPS 代理，也可在「环境变量 → 接入方式」中选择「由 JMux 管理 frpc」。两种方式均需配置公网 HTTPS 和 WebSocket 转发。
 
@@ -94,7 +100,7 @@ HOST=0.0.0.0
 TRUSTED_PROXIES=192.168.28.1
 ```
 
-在安装版管理窗口切换到局域网监听、更换局域网监听地址、端口或受信代理，以及切回本机回环时，保存会请求更新防火墙。取消或失败时程序尝试回退这次配置。若直接编辑配置文件，重启后请用「重试授权」同步规则。
+在安装版管理窗口切换到局域网监听、更换局域网监听地址、端口或受信代理，以及切回本机回环时，点击「保存环境变量并重启」会请求更新防火墙。规则更新成功后程序自动重启。取消授权或更新失败时，程序尝试回退这次配置并保留原进程。「环境变量 → Windows 防火墙 → 重试授权」仅按当前生效配置同步规则，不保存页面修改，也不重启服务。
 
 在另一台电脑的 `frpc.toml` 现有 `[[proxies]]` 项中指定 JMux 电脑的实际地址和端口。
 

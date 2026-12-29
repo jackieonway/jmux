@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { Translate } from "../app/shell";
 import { Conversation, type Draft } from "./Conversation";
 import type { Overlay } from "../features/Tools";
@@ -109,9 +109,6 @@ function useRemote<T, U>(
 type Page = {
   data?: ReturnType<typeof threads>;
   failed?: boolean;
-  moreBusy?: boolean;
-  moreError?: boolean;
-  cursors?: Set<string>;
 };
 export type RemoteSelection = { workspace: Workspace; thread: Thread; archived?: boolean };
 
@@ -142,7 +139,6 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   // 按标签隔离结果。切换当次渲染就丢弃旧行，不能等待 effect 清空。
   const [snapshot, save] = useState({archived, pages: new Map<string, Page>()});
   const pages = snapshot.archived === archived ? snapshot.pages : new Map<string, Page>();
-  const requestMore = useRef<((project: Workspace, cursor: string) => void) | undefined>(undefined);
   const projects = (directory?.data ?? []).filter(p => !archived || (p.archiveRead === true && !!p.hostKey));
   function setPages(change: (old: Map<string, Page>) => Map<string, Page>) {
     save(old => ({archived, pages:change(old.archived === archived ? old.pages : new Map())}));
@@ -150,9 +146,6 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
 
   useEffect(() => {
     if (!enabled || snapshot.archived !== archived) save({archived, pages:new Map()});
-    if (enabled && !polling && [...pages.values()].some(page => page.moreBusy)) {
-      setPages(old => new Map([...old].map(([id, page]) => [id, {...page, moreBusy:false}])));
-    }
     if (!polling || !directory?.data) return;
 
     // 只按服务端标识分组。同名主机、目录和线程都可能属于不同的授权范围。
@@ -164,10 +157,10 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
       group.push(p);
       groups.set(key(p), group);
     }
-    const queue = new Map<string, string | undefined>();
+    const queue = new Set<string>();
     const active = new Map<string, AbortController>();
-    // 浏览历史页时保留当前批次的游标，显式刷新才重取首页。
-    const browsing = new Set(projects.filter(p => pages.get(p.id)?.cursors).map(key));
+    // 首批标识和游标未变化时，轮询只更新近期状态，不反复下载旧会话。
+    const history = new Map<string, { head: string; older: ReturnType<typeof threads>["threads"] }>();
     async function fetchGroup(group: Workspace[], signal: AbortSignal, cursor?: string) {
       const first = group[0];
       const id = encodeURIComponent(first.id);
@@ -189,58 +182,66 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
       }
       return result;
     }
-    async function run(name: string, group: Workspace[], cursor?: string) {
+    async function run(name: string, group: Workspace[]) {
       const controller = new AbortController();
       active.set(name, controller);
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
-      const result = await fetchGroup(group, signal, cursor).catch(() => undefined);
+      const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+      const result = await fetchGroup(group, signal()).catch(() => undefined);
       if (controller.signal.aborted) return;
-      // 整个主机失联或返回缺项时清除旧状态，避免把失联误报成空项目。
-      setPages(old => {
-        const next = new Map(old);
-        for (const p of group) {
-          const data = result?.get(p.id);
-          if (!cursor) {
-            if (!browsing.has(name)) next.set(p.id, { data, failed: !data });
-            continue;
-          }
-          const page = old.get(p.id);
-          if (!page?.data || page.data.nextCursor !== cursor) continue;
-          const cursors = new Set(page.cursors).add(cursor);
-          if (!data || (data.hasMore && (!data.nextCursor || cursors.has(data.nextCursor)))) {
-            next.set(p.id, {...page, moreBusy:false, moreError:true});
-            continue;
-          }
-          const rows = new Map(page.data.threads.map(row => [row.id, row]));
-          for (const row of data.threads) if (!rows.has(row.id)) rows.set(row.id, row);
-          next.set(p.id, {cursors, data:{...data, threads:[...rows.values()]}});
+      for (const p of group) {
+        const data = result?.get(p.id);
+        function publish(page: Page) {
+          if (!controller.signal.aborted) setPages(old => new Map(old).set(p.id, page));
         }
-        return next;
-      });
+        if (!data || !p.account || !data.hasMore) {
+          history.delete(p.id);
+          publish({data, failed: !data});
+          continue;
+        }
+        const head = JSON.stringify([data.nextCursor, data.threads.map(row => row.id)]);
+        const cached = history.get(p.id);
+        if (cached?.head === head) {
+          publish({data:{threads:data.threads.concat(cached.older), hasMore:false, nextCursor:undefined}});
+          continue;
+        }
+        history.delete(p.id);
+        publish({data});
+        const rows = new Map(data.threads.map(row => [row.id, row]));
+        const seen = new Set<string>();
+        let page = data;
+        try {
+          while (page.hasMore) {
+            const cursor = page.nextCursor;
+            if (!cursor || seen.has(cursor)) throw Error();
+            seen.add(cursor);
+            const next = (await fetchGroup([p], signal(), cursor)).get(p.id);
+            if (controller.signal.aborted) return;
+            if (!next) throw Error();
+            for (const row of next.threads) if (!rows.has(row.id)) rows.set(row.id, row);
+            page = next;
+          }
+          const all = [...rows.values()];
+          history.set(p.id, {head, older:all.slice(data.threads.length)});
+          publish({data:{...page, threads:all}});
+        } catch {
+          publish({data:{...page, threads:[...rows.values()]}, failed:true});
+        }
+      }
       active.delete(name);
       drain();
     }
     function drain() {
       if (document.hidden) return;
-      for (const [name, cursor] of queue) {
+      for (const name of queue) {
         if (active.size >= 2) break;
-        if (active.has(name)) continue;
         queue.delete(name);
-        void run(name, groups.get(name)!, cursor);
+        void run(name, groups.get(name)!);
       }
     }
-    requestMore.current = (p, cursor) => {
-      const name = key(p);
-      if (!groups.has(name) || !p.account) return;
-      browsing.add(name);
-      setPages(old => new Map(old).set(p.id, {...old.get(p.id), moreBusy:true, moreError:false}));
-      queue.set(name, cursor);
-      drain();
-    };
     function poll() {
       if (document.hidden) return;
       for (const name of groups.keys()) {
-        if (!active.has(name) && !browsing.has(name)) queue.set(name, undefined);
+        if (!active.has(name)) queue.add(name);
       }
       drain();
     }
@@ -248,17 +249,11 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     const timer = archived ? undefined : window.setInterval(poll, 12000);
     document.addEventListener("visibilitychange", poll);
     return () => {
-      requestMore.current = undefined;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
       for (const controller of active.values()) controller.abort();
     };
   }, [enabled, polling, directory?.data, archived]);
-
-  function more(project: Workspace) {
-    const page = pages.get(project.id);
-    if (page?.data?.nextCursor && !page.moreBusy) requestMore.current?.(project, page.data.nextCursor);
-  }
 
   const tasks = projects.flatMap(workspace => {
     const list = pages.get(workspace.id)?.data?.threads ?? [];
@@ -271,7 +266,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     }));
   });
   return {
-    projects, tasks, pages, more,
+    projects, tasks, pages,
     supportsArchive: directory?.data?.some(p=>p.archiveRead === true),
     disconnected: projects.some(p=>!p.available),
     incomplete: projects.some(p=>pages.get(p.id)?.failed),

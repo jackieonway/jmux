@@ -190,6 +190,75 @@ async fn preferred(client: &CodexTasks) -> Option<[u32; 5]> {
     (current == generation).then_some(generation)
 }
 
+// 标记只反映同一用户、同一代端点的桥接进程是否在线。任务权限仍由 App Server 判断。
+fn bridge_name(generation: [u32; 5]) -> Vec<u16> {
+    format!(r"Local\JMux.Codex.{generation:?}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+pub(super) fn mark_connected(generation: [u32; 5]) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = bridge_name(generation);
+    crate::windows_data::with_user_acl(|acl| {
+        // SAFETY: 仅持有具名对象的句柄，转发连接结束时自动释放。
+        let handle = unsafe { CreateMutexW(acl, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    })
+}
+
+pub(crate) fn connected(client: &CodexTasks) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let Ok((_pins, generation)) = client.resume_endpoint() else {
+        return false;
+    };
+    // SAFETY: 名称以 NUL 结尾，只查询存在性，非空句柄立即归还。
+    unsafe {
+        let handle = OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            0,
+            bridge_name(generation).as_ptr(),
+        );
+        if handle.is_null() {
+            return false;
+        }
+        drop(OwnedHandle::from_raw_handle(handle));
+    }
+    true
+}
+
+/// 管理窗口明确要求共享时，缺少端点就启动内置服务，不能悄悄打开独立桌面。
+pub(crate) async fn launch_shared() -> Result<(), &'static str> {
+    let client = CodexTasks::new();
+    let app = package_dir().map_err(|_| "请先安装 Windows 版 Codex 桌面应用。")?;
+    let generation = match preferred(&client).await {
+        Some(current) => current,
+        None => {
+            start_local(&app, &client)
+                .await
+                .map_err(|_| "共享服务未就绪，请检查 Codex 服务和 CLI 搜索路径。")?
+                .generation
+        }
+    };
+    let mut child = open(app, Some(generation))
+        .await
+        .map_err(|_| "无法打开 Codex 共享桌面。")?;
+    for _ in 0..60 {
+        if connected(&client) {
+            return Ok(());
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err("尚未连接共享桌面。请先结束当前任务并完全退出 Codex，再点「打开共享桌面」。")
+}
+
 /// 用户显式请求的前台服务。只调用桌面包内置程序，既不安装托管包，也不接管已有服务。
 pub(crate) async fn serve() -> io::Result<()> {
     let client = CodexTasks::new();

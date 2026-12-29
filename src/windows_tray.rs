@@ -467,9 +467,9 @@ fn page(hwnd: HWND, height: i32) {
 fn open_codex(hwnd: HWND) {
     text(hwnd, VERSION, "正在核对共享端点…");
     host().runtime.spawn(async {
-        let status = match crate::codex::desktop::launch().await {
-            Ok(()) => "已请求打开桌面，请核对原线程与轮次状态。",
-            Err(_) => "无法打开 Codex，请检查官方桌面包。",
+        let status = match crate::codex::desktop::launch_shared().await {
+            Ok(()) => "桌面已接入本机共享服务。",
+            Err(message) => message,
         };
         post(move |h| text(h, VERSION, status));
     });

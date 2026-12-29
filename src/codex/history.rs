@@ -205,6 +205,22 @@ impl Runtime {
             let stored = row.clone();
             #[cfg(windows)]
             if activity::external(row, &activity::candidates(false).await.running) {
+                // 索引状态可能落后于桌面。仅当前共享端点确认同一线程、目录和活动状态时才接入。
+                let live = self
+                    .call(
+                        "thread/read",
+                        json!({"threadId":self.thread,"includeTurns":false}),
+                    )
+                    .await;
+                if let Ok(mut response) = live {
+                    let thread = &mut response["thread"];
+                    if thread["id"] == self.thread
+                        && thread["cwd"] == row["cwd"]
+                        && thread["status"]["type"] == "active"
+                    {
+                        return Ok(thread.take());
+                    }
+                }
                 stored["externalRunning"] = json!(true);
             }
             return Ok(stored);

@@ -17,6 +17,8 @@ export type Snapshot = {
   flags: boolean[];
   startup: boolean;
   tools: string;
+  codexExe: string | null;
+  desktopShared: boolean;
   overrides: string[];
   dataDir: string;
   env: Record<string, string>;
@@ -34,6 +36,7 @@ export type Request =
   | {
       op:
         | "status"
+        | "pickCliFolder"
         | "firewall"
         | "pair"
         | "cancel"

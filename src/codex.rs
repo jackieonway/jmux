@@ -49,6 +49,15 @@ pub struct CodexTasks {
     pub(crate) socket_path: PathBuf,
 }
 
+pub(crate) fn codex_home() -> PathBuf {
+    std::env::var("CODEX_HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home_dir().join(".codex"))
+}
+
 impl CodexTasks {
     #[cfg(windows)]
     pub fn release_device(&self, device: Option<&str>) {
@@ -63,18 +72,12 @@ impl CodexTasks {
     }
 
     pub fn new() -> Self {
-        let home = std::env::var("CODEX_HOME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
         Self {
             registry: Default::default(),
             agents: Default::default(),
             #[cfg(windows)]
             remote: Default::default(),
-            socket_path: home
+            socket_path: codex_home()
                 .join("app-server-control")
                 .join("app-server-control.sock"),
         }

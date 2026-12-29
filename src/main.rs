@@ -164,6 +164,8 @@ async fn run(args: Vec<String>) {
 }
 
 async fn serve(_args: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::provider_cli::codex_control().await;
     let boot_config = config::require_production_config().map_err(|errors| {
         config::print_config_problems(&errors);
         "配置缺失或无效，请核对访问地址和启动配置。".to_owned()

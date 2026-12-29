@@ -383,6 +383,12 @@ export function Conversation({
       )}
       <KeyboardAssist t={t} />
       <footer>
+        {externalRunning && !remote && (
+          <small role="status">{t(
+            "这轮任务由独立桌面运行。等本轮结束后可在手机继续。下次请从 JMux 的「会话 → 打开共享桌面」启动 Codex。",
+            "This turn is running outside JMux. Continue here when it finishes. Next time, launch Codex from Sessions → Open shared desktop in JMux.",
+          )}</small>
+        )}
         {view && (approval || taskGoal) && (
           <Prompts
             t={t}

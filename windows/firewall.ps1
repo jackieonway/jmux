@@ -8,7 +8,8 @@
     [string]$LocalIP,
     [string]$ProxyIP,
     [uint16]$Port,
-    [switch]$Silent
+    [switch]$Silent,
+    [switch]$Wizard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,8 +55,8 @@ $apply = {
         if ($cfg.Mode -eq 'Remove') {
             foreach ($rule in $rules) { $rule | Remove-NetFirewallRule }
         } else {
-            $loopback = @('127.0.0.1', '::1')
-            Set-OwnedRule $localName 'JMux Loopback' $loopback $loopback 'Any'
+            # Windows 防火墙拒绝将 ::1 用作规则地址，会连带阻止局域网规则更新。
+            Set-OwnedRule $localName 'JMux Loopback' '127.0.0.1' '127.0.0.1' 'Any'
             if ($cfg.Mode -eq 'Configure') {
                 if ($cfg.Proxies.Count) {
                     Set-OwnedRule $lanName 'JMux LAN FRP' $cfg.LocalIP $cfg.Proxies $cfg.Port
@@ -65,7 +66,7 @@ $apply = {
             }
         }
     } catch {
-        if (-not $cfg.Silent) {
+        if (-not $cfg.Quiet) {
             Add-Type -AssemblyName System.Windows.Forms
             [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'JMux · Windows 防火墙')
         }
@@ -98,7 +99,7 @@ try {
         }
     }
     $settings = @{
-        Mode = $Mode; Scope = $Scope; Program = $program; Silent = [bool]$Silent
+        Mode = $Mode; Scope = $Scope; Program = $program; Quiet = ($Silent -or $Wizard)
         LocalIP = $LocalIP; Proxies = $proxies; Port = $Port
     }
     $data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($settings | ConvertTo-Json -Compress)))
@@ -118,10 +119,16 @@ try {
         if ($Silent) { exit 5 }
         $arguments.Verb = 'RunAs'
     }
-    $result = Start-Process @arguments
+    # 安装向导显示授权结果。原生错误码 1223 表示用户取消了 UAC。
+    try {
+        $result = Start-Process @arguments
+    } catch {
+        if ($Wizard -and $_.Exception.GetBaseException().NativeErrorCode -eq 1223) { exit 1223 }
+        throw
+    }
     exit $result.ExitCode
 } catch {
-    if (-not $Silent) {
+    if (-not ($Silent -or $Wizard)) {
         Add-Type -AssemblyName System.Windows.Forms
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'JMux · Windows 防火墙')
     }

@@ -600,10 +600,17 @@ em {
 .env-fields {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr));
 }
+.cli-path {
+  display: flex;
+  align-items: end;
+  gap: 10px;
+}
+.cli-path label,
 .env-fields label {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.cli-path small,
 .env-fields small {
   color: var(--muted);
   font-size: 11px;
