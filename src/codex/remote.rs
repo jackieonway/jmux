@@ -8,6 +8,7 @@ pub(super) use control::{Registry, Scope};
 pub(crate) use folders::{directories, initial, models, start};
 mod archive;
 mod catalog;
+pub(super) use catalog::label_local_tasks;
 #[cfg(test)]
 mod live_test;
 mod transport;

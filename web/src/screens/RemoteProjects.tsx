@@ -24,6 +24,7 @@ export type Workspace = {
   platform?: string;
   account?: boolean;
   showEmpty?: boolean;
+  desktopProjectId?: string | null;
 };
 type Thread = { id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
 

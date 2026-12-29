@@ -7,6 +7,7 @@ export type Task = Row & {
   goalStatus?: string;
   activeFlags?: string[] | null;
   projectId?: string;
+  desktopProject?: { id: string; name: string };
   archiveRevision?: string;
   updatedAt?: number;
   parentThreadId?: string;
@@ -136,6 +137,7 @@ export function mergeTasks(
       const goalStatus = activity ? a?.goalStatus : undefined;
       const goalOnly = goalStatus === "active" && status(state) === "ready";
       const projectId = projectKey(a?.projectId || b?.projectId || a?.cwd || b?.cwd || "");
+      const desktopProject = a?.desktopProject ?? b?.desktopProject;
       return {
         ...row,
         externalRunning,
@@ -145,7 +147,8 @@ export function mergeTasks(
         title: row.title || b?.title,
         projectId,
         projectPath: row.cwd || b?.cwd,
-        alias: projectId,
+        desktopProject,
+        alias: desktopProject?.name ?? projectId,
         stored: !a || externalRunning || row.status === "notLoaded",
         updatedAt: row.updatedAt ?? b?.updatedAt,
       };

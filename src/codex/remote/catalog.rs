@@ -22,6 +22,7 @@ pub(super) struct Workspace {
     pub cwd: String,
     pub host: Option<Host>,
     pub wsl: Option<wsl::Origin>,
+    pub desktop_project_id: Option<String>,
     pub(super) label: String,
     pub(super) alias: String,
     pub host_key: String,
@@ -72,7 +73,7 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"desktopProjectId":self.desktop_project_id,"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
     }
 }
 
@@ -171,6 +172,7 @@ fn accounts(hosts: &[Value], projects: &[Value]) -> Vec<Workspace> {
                 host_key,
                 host: Some(host),
                 wsl: None,
+                desktop_project_id: None,
             })
         })
         .collect()
@@ -226,6 +228,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     label: label.chars().take(120).collect(),
                     host,
                     wsl: None,
+                    desktop_project_id: None,
                 })
             })
             .collect(),
@@ -257,13 +260,11 @@ fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
     db.busy_timeout(Duration::from_millis(150)).ok()?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
         .ok()?;
-    let mut stmt = db
-        .prepare(
-            "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
+    let mut stmt = db.prepare(
+        "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
          AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
-           key='local-projects'))",
-        )
-        .ok()?;
+           key IN ('local-projects','thread-project-assignments','app-server-project-id-by-legacy-project-id-by-host')))",
+    ).ok()?;
     let mut rows = stmt
         .query(rusqlite::params![LIMIT, automatic_projects()])
         .ok()?;
@@ -315,6 +316,7 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
                 account: false,
                 host: source.host.clone(),
                 wsl: None,
+                desktop_project_id: None,
                 label: path.into(),
                 alias: source.alias.clone(),
                 host_key: source.host_key.clone(),
@@ -344,6 +346,85 @@ fn desktop_data(home: &Path) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn desktop_project_key(id: &str) -> String {
+    digest(json!(["desktop-local-project", id]))
+}
+
+fn windows_project_path(path: &str) -> Option<String> {
+    let path = path.replace('/', "\\");
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let root = folders::root(path)?;
+    if root == "/" {
+        return None;
+    }
+    let normalized = if path.len() == root.len() {
+        path
+    } else {
+        path.trim_end_matches('\\')
+    };
+    folders::valid_path(normalized).then(|| normalized.to_lowercase())
+}
+
+// The desktop catalogue is authoritative for the Projects view. Directory
+// authorization has already run before this metadata is used for grouping.
+fn apply_local_project_names(data: &Value, home: &Path, rows: &mut Vec<Value>) {
+    let Some(projects) = data["local-projects"].as_object() else {
+        return;
+    };
+    let legacy_ids = data["app-server-project-id-by-legacy-project-id-by-host"]
+        .as_object()
+        .and_then(|hosts| {
+            hosts.iter().find_map(|(key, value)| {
+                let path = key.strip_prefix("local:")?;
+                path.eq_ignore_ascii_case(home.to_str()?)
+                    .then_some(value)
+                    .and_then(Value::as_object)
+            })
+        });
+    let roots = projects
+        .iter()
+        .filter_map(|(id, project)| Some((id.as_str(), project["rootPaths"].as_array()?)))
+        .flat_map(|(id, roots)| {
+            roots
+                .iter()
+                .filter_map(move |root| Some((id, windows_project_path(root.as_str()?)?)))
+        })
+        .collect::<Vec<_>>();
+    rows.retain_mut(|row| {
+        let Some(thread) = row["id"].as_str() else { return false; };
+        let assignment = &data["thread-project-assignments"][thread];
+        let preferred = (assignment["projectKind"] == "local")
+            .then_some(assignment["projectId"].as_str())
+            .flatten();
+        let server = row["projectId"].as_str().map(|id| {
+            legacy_ids.and_then(|ids| ids.iter().find_map(|(legacy, current)| (current == id).then_some(legacy.as_str())))
+                .unwrap_or(id)
+        });
+        let by_root = || windows_project_path(row["cwd"].as_str()?).and_then(|cwd| {
+            roots.iter().filter(|(_, root)| folders::within(root, &cwd))
+                .max_by_key(|(_, root)| root.len()).map(|(id, _)| *id)
+        });
+        let lookup = |id| Some((id, name(projects.get(id)?, "name")?));
+        let Some((id, label)) = preferred.into_iter().chain(server).find_map(lookup)
+            .or_else(|| by_root().and_then(lookup)) else { return false; };
+        row["desktopProject"] = json!({"id":desktop_project_key(id),"name":label.chars().take(120).collect::<String>()});
+        true
+    });
+}
+
+pub(in crate::codex) async fn label_local_tasks(socket: &Path, rows: &mut Vec<Value>) {
+    if rows.is_empty() || !automatic_projects() {
+        return;
+    }
+    let Some(home) = socket.parent().and_then(Path::parent).map(Path::to_owned) else {
+        return;
+    };
+    let path = home.clone();
+    if let Ok(Some(data)) = tokio::task::spawn_blocking(move || desktop_data(&path)).await {
+        apply_local_project_names(&data, &home, rows);
+    }
 }
 
 fn allowlist(input: &str) -> Option<HashSet<&str>> {
@@ -425,6 +506,41 @@ pub(crate) fn list_local() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_desktop_assignment_survives_a_project_root_move() {
+        let home = Path::new(r"C:\fixture\.codex");
+        let data = json!({
+            "local-projects":{
+                "legacy":{"name":"二维码生产","rootPaths":[r"\\wsl.localhost\Ubuntu\home\repo"]},
+                "keep":{"name":"工具排查","rootPaths":[r"C:\Documents\tools"]}
+            },
+            "thread-project-assignments":{
+                "old-drive":{"projectKind":"local","projectId":"legacy"},
+                "other-host":{"projectKind":"remote","projectId":"legacy"}
+            },
+            "app-server-project-id-by-legacy-project-id-by-host":{
+                "local:C:\\fixture\\.codex":{"legacy":"server-project"}
+            }
+        });
+        let mut rows = vec![
+            json!({"id":"old-drive","cwd":r"D:\old\repo"}),
+            json!({"id":"assigned-by-server","projectId":"server-project"}),
+            json!({"id":"other-host","cwd":r"D:\old\repo"}),
+            json!({"id":"unassigned","cwd":r"D:\old\repo"}),
+            json!({"id":"current-root","cwd":r"\\?\C:\Documents\tools\src"}),
+            json!({"id":"adjacent","cwd":r"C:\Documents\tools-old"}),
+        ];
+        apply_local_project_names(&data, home, &mut rows);
+        for row in &rows[..2] {
+            assert_eq!(row["desktopProject"]["id"], desktop_project_key("legacy"));
+            assert_eq!(row["desktopProject"]["name"], "二维码生产");
+        }
+        assert_eq!(rows[0]["cwd"], r"D:\old\repo");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["id"], "current-root");
+        assert_eq!(rows[2]["desktopProject"]["name"], "工具排查");
+    }
+
     #[test]
     fn desktop_sqlite_replaces_stale_json() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

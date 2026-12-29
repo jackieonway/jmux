@@ -81,6 +81,8 @@ fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalo
         Origin::WindowsUnc(name) => ("wsl-unc", name),
     };
     let host_key = digest(json!([kind, distribution.to_ascii_lowercase()]));
+    let desktop_project_id =
+        matches!(origin, Origin::WindowsUnc(_)).then(|| catalog::desktop_project_key(id));
     let id = digest(json!([host_key, id, paths]));
     let alias = match &origin {
         Origin::Native(_) => format!("WSL · {distribution}"),
@@ -92,6 +94,7 @@ fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalo
         paths,
         host: None,
         wsl: Some(origin),
+        desktop_project_id,
         account: false,
         host_key,
         label: name.chars().take(120).collect(),

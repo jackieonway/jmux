@@ -8,9 +8,9 @@ const distro = {
 };
 const windows = {
   ...distro, id: "unc-project", host: "Windows · Ubuntu-24.04", hostKey: "windows",
-  label: "UNC 备注",
+  label: "UNC 备注", desktopProjectId: "desktop-unc",
 };
-const empty = { ...windows, id: "empty-project", label: "空工作区备注" };
+const empty = { ...windows, id: "empty-project", label: "空工作区备注", desktopProjectId: "desktop-empty" };
 const task = { id: "session", title: "WSL 会话", status: "notLoaded", updatedAt: 12 };
 
 await run(async ({ browser, base, state }) => {
@@ -23,10 +23,13 @@ await run(async ({ browser, base, state }) => {
   for (const project of [distro, windows, empty]) {
     await toggle(project.label).waitFor();
   }
-  await page.waitForFunction(() => document.querySelector(".chips button")?.textContent?.trim() === "全部 2");
+  await page.waitForFunction(() => document.querySelector(".chips button")?.textContent?.trim() === "全部 3");
   assert.equal(await toggle(windows.label).count(), 1);
   await toggle(windows.label).tap();
   const namedGroup = page.locator("section.project").filter({ has: toggle(windows.label) });
+  await namedGroup.getByText("换目录前的会话", { exact: true }).waitFor();
+  await namedGroup.getByText("UNC 会话", { exact: true }).waitFor();
+  assert.equal(await toggle("old-repo").count(), 0);
   await namedGroup.getByRole("button", { name: /UNC 会话/ }).tap();
   await page.getByText("UNC 只读历史", { exact: true }).waitFor();
   await page.getByRole("button", { name: "返回会话列表", exact: true }).tap();
@@ -72,6 +75,12 @@ await run(async ({ browser, base, state }) => {
   };
   if (path === api + "/" + windows.id + "/" + task.id) return {
     messages: [{ role: "assistant", text: "UNC 只读历史" }], hasMore: false, archived: false,
+  };
+  if (path === "/api/jmux/codex-tasks/catalog" && !req.url.includes("archived=true")) return {
+    tasks: [
+      { id: "old-session", cwd: "D:\\\\old\\\\old-repo", title: "换目录前的会话", status: "notLoaded",
+        desktopProject: { id: "desktop-unc", name: "UNC 备注" } },
+    ],
   };
   if (path.startsWith("/api/jmux/codex-tasks")) return { tasks: [] };
 });

@@ -171,21 +171,26 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   const remoteGroups = new Map<string, ProjectTask[]>();
   for (const row of visible) {
     const groups = row.remote ? remoteGroups : localGroups;
-    const key = row.remote?.id ?? row.projectId;
+    const key = row.remote?.id ?? (row.desktopProject ? 'desktop:' + row.desktopProject.id : row.projectId);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(row);
   }
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
   type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
   const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
-    key, rows, name: names[index] || t("未分组", "Ungrouped"),
+    key, rows, name: rows[0].desktopProject?.name ?? (names[index] || t("未分组", "Ungrouped")),
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
     const showEmpty = workspace.showEmpty && !archiveMode &&
       includeProject({id: workspace.id, title: workspace.label, alias: workspace.host});
     if (!workspace.account && (rows.length || showEmpty)) {
-      groups.push({ key: workspace.id, name: workspace.label, rows, workspace });
+      const key = workspace.desktopProjectId ? 'desktop:' + workspace.desktopProjectId : workspace.id;
+      const existing = workspace.desktopProjectId && groups.find(group => group.key === key);
+      if (existing) {
+        existing.rows.push(...rows);
+        existing.workspace ??= workspace;
+      } else groups.push({ key, name: workspace.label, rows, workspace });
     } else if (workspace.account) {
       const byPath = new Map<string, ProjectTask[]>();
       for (const row of rows) {
@@ -285,7 +290,8 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       {groups.map(group => {
         const { key, name, rows, workspace } = group;
         const page = workspace ? remote.pages.get(workspace.id) : undefined;
-        const section = (workspace ? "remote:" : "local:") + key;
+        const remoteGroup = workspace && !workspace.desktopProjectId;
+        const section = (remoteGroup ? "remote:" : "local:") + key;
         const expanded = opened.get(section) ?? (!workspace && !compact);
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
@@ -319,7 +325,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
             const badge = row.externalRunning ? t("外部运行中", "Running externally")
               : showGoal ? goal : label(t)[state];
             return (
-              <div className="task-swipe" key={row.id} onTouchStart={e => {
+              <div className="task-swipe" key={selection} onTouchStart={e => {
                 if (!actions || archiving) return;
                 const p = e.touches[0];
                 touch.current = {x:p.clientX,y:p.clientY,id:selection};
@@ -340,10 +346,11 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                 ref={row === firstSaved ? first : null}
                 onClick={() => {
                   if (suppressClick.current || archiving) return;
-                  if (workspace) {
-                    if (!archiveMode && workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
-                      go("codex-remote/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(row.id));
-                    else openDetail({ workspace, thread: row, archived: archiveMode });
+                  const source = row.remote;
+                  if (source) {
+                    if (!archiveMode && source.conversation === true && source.writable === true && server.capabilities.taskWrite)
+                      go("codex-remote/" + encodeURIComponent(source.id) + "/" + encodeURIComponent(row.id));
+                    else openDetail({ workspace: source, thread: row, archived: archiveMode });
                   } else if (archiveMode) reveal(selection);
                   else go("codex-task/" + encodeURIComponent(row.id));
                 }}
