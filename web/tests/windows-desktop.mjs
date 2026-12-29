@@ -80,6 +80,7 @@ try {
       },
     };
     window.calls = [];
+    let ticket = 0;
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: async (value) => { window.copied = value; } },
     });
@@ -107,6 +108,8 @@ try {
             await new Promise((resolve) => setTimeout(resolve, 200));
             return;
           case "check":
+            if (window.proxyError) throw window.proxyError;
+            return;
           case "openDesktop":
             return;
           case "firewall":
@@ -131,7 +134,17 @@ try {
             data.paused = r.paused;
             return;
           case "pair":
-            throw "检查失败，未生成配对码。";
+            if (window.proxyError) throw window.proxyError;
+            ticket++;
+            return {
+              code: "fixture-" + ticket,
+              image: "data:image/svg+xml," + encodeURIComponent(
+                '<svg xmlns="http://www.w3.org/2000/svg"><title>fixture-' + ticket + '</title></svg>',
+              ),
+              expires: Date.now() + 60000,
+            };
+          case "ticket":
+            return "waiting";
           case "revoke":
             data.devices = data.devices.filter((d) => d.id !== r.id);
             return;
@@ -177,9 +190,35 @@ try {
   await click("恢复访问");
   await click("确认");
   await see("本机服务运行中");
+  const proxyError = "公网 /health 返回 502，请检查 frpc 目标地址、端口和防火墙。";
+  const setProxyError = (reason) => page.evaluate((message) => {
+    window.proxyError = message;
+  }, reason);
+  const pair = page.getByRole("dialog", { name: "配对设备" });
+  const qr = pair.getByAltText("手机配对二维码");
+  const failedPair = async () => {
+    await pair.getByText(proxyError, { exact: true }).waitFor();
+    assert.equal(await qr.count(), 0);
+    assert.doesNotMatch(await pair.innerText(), /手动配对码|fixture-|剩余/);
+  };
+  await setProxyError(proxyError);
   await click("配对设备");
-  await see("检查失败");
+  await failedPair();
   await snap("failed-pair");
+  await setProxyError("");
+  await click("刷新配对码");
+  await pair.getByText("fixture-1", { exact: true }).waitFor();
+  await qr.waitFor();
+  const firstImage = await qr.getAttribute("src");
+  await setProxyError(proxyError);
+  await click("刷新配对码");
+  await failedPair();
+  await setProxyError("");
+  await click("刷新配对码");
+  await pair.getByText("fixture-2", { exact: true }).waitFor();
+  await qr.waitFor();
+  assert.notEqual(await qr.getAttribute("src"), firstImage);
+  assert.equal(await pair.getByText(proxyError, { exact: true }).count(), 0);
   await click("取消配对");
   await click("查看会话");
   await see("专用终端");
@@ -222,6 +261,7 @@ try {
   await page.getByLabel("监听地址 HOST").fill("0.0.0.0");
   await page.getByLabel("受信代理").fill("192.168.28.1");
   await page.getByLabel("客户端 IP 头").selectOption("x-real-ip");
+  await page.getByLabel("入口解析 IP").fill("192.0.2.10");
   await page.getByLabel("CLI 搜索路径").fill("C:\\Tools");
   await snap("environment");
   await click("保存环境变量并重启");
@@ -230,10 +270,16 @@ try {
   await see("0.0.0.0:3001");
   assert.deepEqual(
     await page.evaluate(() => window.calls.filter((r) => r.op === "env")),
-    [{ op: "env", values: { HOST: "0.0.0.0", TRUSTED_PROXIES: "192.168.28.1", CLIENT_IP_HEADER: "x-real-ip", JMUX_CLI_PATH: "C:\\Tools" } }],
+    [{ op: "env", values: { HOST: "0.0.0.0", TRUSTED_PROXIES: "192.168.28.1", CLIENT_IP_HEADER: "x-real-ip", JMUX_ORIGIN_IP: "192.0.2.10", JMUX_CLI_PATH: "C:\\Tools" } }],
   );
+  await setProxyError(proxyError);
   await click("待检查");
+  await btn("检查失败").waitFor();
+  assert.equal(await page.getByRole("alert").textContent(), proxyError);
+  await setProxyError("");
+  await click("检查失败");
   await see("已通过");
+  assert.equal(await page.getByRole("alert").count(), 0);
   await click("概览");
   await see("手机访问正常");
   await click("偏好设置");

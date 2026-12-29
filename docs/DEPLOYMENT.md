@@ -43,9 +43,9 @@ Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态�
 
 在「权限设置」确认终端控制、任务写入、审批与提问、文件上传或全局只读的调整后，后续操作立即使用新权限。自动打开共享桌面在下次启动生效。「环境变量」用于修改监听与代理、CLI 搜索路径和接入方式。保存环境变量会重启并结束专用终端，请先保存工作。
 
-手机配对前点击“配对新设备”，本机和公网启动标识、HTTPS 和两个实时连接入口检查通过后显示二维码及手动码。五分钟内仅可用一次。刷新、取消、关闭窗口或锁屏会撤销本窗口尚未使用的配对码。若回环超时，先确认本机服务和防火墙记录，在检查通过前不能生成配对码。
+点击“配对设备”后，托盘直接用运行中服务的启动标识核对公网 HTTPS 的 `/health`，无须从本机网卡绕回受信代理。两个实时入口的未登录检查也通过后才生成二维码及手动码。五分钟内仅可用一次。刷新、取消、关闭窗口或锁屏会撤销本窗口未使用的配对码。
 
-**升级到 J 版时请先核对已配对设备。** 托盘启动时，原有的 `JMUX_WORKSPACE_HOME`、附加目录、盘符和远程项目列表不再缩小范围，已有配对设备也能查看新增范围的历史。设置页没有这些字段，旧文件中的值保留给独立命令行模式。需要限制目录的实例请继续使用 `jmux.exe start`。
+**升级到 J 版时请先核对已配对设备。** 托盘启动时，原有的 `JMUX_WORKSPACE_HOME`、附加目录、盘符和远程项目列表不再缩小范围，已有配对设备也能查看新增范围的历史。设置页没有这些字段，升级时保留原文件中的设置。旧版 `JMUX_WORKSPACE_MODE` 已停用，`JMUX_CODEX_REMOTE_WORKSPACES` 和 `JMUX_CODEX_REMOTE_CONTROL` 仍用于独立 CLI 的远程项目范围。它们不参与配对或 TLS 校验。需要限制目录的实例请继续使用 `jmux.exe start`。
 
 「会话」列出本机专用终端。通过 FRP 打开浏览器的 Codex 页可查看本机和已连接远端的项目与归档。无需复制项目标识。新建时可选择本机固定盘、远程 Linux 主目录或根目录、远程 Windows 盘符。远程会话按主机和实际目录分组。打开「更多操作」或向左滑动空闲会话可归档。在「已归档」中打开同一菜单即可恢复或永久删除，删除需再次确认。请先核对主机和目录。需要已配对设备、任务写入权限和支持相应操作的远程 Codex。全局只读、正在运行、等待审批或列表过期时不能提交。出现结果未确认的提示时，请刷新两个列表后核对，避免重复提交。加载某台主机更早的会话会暂停该主机首页轮询，手动刷新回到最新一页。「打开共享桌面」会尝试复用控制端点，原窗口的在途线程仍以实际归属为准。
 
@@ -71,7 +71,7 @@ Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态�
 - 新建目录仅授权当前账号、管理员和系统账号。已有权限过宽时拒绝使用，保留原文件及权限。先检查目录、配置和数据库 ACL，完成一致性备份再处理。重复执行 setup 不清除数据库。
 - 保持回环监听和可信代理边界。未启用写入时不允许操作终端。`JMUX_READ_ONLY=1` 优先于写入设置。服务退出、升级、崩溃或注销会终止专用进程，手机网络断开只释放连接。
 
-`doctor --check-proxy` 和 `pair` 默认校验公共 HTTPS 证书。使用私有证书的组织可在本机设置 `JMUX_PROXY_CA_FILE` 为 PEM 格式的 CA 公共证书绝对路径，仅影响这两个命令的代理探测。客户端仍需独立信任证书。不要填写私钥。公共域名无需此配置。
+`doctor --check-proxy` 和 `pair` 默认校验公共 HTTPS 证书。使用私有证书的组织可在本机设置 `JMUX_PROXY_CA_FILE` 为 PEM 格式的 CA 公共证书绝对路径，仅影响 Windows 的代理检查和配对前探测。客户端仍需独立信任证书。不要填写私钥。公共域名无需此配置。
 
 ### Windows 覆盖安装
 
@@ -106,7 +106,34 @@ localPort = 3001
 - `TRUSTED_PROXIES` 填 JMux 收到连接时看到的来源地址。授权后的 `JMux LAN FRP` 规则只允许这些来源连接当前程序的指定 TCP 端口。`0.0.0.0` 监听所有 IPv4 网卡，不能用作 frpc 的目标地址。
 - 仅在可信入口覆盖客户端传入的 `X-Real-IP` 时使用 `x-real-ip`。若链路只提供 `X-Forwarded-For`，改用 `x-forwarded-for` 并核对代理跳数。无法保证请求头可信时使用 `none`。
 - JMux 只管理本机规则。若另一台电脑限制出站，需在该机允许 frpc 连接 JMux 的 TCP 3001 端口和 frps 服务端。局域网内这段 HTTP 为明文，仅在可信网络使用。
-- 保存并重启后，在 frpc 电脑上检查 TCP 连通性（Windows PowerShell 可用 `Test-NetConnection 192.168.28.20 -Port 3001`），再到 JMux 电脑上运行 `jmux.exe doctor --check-proxy` 验证公网入口。切回同机时恢复回环监听并清空受信代理，按生效配置更新防火墙以删除局域网规则。
+- 保存并重启后，在 frpc 电脑上检查 TCP 连通性（Windows PowerShell 可用 `Test-NetConnection 192.168.28.20 -Port 3001`），再在托盘的「环境变量 → 代理检查」验证公网入口。独立 CLI 的 `doctor --check-proxy` 和 `pair` 还需要能从本机读取 `/health`。固定网卡仅允许 frpc 访问时，优先从托盘检查和配对。切回同机时恢复回环监听并清空受信代理，按生效配置更新防火墙以删除局域网规则。
+
+### Nginx 终止 HTTPS 时的配对排查
+
+连接顺序为手机或 JMux 电脑 → Nginx 的 HTTPS 站点 → frps 的 HTTP 虚拟主机端口或 TCP 隧道映射端口 → frpc → JMux。Nginx 向后端发送 HTTP，保留公网 Host、`X-Forwarded-Proto: https` 和 WebSocket Upgrade 头。frpc 的目标使用 JMux 电脑的局域网地址。证书留在 Nginx。检查域名时，必须从 JMux 电脑也能通过 HTTPS 访问同一个站点。
+
+在故障 Windows 电脑的 PowerShell 中替换示例域名后运行。使用 `curl.exe` 避免 Windows PowerShell 的别名。命令不跟随重定向，也不忽略证书错误。
+
+```powershell
+Resolve-DnsName jmux.example.com -Type A
+curl.exe --noproxy "*" --http1.1 --max-time 10 -sS -o NUL -w "HTTP %{http_code}" "https://jmux.example.com/health"
+```
+
+| 结果 | 处理 |
+| --- | --- |
+| `curl (35)`、HTTP 000 | TLS 握手未完成。检查 DNS、443 的实际监听服务、Nginx 域名匹配、证书链和网关回访路径。尚未收到 JMux 的 HTTP 响应。 |
+| 解析包含 `198.18.0.0/15` | 这是测试保留网段，可能来自本机 TUN 或路由器的 Fake-IP。用 `Find-NetRoute -RemoteIPAddress 198.18.0.1` 和 `Get-DnsClientServerAddress -AddressFamily IPv4` 确认网卡与解析来源。在提供 Fake-IP 的设备上让此完整域名使用真实解析和可达路由。刷新缓存后复测。仅设置直连规则或 `--noproxy` 不能保证改变系统解析。 |
+| 403、421 | 检查来源是否为受信 frpc、原始协议是否标为 HTTPS、公网 Host 是否保留。 |
+| 502、503、504 | 检查 Nginx 的上游、frps 端口、frpc 在线状态、局域网目标和入站规则。 |
+| 200 仍无法配对 | 托盘还要核对 JMux 响应和本机启动标识。确认代理不缓存 `/health`，`/ws` 和 `/shell` 保留升级头，未登录探测预期返回 401。 |
+
+如果无法管理 DNS，可在 Windows 桌面「环境变量 → 监听与代理 → 入口解析 IP」填写实际 HTTPS 入口的 IP（`JMUX_ORIGIN_IP`）。先按下面的 PowerShell 命令验证同一条路线。输入完整的手机入口和从域名管理后台或运维方确认的真实 IPv4。测试网段、JMux 的 HTTP 端口和 frpc 的内网地址不能代替 HTTPS 入口。
+
+```powershell
+$u=[uri](Read-Host '手机入口网址（含 https://）'); $ip=[ipaddress](Read-Host 'Nginx 真实 IPv4'); curl.exe --noproxy '*' --resolve "$($u.DnsSafeHost):$($u.Port):$($ip.IPAddressToString)" --http1.1 --max-time 10 -sS -o NUL -w 'HTTP %{http_code}' "$($u.GetLeftPart([UriPartial]::Authority))/health"
+```
+
+仅在直连正常且确认目标为预期 JMux 后使用。保留原 HTTPS 域名和 RP ID。保存前先完成专用终端任务，保存会重启服务。该字段仅作用于 JMux 的代理检查，仍按原域名发送 TLS SNI、Host 和 Origin，并验证证书及启动标识。不会改动系统 hosts、手机 DNS 或防火墙。入口或 IP 更换后需重新核对，清空并保存可恢复系统解析。如果真实地址仍无法完成握手，先检查 Nginx 的实际监听和站点证书，或请网络管理员核对分流。
 
 ### Windows 候选安装和退回演练
 
@@ -462,8 +489,8 @@ frp 有两种常见接法。选择哪一种取决于 **TLS 在哪里终止**：
 
 |方式|TLS 终止位置|frp 代理类型|适用|
 |---|---|---|---|
-|HTTP 子域代理|frps 前面的 CDN/反代，或 frps vhost HTTPS 层|`type = "http"`|上游已经处理 HTTPS，frpc 只转发 HTTP 到本地|
-|`https2http` 插件|运行 `frpc` 的机器|`type = "https"` + `https2http`|证书和私钥在内网 JMux 主机，由 frpc 终止 HTTPS|
+|HTTP 子域代理|frps 前面的 CDN 或 Nginx 等反向代理|`type = "http"`|上游已经处理 HTTPS，frpc 只转发 HTTP 到本地|
+|`https2http` 插件|运行 `frpc` 的机器|`type = "https"` + `https2http`|证书和私钥在 frpc 主机，由 frpc 终止 HTTPS|
 
 ### 8.1 HTTP 子域代理
 
@@ -473,14 +500,13 @@ Windows 托盘的「环境变量 → 接入方式」默认沿用已有 HTTPS 代
 
 只有托盘模式管理子进程。先核对本机回环服务，再连接隧道。连接失败将退避重试，同名冲突时停止，请检查子域名与已有代理，修正后重新启动。配对前还会重新核验 HTTPS、启动标识和实时连接。退出只关闭本次受管进程。
 
-如果公网入口已经通过 CDN、负载均衡或 frps 的 HTTPS vhost 完成 TLS 终止，frpc 只把 HTTP 请求转给本机 JMux，可使用这种方式。
+如果公网入口已经通过 CDN、负载均衡或 Nginx 完成 TLS 终止，frpc 只把 HTTP 请求转给 JMux，可使用这种方式。下例假设反代和 frps 在同一台主机，代理上游为 `http://127.0.0.1:8080`。仅允许反代访问这个端口。
 
 `frps.toml`：
 
 ```toml
 bindPort = 7000
-vhostHTTPPort = 80
-vhostHTTPSPort = 443
+vhostHTTPPort = 8080
 subdomainHost = "example.com"
 ```
 
@@ -556,8 +582,7 @@ crtPath = "/path/to/fullchain.pem"
 keyPath = "/path/to/privkey.pem"
 hostHeaderRewrite = "jmux.example.com"
 
-[proxies.plugin.headers]
-X-Forwarded-Proto = "https"
+requestHeaders.set.X-Forwarded-Proto = "https"
 ```
 
 证书与私钥放在运行 `frpc` 的机器上，并用最小权限保护。JMux 侧：

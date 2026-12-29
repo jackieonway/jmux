@@ -68,9 +68,10 @@ pub(super) async fn issue(s: Arc<AppState>) -> Result<Value, String> {
         .public_origin
         .as_deref()
         .ok_or("请先配置手机入口。")?;
-    if s.paused() || !windows_data::check_proxy(&s.boot_config).await {
-        return Err("检查失败，未生成配对码。请核对本机端口、HTTPS、代理和实时连接。".into());
+    if s.paused() {
+        return Err("请先恢复手机访问。".into());
     }
+    windows_data::check_proxy(&s.boot_config, Some(&s.boot_id)).await?;
     let mut session = SESSION.lock().unwrap();
     if s.paused() || generation != session.generation {
         return Err("配对已取消。".into());

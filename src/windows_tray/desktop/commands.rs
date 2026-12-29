@@ -307,11 +307,12 @@ pub(super) async fn run(
             return Ok(Value::Null);
         }
         Check => {
-            return if windows_data::check_proxy(&service()?.boot_config).await {
-                Ok(json!("入口检查通过。"))
-            } else {
-                Err("入口检查失败，请核对回环端口、证书和 WebSocket 转发。".into())
+            let app = service()?;
+            if app.paused() {
+                return Err("请先恢复手机访问。".into());
             }
+            windows_data::check_proxy(&app.boot_config, Some(&app.boot_id)).await?;
+            return Ok(json!("入口检查通过。"));
         }
         Pair => return tickets::issue(service()?).await,
         Ticket => return Ok(tickets::status(service()?.as_ref())),

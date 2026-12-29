@@ -254,31 +254,163 @@ pub fn prepare(create: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn health(client: &reqwest::Client, origin: &str) -> Option<String> {
-    let mut response = client.get(format!("{origin}/health")).send().await.ok()?;
-    if response.status() != 200 {
-        return None;
+// 诊断只使用固定提示和状态码，不向网页、日志返回 URL、响应正文或上游错误。
+fn request_problem(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "连接超时，请核对域名解析、端口及内网到公网的回访路径";
     }
+    let mut cause = std::error::Error::source(error);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<io::Error>() {
+            match io.kind() {
+                io::ErrorKind::ConnectionRefused => return "连接被拒绝，请检查目标端口是否监听",
+                io::ErrorKind::InvalidData if error.is_connect() => {
+                    return "TLS 校验失败，请检查证书域名、有效期和完整证书链"
+                }
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionAborted
+                    if error.is_connect() =>
+                {
+                    return "建立连接时被断开，请检查 HTTPS 监听、域名匹配及 TLS 握手"
+                }
+                _ => {}
+            }
+        }
+        cause = err.source();
+    }
+    if error.is_connect() {
+        "无法建立连接，请检查 DNS、端口和 TLS 证书"
+    } else {
+        "未收到完整响应，请检查代理与上游连接"
+    }
+}
+
+fn health_status(status: u16) -> String {
+    let hint = match status {
+        301 | 302 | 303 | 307 | 308 => "请直接使用最终 HTTPS 地址，取消此路径的跳转",
+        403 => "请检查访问限制、受信代理及 X-Forwarded-Proto",
+        421 => "请保留公网 Host 或 X-Forwarded-Host",
+        502..=504 => "请检查 frpc 目标地址、端口和防火墙",
+        _ => "请检查域名和 /health 转发路径",
+    };
+    format!("返回 {status}，{hint}。")
+}
+
+fn benchmark_address(ip: std::net::IpAddr) -> bool {
+    matches!(ip.to_canonical(), std::net::IpAddr::V4(v4) if matches!(v4.octets(), [198, 18 | 19, _, _]))
+}
+
+pub(crate) fn origin_ip(raw: &str) -> Result<std::net::IpAddr, &'static str> {
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical())
+        .ok()
+        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast() && !benchmark_address(*ip))
+        .ok_or("入口解析 IP 请填写实际 HTTPS 入口地址，不带协议、端口或路径。")
+}
+
+fn origin_override() -> Option<String> {
+    std::env::var("JMUX_ORIGIN_IP")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+// 仅在 HTTPS 连接失败后复查系统解析。保留地址是线索，不能据此改写 DNS 或放宽 TLS。
+async fn connection_problem(error: &reqwest::Error) -> String {
+    let message = format!("{}。", request_problem(error));
+    let Some(url) = error.url() else {
+        return message;
+    };
+    if url.scheme() != "https" || !(error.is_connect() || error.is_timeout()) {
+        return message;
+    }
+    if origin_override().is_some() {
+        return format!("{message}请核对入口解析 IP。");
+    }
+    let Some(name) = url.host_str() else {
+        return message;
+    };
+    let lookup = tokio::net::lookup_host((name, url.port().unwrap_or(443)));
+    if let Ok(Ok(mut addresses)) =
+        tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await
+    {
+        if addresses.any(|a| benchmark_address(a.ip())) {
+            return "连接失败。域名解析含 198.18.0.0/15，请检查 Fake-IP 和代理分流。".into();
+        }
+    }
+    message
+}
+
+#[test]
+fn proxy_benchmark_range() {
+    for (ip, expected) in [
+        ("198.17.255.255", false),
+        ("198.18.0.0", true),
+        ("198.19.255.255", true),
+        ("::ffff:198.18.0.134", true),
+        ("198.20.0.0", false),
+        ("192.168.28.1", false),
+        ("::1", false),
+    ] {
+        assert_eq!(benchmark_address(ip.parse().unwrap()), expected);
+    }
+    for invalid in [
+        "0.0.0.0",
+        "::",
+        "198.18.0.134",
+        "https://jmux.test",
+        "192.0.2.1:443",
+    ] {
+        assert!(origin_ip(invalid).is_err());
+    }
+    assert!(origin_ip("192.0.2.1").is_ok());
+    assert!(origin_ip("2001:db8::1").is_ok());
+}
+
+pub(crate) async fn health(client: &reqwest::Client, origin: &str) -> Result<String, String> {
+    let mut response = match client.get(format!("{origin}/health")).send().await {
+        Ok(response) => response,
+        Err(error) => return Err(connection_problem(&error).await),
+    };
+    if response.status() != 200 {
+        return Err(health_status(response.status().as_u16()));
+    }
+    let invalid = "未返回有效的 JMux 状态，请检查代理目标。";
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| invalid)? {
         if chunk.len() + bytes.len() > 16384 {
-            return None;
+            return Err(invalid.into());
         }
         bytes.extend(chunk);
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    if value["product"] != "jmux" || value["status"] != "ok" {
-        return None;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if value["product"] != config::PRODUCT_TOKEN || value["status"] != "ok" {
+        return Err(invalid.into());
     }
-    Some(value["bootId"].as_str()?.to_string())
+    value["bootId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid.into())
 }
 
-pub async fn check_proxy(config: &config::DeploymentConfig) -> bool {
-    let Some(origin) = &config.public_origin else {
-        return false;
-    };
+pub(crate) async fn check_proxy(
+    config: &config::DeploymentConfig,
+    running_boot: Option<&str>,
+) -> Result<(), String> {
+    let origin = config
+        .public_origin
+        .as_deref()
+        .ok_or("请先配置 HTTPS 手机入口。")?;
     let mut builder = reqwest::Client::builder();
-    // 仅为本次代理诊断添加明确配置的私有 CA。保留完整的主机名、有效期和证书链检查。
+    // 仅为配置的域名解析目的地址，原始 URL、TLS 主机名、Host 和 Origin 均不变。
+    if let Some(raw) = origin_override() {
+        let url = reqwest::Url::parse(origin).map_err(|_| "手机入口地址无效。")?;
+        let domain = url.domain().ok_or("手机入口必须使用域名。")?;
+        builder = builder.resolve(domain, (origin_ip(&raw)?, 0).into());
+    }
+    // 只信任明确配置的私有 CA，保留主机名、有效期和证书链校验。
     if let Some(path) = std::env::var_os("JMUX_PROXY_CA_FILE").filter(|p| !p.is_empty()) {
         let path = Path::new(&path);
         let cert = path
@@ -286,35 +418,40 @@ pub async fn check_proxy(config: &config::DeploymentConfig) -> bool {
             .then(|| fs::read(path).ok())
             .flatten()
             .filter(|pem| pem.len() <= 65536 && !pem.windows(11).any(|s| s == b"PRIVATE KEY"))
-            .and_then(|pem| reqwest::Certificate::from_pem(&pem).ok());
-        let Some(cert) = cert else {
-            eprintln!("error JMUX_PROXY_CA_FILE 必须指向有效的 PEM 公共 CA 证书");
-            return false;
-        };
+            .and_then(|pem| reqwest::Certificate::from_pem(&pem).ok())
+            .ok_or("JMUX_PROXY_CA_FILE 必须指向有效的 PEM 公共 CA 证书。")?;
         builder = builder.add_root_certificate(cert);
     }
-    let Ok(client) = builder
+    let client = builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(6))
         .http1_only()
         .build()
-    else {
-        return false;
+        .map_err(|_| "无法初始化 HTTPS 检查。")?;
+
+    // 托盘持有当前服务的真实启动标识。固定网卡监听时，本机不一定是受信代理。
+    // 独立 CLI 没有服务状态，仍需经本机 /health 核对，不能只信任公网的返回值。
+    let local;
+    let expected = if let Some(boot) = running_boot {
+        boot
+    } else {
+        let host = match config.bind_host.as_str() {
+            "0.0.0.0" | "localhost" => "127.0.0.1".into(),
+            "::" | "[::]" => "[::1]".into(),
+            h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+            h => h.to_owned(),
+        };
+        local = health(&client, &format!("http://{host}:{}", config.port))
+            .await
+            .map_err(|e| format!("本机 /health {e}固定网卡监听时请从托盘检查。"))?;
+        &local
     };
-    let host = match config.bind_host.as_str() {
-        "0.0.0.0" | "localhost" => "127.0.0.1".into(),
-        "::" => "[::1]".into(),
-        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-        h => h.to_owned(),
-    };
-    let Some(local) = health(&client, &format!("http://{host}:{}", config.port)).await else {
-        eprintln!("error 本地 JMux 健康检查失败，请先运行 start 并检查监听端口");
-        return false;
-    };
-    if health(&client, origin).await.as_ref() != Some(&local) {
-        eprintln!("error HTTPS 证书、代理或服务启动标识检查失败");
-        return false;
+    let public = health(&client, origin)
+        .await
+        .map_err(|e| format!("公网 /health {e}"))?;
+    if public != expected {
+        return Err("公网与本机的启动标识不一致，请检查代理目标和缓存。".into());
     }
     for route in ["ws", "shell"] {
         let res = client
@@ -325,16 +462,16 @@ pub async fn check_proxy(config: &config::DeploymentConfig) -> bool {
             .header("Sec-WebSocket-Version", "13")
             .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
             .send()
-            .await;
-        if !res.is_ok_and(|r| r.status() == 401) {
-            eprintln!("error /{route} 未返回预期的未登录响应，请检查 WebSocket Upgrade");
-            return false;
+            .await
+            .map_err(|e| format!("/{route} {}。", request_problem(&e)))?;
+        if res.status() != 401 {
+            return Err(format!(
+                "/{route} 返回 {}，预期 401，请检查 WebSocket Upgrade 转发。",
+                res.status().as_u16()
+            ));
         }
     }
-    println!(
-        "ok    HTTPS 指向本机服务，两个 Upgrade 请求均被要求登录。已登录 WSS 仍需配对后验证。"
-    );
-    true
+    Ok(())
 }
 
 /// Inno Setup 检测此标识，在当前桌面上的 JMux 停止前不替换文件。

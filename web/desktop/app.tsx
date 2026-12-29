@@ -290,6 +290,7 @@ function Environment({
           {field("TRUSTED_PROXIES", "受信代理", "代理 IP 或 CIDR，以逗号分隔")}
           {field("CLIENT_IP_HEADER", "客户端 IP 头")}
           {field("TRUSTED_PROXY_HOPS", "代理跳数", "1")}
+          {field("JMUX_ORIGIN_IP", "入口解析 IP", "可选，仅用于本机核验 HTTPS 域名，留空使用系统 DNS")}
         </div>
         <Title>命令行</Title>
         <div className="panel form env-fields p-5">

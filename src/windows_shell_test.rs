@@ -309,7 +309,10 @@ async fn tray_fixture() {
     assert_eq!(std::env::var("JMUX_WIZARD_FIXTURE").as_deref(), Ok("1"));
     windows_data::verify_env().unwrap();
     config::load_env_file();
-    let config = config::require_production_config().unwrap();
+    let mut config = config::require_production_config().unwrap();
+    // 模拟只允许异机 frpc 接入的固定网卡。所有流量仍通过测试专用内存监听器。
+    config.bind_host = "192.0.2.20".into();
+    config.trusted_proxies = vec!["192.0.2.1".into()];
     assert!(config
         .public_origin
         .as_deref()
@@ -321,7 +324,7 @@ async fn tray_fixture() {
     let db = db::Db::open(&config::database_path()).unwrap();
     let state = Arc::new(AppState::new(db, config));
     let app = build_router(state.clone()).layer(Extension(ConnectInfo(SocketAddr::from((
-        [127, 0, 0, 1],
+        [192, 0, 2, 1],
         50001,
     )))));
     let (tx, rx) = tokio::sync::mpsc::channel(1);

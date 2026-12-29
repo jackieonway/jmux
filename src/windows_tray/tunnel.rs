@@ -364,7 +364,7 @@ async fn run_once(
             },
             _=child.wait()=>return Ok(false),
             _=&mut poll=>{
-                let ok=windows_data::check_proxy(local).await;
+                let ok=windows_data::check_proxy(local, None).await.is_ok();
                 if ok!=online || !ok{report(if ok {"手机入口已核验"}else{"等待 HTTPS 入口，请检查域名"});}
                 online=ok;
                 poll.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(if ok{60}else{15}));
@@ -426,8 +426,7 @@ pub(super) async fn manage(cfg: config::DeploymentConfig, boot: String) {
     loop {
         if windows_data::health(&client, &format!("http://{host}:{}", cfg.port))
             .await
-            .as_deref()
-            == Some(&boot)
+            .is_ok_and(|id| id == boot)
         {
             report("正在连接专用隧道…");
             match run_once(&settings, &cfg, &file, &secret).await {

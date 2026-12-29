@@ -59,17 +59,13 @@ pub(super) fn open(hwnd: HWND) {
     button(hwnd, BACK, "取消", [22, 423, 132, 36]);
     button(hwnd, PAIR, "刷新配对码", [254, 423, 182, 36]);
     host().runtime.spawn(async move {
-        let valid = windows_data::check_proxy(&s.boot_config).await;
+        let result = windows_data::check_proxy(&s.boot_config, Some(&s.boot_id)).await;
         post(move |h| {
             if s.paused() || seq != PENDING.get() || !VISIBLE.get() {
                 return;
             }
-            if !valid {
-                text(
-                    h,
-                    NOTE,
-                    "检查失败，未生成配对码。请核对证书、本机端口、代理目标和 WebSocket 转发。",
-                );
+            if let Err(reason) = result {
+                text(h, NOTE, &format!("检查失败，{reason}"));
                 return;
             }
             let Some(origin) = &s.boot_config.public_origin else {

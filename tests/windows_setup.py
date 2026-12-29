@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 assert os.name == "nt"
 binary = str(Path(sys.argv[1]).resolve())
@@ -59,6 +60,35 @@ with tempfile.TemporaryDirectory(prefix="jmux-setup-") as tmp:
     env["PATH"]=tmp+os.pathsep+str(Path(node).parent)
     report = run("doctor", JMUX_READ_ONLY="1")
     assert b"skip" in report and b"false" in report
+    # 模拟托盘创建的配置和一条在 TLS 握手时断开的公网入口，不连接真实站点。
+    def respond(listener, health):
+        with listener.accept()[0] as conn:
+            conn.settimeout(5)
+            conn.recv(4096)
+            if health:
+                conn.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n'
+                             b'{"product":"jmux","status":"ok","bootId":"fixture-secret"}')
+
+    with socket.socket() as local, socket.socket() as public:
+        threads=[]
+        for listener in (local,public):
+            listener.bind(("127.0.0.1",0))
+            listener.listen()
+            listener.settimeout(15)
+            worker=threading.Thread(target=respond,args=(listener,listener is local),daemon=True)
+            worker.start()
+            threads.append(worker)
+        (data/"jmux.env").write_text(
+            f"PUBLIC_ORIGIN=https://localhost:{public.getsockname()[1]}\nRP_ID=localhost\n"
+            f"SERVER_PORT={local.getsockname()[1]}\n",encoding="utf8")
+        report=run("doctor","--check-proxy",code=1)
+        for worker in threads:
+            worker.join(2)
+            assert not worker.is_alive()
+        assert "公网 /health".encode() in report and b"TLS" in report
+        assert "桌面版自动发现".encode() in report and b"JMUX_WORKSPACE_ROOTS" not in report
+        (data/"jmux.env").write_text(config,encoding="utf8")
+        print("无工作区的桌面配置、TLS 握手中断和启动标识脱敏通过")
     extra = root / "附加 项目"
     extra.mkdir()
     roots = json.dumps([str(extra)], ensure_ascii=False)

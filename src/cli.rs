@@ -342,6 +342,15 @@ async fn run_doctor(_options: &HashMap<String, String>) -> i32 {
         let cfg = &config_result.config;
         if let Some(roots) = crate::workspace::windows::workspaces() {
             println!("ok    工作区与数据目录权限，工作区数量 {}", roots.len());
+        } else if [
+            "JMUX_WORKSPACE_HOME",
+            "JMUX_WORKSPACE_ROOTS",
+            "JMUX_WORKSPACE_DRIVES",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+        {
+            println!("skip  未设置 CLI 工作区，桌面版自动发现项目，不影响配对");
         } else {
             eprintln!("error 工作区不可访问或配置无效，请检查 JMUX_WORKSPACE_HOME 和 JMUX_WORKSPACE_ROOTS");
             problems += 1
@@ -351,8 +360,12 @@ async fn run_doctor(_options: &HashMap<String, String>) -> i32 {
             crate::capabilities::Capability::Terminal.enabled()
         );
         if _options.contains_key("check-proxy") && config_result.errors.is_empty() {
-            if !crate::windows_data::check_proxy(cfg).await {
-                problems += 1
+            match crate::windows_data::check_proxy(cfg, None).await {
+                Ok(()) => println!("ok    HTTPS 指向本机服务，两个 Upgrade 请求均被要求登录。已登录 WSS 仍需配对后验证。"),
+                Err(reason) => {
+                    eprintln!("error {reason}");
+                    problems += 1;
+                }
             }
         } else {
             println!("skip  HTTPS、WebSocket 与设备配对未探测");
@@ -388,7 +401,8 @@ async fn run_pair() -> i32 {
         }
     };
     #[cfg(windows)]
-    if !crate::windows_data::check_proxy(&config).await {
+    if let Err(reason) = crate::windows_data::check_proxy(&config, None).await {
+        eprintln!("error {reason}");
         return 1;
     }
     let Some(origin) = config.public_origin else {

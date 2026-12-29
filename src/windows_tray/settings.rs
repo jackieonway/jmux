@@ -18,6 +18,7 @@ pub(super) const EDITABLE: &[&str] = &[
     "TRUSTED_PROXIES",
     "CLIENT_IP_HEADER",
     "TRUSTED_PROXY_HOPS",
+    "JMUX_ORIGIN_IP",
     "JMUX_CLI_PATH",
 ];
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -336,6 +337,9 @@ fn save_config(changes: &Updates) -> Result<(), String> {
         } else {
             env.remove(k);
         }
+    }
+    if let Some(Some(ip)) = changes.get("JMUX_ORIGIN_IP") {
+        windows_data::origin_ip(ip)?;
     }
     let parsed = config::read_deployment_config(&env);
     if !parsed.errors.is_empty() {

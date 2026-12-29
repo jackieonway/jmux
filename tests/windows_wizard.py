@@ -58,8 +58,15 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             r=conn.getresponse()
             data=r.read()
             status=r.status
-            if self.path=="/health" and self.server.fail=="boot":
-                data=json.dumps({**json.loads(data),"bootId":"other"}).encode()
+            if self.path=="/health":
+                failure=self.server.fail
+                if failure in (403,421,502):
+                    # 保留正确的 JMux 正文，确保非成功状态不会被误判为健康。
+                    status=failure
+                elif failure=="product":
+                    data=json.dumps({**json.loads(data),"product":"other"}).encode()
+                elif failure=="boot":
+                    data=json.dumps({**json.loads(data),"bootId":"other"}).encode()
             if self.path==self.server.fail:
                 status=400
             self.send_response(status)
@@ -92,6 +99,8 @@ def run(binary,tmp,certs):
     proxy.calls=set()
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certs/"server.pem",certs/"server.key")
+    server_names=[]
+    ctx.set_servername_callback(lambda sock,name,context: server_names.append(name))
     proxy.socket=ctx.wrap_socket(proxy.socket,server_side=True)
     thread=threading.Thread(target=proxy.serve_forever,daemon=True)
     thread.start()
@@ -99,6 +108,7 @@ def run(binary,tmp,certs):
     proc=start(binary,env,"tray","--native")
     h=None
     local=None
+    reserved=None
     try:
         h=wait(lambda:windows(proc.pid))[0]
         wait(lambda:user.GetDlgItem(h,202))
@@ -140,8 +150,14 @@ def run(binary,tmp,certs):
             wait(lambda:not user.IsWindow(w.HWND(h)))
             ca=Path(tmp)/"fixture.pem"
             shutil.copyfile(certs/"ca.pem",ca)
-            env.update(JMUX_WIZARD_FIXTURE="1",JMUX_PROXY_CA_FILE=str(ca))
-            local=http.server.ThreadingHTTPServer(("127.0.0.1",int(port)),Fixture)
+            env.update(JMUX_WIZARD_FIXTURE="1",JMUX_PROXY_CA_FILE=str(ca),JMUX_ORIGIN_IP="127.0.0.1")
+            # 配置的端口没有本机 HTTP 服务。仅测试代理可经独立桥接端口访问
+            # 托盘进程的 Axum 内存监听器，校验必须直接使用运行中实例的 bootId。
+            reserved=socket.socket()
+            reserved.bind(("127.0.0.1",int(port)))
+            local=http.server.ThreadingHTTPServer(("127.0.0.1",0),Fixture)
+            proxy.local=local.server_port
+            assert proxy.local!=int(port)
             local.lock=threading.Lock()
             proc=subprocess.Popen([str(Path(sys.argv[3]).resolve()),"--ignored","--exact",
                 "tests::windows_shell_test::tray_fixture","--test-threads=1","--nocapture"],
@@ -155,24 +171,34 @@ def run(binary,tmp,certs):
             wait(lambda:"失败" in text(h,112))
             assert not user.GetDlgItem(h,302)
             shutil.copyfile(certs/"ca.pem",ca)
-        try:
-            conn=http.client.HTTPConnection("127.0.0.1",int(port),timeout=3)
-            conn.request("GET","/health")
-            print("本机回环状态",conn.getresponse().status,flush=True)
-            conn.close()
-        except OSError as err:
-            print("本机回环异常",type(err).__name__,flush=True)
-        for failure in ("boot","/ws","/shell"):
+        if not local:
+            try:
+                conn=http.client.HTTPConnection("127.0.0.1",int(port),timeout=3)
+                conn.request("GET","/health")
+                print("本机回环状态",conn.getresponse().status,flush=True)
+                conn.close()
+            except OSError as err:
+                print("本机回环异常",type(err).__name__,flush=True)
+        for failure,reason in ((403,"403"),(421,"421"),(502,"502"),("product","JMux"),
+                               ("boot","启动标识"),("/ws","/ws"),("/shell","/shell")):
             proxy.calls.clear()
             proxy.fail=failure
             invoke(h,110)
-            wait(lambda:"失败" in text(h,112),26)
+            endpoint=failure if failure in ("/ws","/shell") else "/health"
+            wait(lambda:endpoint in proxy.calls and "失败" in (note:=text(h,112)) and reason in note,26)
             assert not user.GetDlgItem(h,302)
             print("代理检查",failure,sorted(proxy.calls),flush=True)
-            assert ("/health" if failure=="boot" else failure) in proxy.calls
+            if endpoint=="/health":
+                assert proxy.calls=={"/health"}
+        proxy.calls.clear()
+        server_names.clear()
         proxy.fail=None
         invoke(h,110)
         wait(lambda:user.GetDlgItem(h,302),26)
+        assert proxy.calls=={"/health","/ws","/shell"}
+        assert server_names and set(server_names)=={"localhost"}
+        if local:
+            print("配置端口无本机监听，HTTPS 已核对托盘启动标识和两个 Upgrade",flush=True)
         first=text(h,302)
         assert len(first)>32
         invoke(h,111)
@@ -198,6 +224,8 @@ def run(binary,tmp,certs):
             local.shutdown()
             local.server_close()
             proc.stdin.close()
+        if reserved:
+            reserved.close()
         if proc.poll() is None:
             proc.wait(10)
         assert proc.returncode==0
