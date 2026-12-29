@@ -84,7 +84,7 @@ const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\JMux.Windows.x64_is1';
 
 var
-  SavedExe: String;
+  SavedExe, BlockedImage: String;
   FirewallCheck, LaunchCheck, ShortcutCheck: TNewCheckBox;
   FirewallResult: String;
 
@@ -207,6 +207,7 @@ var
   Path, Prefix: String;
 begin
   Result := True;
+  BlockedImage := '';
   Prefix := AppFile + '.previous-';
   if FindFirst(Prefix + '*.old', Item) then
     try
@@ -216,10 +217,16 @@ begin
           try
             if CompareText(Path, Prefix + GetSHA256OfFile(Path) + '.old') = 0 then
               if not DeleteFile(Path) then
+              begin
+                BlockedImage := Path;
                 Result := False;
+                Exit;
+              end;
           except
             Log('Could not verify previous JMux executable');
+            BlockedImage := Path;
             Result := False;
+            Exit;
           end;
       until not FindNext(Item);
     finally
@@ -423,7 +430,8 @@ end;
 
 procedure AskRemoveData;
 var
-  DataDir: String;
+  DataDir, Reason: String;
+  Output: TExecOutput;
   Code: Integer;
 begin
   if Moving or (UninstallSilent and not Guided) then
@@ -437,16 +445,57 @@ begin
     Exit;
   while DirExists(DataDir) do
   begin
-    if not CheckForMutexes('{#Running}') and
-       Exec(AppFile, '--purge-default-data --yes "' + DataDir + '"', ExpandConstant('{app}'),
-         SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and not DirExists(DataDir) then
-      Exit;
-    if MsgBox('未能清空 JMux 数据。请退出 JMux，检查文件占用和目录权限后重试。取消卸载不会恢复已经删除的文件。',
+    if CheckForMutexes('{#Running}') then
+      Reason := 'JMux 已重新启动，请先从系统托盘退出。'
+    else if not ExecAndCaptureOutput(AppFile, '--purge-default-data --yes "' + DataDir + '"',
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then
+      Reason := Format('无法启动清理程序（%d）。%s', [Code, SysErrorMessage(Code)])
+    else if Code <> 0 then
+    begin
+      Reason := Format('清理程序异常退出（%d）。', [Code]);
+      if (Code = 1) and (GetArrayLength(Output.StdErr) > 0) then
+        Reason := Output.StdErr[0];
+    end else if not DirExists(DataDir) then
+      Exit
+    else
+      Reason := '数据目录仍然存在，请检查是否有程序重新创建了它。';
+    if MsgBox('未能清空 JMux 数据。' + #13#10 + Reason + #13#10 + DataDir + #13#10#13#10 +
+      '处理后请重试。取消卸载不会恢复已经删除的文件。',
       mbError, MB_RETRYCANCEL) <> IDRETRY then
       Abort;
   end;
 end;
 #endif
+
+// 仅交互卸载可请求正常退出。每次返回后都由卸载器重新检查互斥量和文件。
+procedure ResolveOccupant(const Path: String; Quiet: Boolean);
+var
+  Hint: String;
+#ifdef UninstallEntry
+  Helper, Digest: String;
+  Code: Integer;
+#endif
+begin
+  if Quiet then
+    Abort;
+#ifdef UninstallEntry
+  Helper := ExpandConstant('{app}\uninstall.exe');
+  if FileExists(Helper) and RegQueryStringValue(HKCU, 'Software\JMux', 'UninstallEntryHash', Digest)
+     and (CompareText(GetSHA256OfFile(Helper), Digest) = 0)
+     and Exec(Helper, '--resolve-lock "' + Path + '"', ExpandConstant('{app}'),
+       SW_SHOWNORMAL, ewWaitUntilTerminated, Code) then
+  begin
+    if Code = 0 then Exit;
+    if Code = 2 then Abort;
+  end;
+#endif
+  if CheckForMutexes('{#Running}') then
+    Hint := 'JMux 仍在运行。请先保存专用终端中的工作，再从系统托盘或原控制台退出。'
+  else
+    Hint := '无法移除下列文件。请退出使用共享连接的 Codex 桌面端，并检查文件占用和写入权限。' + #13#10 + Path;
+  if MsgBox(Hint, mbError, MB_RETRYCANCEL) <> IDRETRY then
+    Abort;
+end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
@@ -460,6 +509,9 @@ begin
   if (CurUninstallStep = usDone) and Guided and not Moving then
     UninstallDialog(True);
 #endif
+  if CurUninstallStep = usAppMutexCheck then
+    while CheckForMutexes('{#Running}') do
+      ResolveOccupant(AppFile, Quiet);
   if CurUninstallStep <> usUninstall then
     Exit;
   // 安装刚结束时文件可能短暂被占用，先等句柄释放再提示用户。
@@ -469,10 +521,14 @@ begin
       Break;
     Sleep(200);
   end;
-  while CheckForMutexes('{#Running}') or Busy(AppFile) or not CleanOldImages do
-    if SuppressibleMsgBox('JMux 文件仍被占用。请退出 JMux 和使用共享连接的 Codex 桌面窗口后重试。',
-      mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
-      Abort;
+  repeat
+    if CheckForMutexes('{#Running}') or Busy(AppFile) then
+      ResolveOccupant(AppFile, Quiet)
+    else if not CleanOldImages then
+      ResolveOccupant(BlockedImage, Quiet)
+    else
+      Break;
+  until False;
   repeat
     Code := RunFirewall('Remove', Quiet);
     if Code <> 0 then

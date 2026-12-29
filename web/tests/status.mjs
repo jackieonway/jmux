@@ -73,7 +73,7 @@ await run(
     assert.equal(await p.locator("#codex0 h2").innerText(), "Codex · 5小时");
     assert.match(await p.locator("#codex1").innerText(), /距重置 1秒/);
     await p.clock.fastForward(1000);
-    assert.match(await p.locator("#codex1").innerText(), /过期/);
+    assert.match(await p.locator("#codex1").innerText(), /等待新周期数据/);
     assert.doesNotMatch(await p.locator("#codex1").innerText(), /%|距重置|已用尽/);
     await p.clock.fastForward(53000);
     assert.match(await p.locator("#cpu").innerText(), /过期/);

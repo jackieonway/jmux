@@ -170,6 +170,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
     exhausted = false,
     detail: ReactNode = "",
     quotaWindow = false,
+    waitLabel = expired,
   ) {
     const rank =
       outdated || !valid(value)
@@ -180,7 +181,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
             ? 2
             : 0;
     const text = outdated
-      ? expired
+      ? waitLabel
       : !valid(value)
         ? unknown
         : rank === 3
@@ -198,7 +199,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
           data-state={
             rank
               ? "error"
-              : text === expired
+              : outdated
                 ? "wait"
                 : !valid(value)
                   ? "unknown"
@@ -252,18 +253,23 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
       ? t("实时查询", "Live query")
       : q.source === "rollout" ? t("本地记录", "Local record") : "");
     const outdated = error || !stamp(data?.generatedAt) || stale(q.capturedAt, 900000);
+    const notice = key === "codex" && codexNotice(q.reason, t);
     return (
       <div key={key} className="fields">
         <small>
           {name} · {source && source + " · "}{date(q.capturedAt)}
         </small>
+        {notice && <small>{notice[0]} · {notice[1]}</small>}
         {q.windows.map((w, i) => {
           const title = valid(w.windowMinutes) && w.windowMinutes > 0
             ? duration(w.windowMinutes * 60)
             : w.period || (w.id === "primary" ? t("主窗口", "Primary window")
               : w.id === "secondary" ? t("次窗口", "Secondary window") : w.id || unknown);
           const reset = stamp(w.resetsAt) ? w.resetsAt : undefined;
-          const ended = outdated || w.expired === true || (reset !== undefined && reset <= now);
+          const resetDue = w.expired === true || (reset !== undefined && reset <= now);
+          const ended = outdated || resetDue;
+          const historical = !resetDue && !error && stamp(q.capturedAt)
+            && q.capturedAt < now - 900000;
           return meter(
             key + i,
             name + " · " + title,
@@ -271,12 +277,17 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
             ended,
             w.exhausted,
             <>
+              {historical && valid(w.usedPercent) && (
+                <>{t("上次已用", "Last recorded usage")} {quotaPercent(w.usedPercent)}<br /></>
+              )}
               {!ended && reset !== undefined && (
                 <>{t("距重置", "Resets in")} {duration(Math.ceil((reset - now) / 1000))}<br /></>
               )}
               {t("重置时间", "Reset time")} · {date(reset)}
             </>,
             true,
+            resetDue ? t("等待新周期数据", "Awaiting new period")
+              : t("等待更新", "Awaiting update"),
           );
         })}
       </div>

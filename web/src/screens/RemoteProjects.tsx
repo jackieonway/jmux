@@ -4,7 +4,7 @@ import { Conversation, type Draft } from "./Conversation";
 import type { Overlay } from "../features/Tools";
 import { DownloadEnabled } from "../features/WorkspaceFile";
 import { Icon } from "../design/kit";
-import { mergeTasks } from "../features/tasks";
+import { mergeTasks, type DesktopProject } from "../features/tasks";
 import { read, type Server } from "../transport/read";
 import { headers } from "../transport/task";
 import { RemoteControl, RemoteMessages, messages } from "./RemoteControl";
@@ -29,7 +29,7 @@ export type Workspace = {
   showEmpty?: boolean;
   desktopProjectId?: string | null;
 };
-type Thread = { id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
+type Thread = { desktopProject?: DesktopProject; id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
 
 // 仅将已列出的标识作为单个路径段使用。主机、目录、标题与消息正文只作显示。
 function validId(id: unknown) {
@@ -76,8 +76,8 @@ function threads(data: { threads: Thread[]; hasMore: boolean; nextCursor?: strin
   )
     throw Error();
   return {
-    threads: list.map(({ id, title, status, updatedAt, cwd, archiveRevision }) => ({
-      id, title, status, updatedAt, cwd,
+    threads: list.map(({ id, title, status, updatedAt, cwd, archiveRevision, desktopProject }) => ({
+      id, title, status, updatedAt, cwd, desktopProject,
       archiveRevision: typeof archiveRevision === "string" && /^[a-f0-9]{64}$/.test(archiveRevision) ? archiveRevision : undefined,
     })),
     hasMore: data.hasMore,
@@ -292,7 +292,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     return mergeTasks(list, []).map((row) => ({
       ...row,
       projectPath: (workspace.account && row.projectPath) || workspace.label,
-      alias: workspace.host,
+      alias: row.desktopProject ? workspace.host + " " + row.desktopProject.name : workspace.host,
       remote: workspace,
     }));
   });
@@ -343,7 +343,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
   selection: RemoteSelection; server: Server; t: Translate; back: () => void;
 }) {
   const { workspace, thread, archived } = selection;
-  const scope = (cwd?: string) => <ProjectName name={(workspace.account && cwd) || workspace.label} host={workspace.host} kind={workspace.kind} t={t}/>;
+  const scope = (cwd?: string) => <ProjectName name={thread.desktopProject?.name || (workspace.account && cwd) || workspace.label} host={workspace.host} kind={workspace.kind} t={t}/>;
   const [version, refresh] = useState(0);
   const [released, leave] = useState(false);
   const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + (archived ? "?archived=true" : "");

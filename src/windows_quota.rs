@@ -100,14 +100,29 @@ fn codex_snapshot(result: Result<Value, AppError>) -> Value {
     json!({"provider":"codex","state":"ok","source":"appServer","capturedAt":now,"windows":windows})
 }
 
+// 与状态页使用相同的 15 分钟采样期限和一分钟时钟偏差。
+fn current_sample(sample: &Value) -> bool {
+    let age = now_ms() - sample["capturedAt"].as_i64().unwrap_or_default();
+    (-60_000..=900_000).contains(&age)
+        && sample["windows"]
+            .as_array()
+            .is_some_and(|windows| windows.iter().all(|w| w["expired"] != true))
+}
+
 pub async fn codex(client: &CodexTasks) -> Value {
-    // 与 Linux 一致，优先展示当前用户最近的本地额度事件。未记录窗口时再查询控制端。
-    // 两类来源都不能提供额度时才诊断账号，整个查询共享三秒预算。
-    tokio::time::timeout(Duration::from_secs(3), async {
-        if let Some(mut local) = rollout::read(client).await {
-            local["source"] = json!("rollout");
-            return local;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let local = match tokio::time::timeout_at(deadline, rollout::read(client)).await {
+        Ok(Some(mut sample)) => {
+            sample["source"] = json!("rollout");
+            if current_sample(&sample) {
+                return sample;
+            }
+            Some(sample)
         }
+        Ok(None) => None,
+        Err(_) => return unavailable("unreadable", "timeout"),
+    };
+    let live = tokio::time::timeout_at(deadline, async {
         let limits = client
             .rpc(
                 "account/rateLimits/read",
@@ -128,7 +143,15 @@ pub async fn codex(client: &CodexTasks) -> Value {
         codex_snapshot(limits)
     })
     .await
-    .unwrap_or_else(|_| unavailable("unreadable", "timeout"))
+    .unwrap_or_else(|_| unavailable("unreadable", "timeout"));
+    // 实时查询失败时保留原采样时间，不把旧用量当作当前余额。
+    if live["state"] != "ok" {
+        if let Some(mut sample) = local {
+            sample["reason"] = live["reason"].clone();
+            return sample;
+        }
+    }
+    live
 }
 
 #[cfg(test)]

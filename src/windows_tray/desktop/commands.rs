@@ -129,8 +129,7 @@ fn status() -> Value {
         "DATABASE_PATH",
         config::database_path().display().to_string(),
     );
-    static TOOLS: OnceLock<String> = OnceLock::new();
-    let tools = TOOLS.get_or_init(|| {
+    let tools = {
         let cli = |name| {
             if crate::provider_cli::resolve(name).is_some() {
                 "可用"
@@ -148,7 +147,7 @@ fn status() -> Value {
             cli("codex"),
             cli("claude")
         )
-    });
+    };
     let [path, server, port, subdomain] = tunnel::KEYS.map(env);
     json!({
         "ready":app.is_some(),"problem":host().status.lock().unwrap().clone(),

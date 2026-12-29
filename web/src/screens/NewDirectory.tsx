@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { ProjectTarget } from "../app/navigation";
 import type { Translate } from "../app/shell";
 import { Icon, Panel } from "../design/kit";
 import { read } from "../transport/read";
@@ -27,6 +28,7 @@ export type Selection = {
   remote?: RemoteRoot;
 };
 type Page = {
+  projects?: {label:string; path:string}[];
   home: string;
   roots?: Root[];
   rootId?: string;
@@ -117,6 +119,27 @@ export function useProjectFolder(
   };
 }
 
+// 快捷入口只携带目录和主机标识，按当前授权重新取得目录身份。
+export async function projectDirectory(target: ProjectTarget, windows: boolean, home: Page | undefined, signal: AbortSignal): Promise<Selection> {
+  let root: Root | undefined;
+  if (target.workspaceId) {
+    const {workspaces} = await read<{workspaces: RemoteRoot[]}>(remoteBase, signal);
+    const remote = workspaces.find(w => w.id === target.workspaceId && w.available && w.writable);
+    if (!remote) throw Error();
+    root = {id:remote.id, path:remote.path, remote};
+    windows = !target.cwd.startsWith("/");
+  } else if (windows) {
+    root = home?.roots?.filter(r => contains(r.path, target.cwd, true)).sort((a,b) => b.path.length - a.path.length)[0];
+    if (!root) throw Error();
+  }
+  const cwd = windows ? target.cwd.replaceAll("/", "\\") : target.cwd;
+  const {data} = await read<{data: Page}>(directoryUrl(windows, root, cwd), signal);
+  if (!data.exact || (root && (!data.directoryId || !data.current || data.rootId !== root.id ||
+      normalized(data.current, windows) !== normalized(cwd, windows))) ||
+      (root?.remote && data.platform !== (windows ? "windows" : "linux"))) throw Error();
+  return {cwd:data.current ?? cwd, rootId:root?.id, directoryId:data.directoryId, remote:root?.remote};
+}
+
 function ErrorRow({ retry, t, remote }: { retry: () => void; t: Translate; remote?: boolean }) {
   return <button type="button" role="alert" onClick={retry}>
     <Icon name="refresh" size={17} />
@@ -125,8 +148,9 @@ function ErrorRow({ retry, t, remote }: { retry: () => void; t: Translate; remot
   </button>;
 }
 
-function Folders({ root, windows, t, back, choose, initialPath }: {
+function Folders({ root, windows, t, back, choose, initialPath, projects }: {
   initialPath?: string;
+  projects?: Page["projects"];
   root?: Root;
   windows: boolean;
   t: Translate;
@@ -160,6 +184,13 @@ function Folders({ root, windows, t, back, choose, initialPath }: {
     {back && <button type="button" className="directory-back" onClick={back}>
       <Icon name="back" size={16}/>{windows ? t("所有盘符", "All drives") : t("授权目录", "Authorized folders")}
     </button>}
+    {!!projects?.length && <label className="directory-host">
+      {t("已保存的项目", "Saved projects")}
+      <select value="" onChange={e => move(e.target.value)}>
+        <option value="" disabled>{t("快速跳转到项目", "Jump to a project")}</option>
+        {projects.map(project => <option key={project.path} value={project.path}>{project.label}</option>)}
+      </select>
+    </label>}
     <label className="workspace-path"><span className="sr-only">{t("目录路径", "Directory path")}</span>
       <input value={prefix === "~" ? home || "~" : prefix} onChange={e => move(e.target.value)} autoComplete="off" spellCheck={false} />
     </label>
@@ -231,7 +262,7 @@ function RemoteAccount({ remote, t, choose }: { remote: RemoteRoot; t: Translate
   const windows = data.platform === "windows";
   const root: Root = {id: remote.id, path: data.home, remote: {...remote, platform: data.platform}};
   if (!windows || path) return <Folders root={root} windows={windows} t={t} choose={choose}
-    initialPath={path || "~"} back={windows ? () => setPath("") : undefined}/>;
+    initialPath={path || "~"} projects={data.projects} back={windows ? () => setPath("") : undefined}/>;
   return <>
     <button type="button" className="directory-back" onClick={() => setPath("~")}>{t("主目录", "Home")}</button>
     <DrivePicker roots={data.drives.filter(letter => typeof letter === "string" && drive(letter)).map(letter => ({path:drive(letter)}))}

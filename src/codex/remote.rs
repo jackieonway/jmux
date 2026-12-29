@@ -1,14 +1,15 @@
 //! Windows 桌面远程项目。浏览和控制分开授权，不复用本地任务与终端标识。
+mod claude;
 mod control;
 pub(super) mod files;
 mod folders;
 pub(crate) use control::control;
 pub(crate) use control::{prompt, resource};
 pub(super) use control::{Registry, Scope};
-pub(crate) use folders::{directories, initial, models, start};
+pub(crate) use folders::{claude_status, directories, initial, models, start};
 mod archive;
 mod catalog;
-pub(super) use catalog::label_local_tasks;
+pub(super) mod labels;
 #[cfg(test)]
 mod live_test;
 mod transport;
@@ -172,14 +173,7 @@ async fn serve(
         if !project.account && thread.is_none() && (archived || cursor.is_some()) {
             return Err(denied());
         }
-        let data = query(
-            &state.codex.remote,
-            project,
-            thread.as_deref(),
-            archived,
-            cursor,
-        )
-        .await?;
+        let data = query(&state.codex, project, thread.as_deref(), archived, cursor).await?;
         // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
         if !catalog::authorized(&state)
             .await?
@@ -257,7 +251,7 @@ pub(crate) async fn summary(
         let list = catalog::authorized(&state).await?;
         let first = list.iter().find(|p| p.id == ws).ok_or_else(denied)?;
         if first.account {
-            let mut page = query(&state.codex.remote, first, None, archived, None).await?;
+            let mut page = query(&state.codex, first, None, archived, None).await?;
             if !catalog::authorized(&state)
                 .await?
                 .iter()
@@ -496,7 +490,7 @@ async fn find_thread(
 }
 
 async fn query(
-    registry: &Registry,
+    codex: &super::CodexTasks,
     project: &catalog::Workspace,
     thread: Option<&str>,
     archived: bool,
@@ -518,8 +512,12 @@ async fn query(
         if project.account {
             params["useStateDbOnly"] = json!(true);
         }
-        let version =
-            (project.account && project.writable()).then(|| registry.archive_version(&project.id));
+        let version = (project.account && project.writable())
+            .then(|| codex.remote.archive_version(&project.id));
+        let labels = match &project.desktop_host {
+            Some(host) => labels::Index::load(codex, Some(host)).await,
+            None => None,
+        };
         for _ in 0..batch {
             if let Some(token) = &next {
                 cursors.insert(token.clone());
@@ -535,6 +533,12 @@ async fn query(
                     version.and_then(|v| archive::revision(row.source, &row.public["id"], v))
                 {
                     row.public["archiveRevision"] = json!(revision);
+                }
+                if let Some(label) = labels
+                    .as_ref()
+                    .and_then(|index| index.find(row.id, row.cwd))
+                {
+                    row.public["desktopProject"] = label;
                 }
                 threads.push(row.public);
             }

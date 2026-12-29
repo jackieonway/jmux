@@ -5,6 +5,7 @@ import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
+import type { ProjectTarget } from "../app/navigation";
 import type { Translate } from "../app/shell";
 import { headers, type View } from "../transport/task";
 import { canStartTask, type Server } from "../transport/read";
@@ -43,7 +44,7 @@ function projectLabels(paths:string[]) {
 }
 
 type ProjectProps = {
-  go: (path: string) => void;
+  go: (path: string, replace?: boolean, target?: ProjectTarget) => void;
   openTerminals: () => void;
   openProject: (project: ProjectLaunch) => void;
   t: Translate;
@@ -190,7 +191,7 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
   type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace; linked?: Workspace[] };
   const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
-    key, rows, name: rows[0].desktopProject?.name ?? (names[index] || t("未分组", "Ungrouped")),
+    key, rows, name: rows[0].desktopProject?.name || names[index] || t("未分组", "Ungrouped"),
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
@@ -213,10 +214,14 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
       const labels = projectLabels([...byPath.values()].map(project => project[0].projectPath || workspace.label));
       let index = 0;
       for (const [path, project] of byPath) {
-        groups.push({key:JSON.stringify([workspace.id, path]), name:labels[index++], rows:project, workspace});
+        groups.push({key:JSON.stringify([workspace.id, path]), name:project[0].desktopProject?.name || labels[index], rows:project, workspace});
+        index++;
       }
     }
   }
+  // 本地和远程共用桌面侧边栏顺序。未保存的项目保留原有相对顺序。
+  const order = (group: Group) => group.rows[0]?.desktopProject?.order ?? Number.MAX_SAFE_INTEGER;
+  groups.sort((a, b) => order(a) - order(b));
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
   const first = useRef<HTMLButtonElement | null>(null);
   const located = useRef(false);
@@ -311,7 +316,8 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
         const count = workspace?.showEmpty && !page?.data && !rows.length ? "—"
           : !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
         const local = rows.find(row => !row.remote);
-        const savedRoots = local?.desktopProject?.roots ?? [];
+        const localRoot = local?.desktopProject?.root;
+        const savedRoots = local?.desktopProject?.roots ?? (localRoot ? [localRoot] : []);
         const targetRoots: ProjectRoot[] = [];
         const paths = new Set(savedRoots);
         if (server.capabilities.terminalWrite && canStartTask(server)) {
@@ -323,7 +329,8 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
           }
         }
         for (const source of workspace ? [workspace, ...(group.linked ?? [])] : []) {
-          const current = rows.find(row => row.remote?.id === source.id)?.cwd;
+          const row = rows.find(row => row.remote?.id === source.id);
+          const current = row?.desktopProject?.root ?? row?.cwd;
           const choices = source.projectRoots ?? (source.path ? [source.path] : source.account && current ? [current] : []);
           for (const path of choices) {
             paths.add(path);
@@ -341,6 +348,15 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
           setOpened(previous => new Map(previous).set(section, !expanded));
         };
         const create = t("新建会话", "New session");
+        const launch = () => {
+          const first = targetRoots[0];
+          if (!first) return;
+          if (targetRoots.length > 1 || workspace?.projectRoots?.length || local?.desktopProject?.roots?.length) {
+            openProject({name,roots:targetRoots});
+          } else {
+            go("new", false, {cwd:first.path, workspaceId:first.remote?.id});
+          }
+        };
         return (
         <section className={workspace ? "project remote-project" : "project"} key={section}>
           <h3 className="project-heading">
@@ -353,9 +369,9 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
                 {count}
               </span>
             </button>
-            {!archiveMode && <button type="button" className="project-create" title={create}
+            {!archiveMode && <button type="button" className="project-create project-new" title={create}
               aria-label={create + " · " + name} disabled={!targetRoots.length}
-              onClick={() => openProject({name,roots:targetRoots})}><Icon name="compose" size={17}/></button>}
+              onClick={launch}><Icon name="compose" size={17}/></button>}
             <button type="button" className="project-chevron" aria-expanded={expanded}
               aria-label={(expanded ? t("收起项目", "Collapse project") : t("展开项目", "Expand project")) + " · " + name}
               onClick={toggle}><Icon name="next" size={15}/></button>

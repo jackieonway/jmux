@@ -11,10 +11,36 @@ const ENV: &str = "JMUX_CODEX_REMOTE_WORKSPACES";
 const LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Host {
-    pub hostname: String,
-    pub port: u16,
-    pub identity: PathBuf,
+pub(super) enum Host {
+    Ssh {
+        hostname: String,
+        port: u16,
+        identity: PathBuf,
+    },
+    Wsl {
+        guid: String,
+        uid: u32,
+    },
+}
+
+impl Host {
+    fn fingerprint(&self) -> Value {
+        match self {
+            Self::Ssh {
+                hostname,
+                port,
+                identity,
+            } => json!([hostname, port, identity]),
+            Self::Wsl { guid, uid } => json!(["wsl", guid, uid]),
+        }
+    }
+
+    pub(super) fn pin(&self) -> Result<Option<std::fs::File>, AppError> {
+        match self {
+            Self::Ssh { identity, .. } => transport::pin_identity(identity).map(Some),
+            Self::Wsl { .. } => Ok(None),
+        }
+    }
 }
 
 pub(super) struct Workspace {
@@ -28,6 +54,7 @@ pub(super) struct Workspace {
     pub host_key: String,
     pub paths: Vec<String>,
     pub account: bool,
+    pub desktop_host: Option<String>,
 }
 
 impl Workspace {
@@ -35,15 +62,19 @@ impl Workspace {
         !self.cwd.is_empty() && !self.cwd.starts_with('/')
     }
     pub async fn connect(&self) -> Result<transport::Connection, AppError> {
-        if let Some(origin) = &self.wsl {
-            return match origin {
-                wsl::Origin::Native(distribution) => transport::connect_wsl(distribution).await,
-                wsl::Origin::WindowsUnc(_) => transport::connect_windows().await,
-            };
+        if self.is_unc() {
+            return transport::connect_windows().await;
         }
         let h = self.host.as_ref().ok_or_else(denied)?;
         let platform = (!self.cwd.is_empty()).then_some(self.windows());
-        transport::connect(&h.hostname, h.port, &h.identity, platform).await
+        match h {
+            Host::Ssh {
+                hostname,
+                port,
+                identity,
+            } => transport::connect(hostname, *port, identity, platform).await,
+            Host::Wsl { guid, .. } => transport::connect_wsl(guid).await,
+        }
     }
     pub(super) fn is_unc(&self) -> bool {
         matches!(self.wsl, Some(wsl::Origin::WindowsUnc(_)))
@@ -112,6 +143,7 @@ impl Workspace {
         let kind = match &self.wsl {
             Some(wsl::Origin::Native(_)) => "wsl",
             Some(wsl::Origin::WindowsUnc(_)) => "wsl-unc",
+            None if matches!(self.host, Some(Host::Wsl { .. })) => "wsl",
             None => "ssh",
         };
         let project_roots = self.wsl.as_ref().map(|origin| {
@@ -161,7 +193,7 @@ fn target(v: &Value) -> Option<Host> {
     {
         return None;
     }
-    Some(Host {
+    Some(Host::Ssh {
         hostname: hostname.into(),
         port,
         identity: key.into(),
@@ -170,6 +202,9 @@ fn target(v: &Value) -> Option<Host> {
 
 // 只使用桌面提供的简短显示名。地址、重复名称和未知连接沿用原来的主机代号。
 fn host_label(hosts: &[Value], id: &str) -> String {
+    if let Some(distro) = id.strip_prefix("remote-wsl:") {
+        return format!("WSL · {distro}");
+    }
     let label = hosts.iter().find(|v| v["hostId"] == id).and_then(|v| {
         let label = name(v, "displayName")?.trim();
         let (_, address) = name(v, "hostname")?.split_once('@')?;
@@ -191,38 +226,97 @@ fn host_label(hosts: &[Value], id: &str) -> String {
 }
 
 // 主机不依赖已固定的项目。保存过的路径只用于选择代理启动命令和初始目录。
+#[cfg(test)]
 fn accounts(hosts: &[Value], projects: &[Value]) -> Vec<Workspace> {
-    hosts
-        .iter()
-        .filter_map(|entry| {
-            let id = name(entry, "hostId")?;
-            let host = target(entry)?;
-            if hosts.iter().filter(|h| h["hostId"] == id).count() != 1 {
-                return None;
-            }
-            let target = json!([host.hostname, host.port, host.identity]);
-            let host_key = digest(json!(["host", id, target]));
+    accounts_with_wsl(hosts, projects, wsl_hosts(projects))
+}
+
+fn accounts_with_wsl(
+    hosts: &[Value],
+    projects: &[Value],
+    mut wsl: std::collections::HashMap<String, Host>,
+) -> Vec<Workspace> {
+    let ssh = hosts.iter().filter_map(|entry| {
+        let id = name(entry, "hostId")?;
+        if id.starts_with("remote-wsl:") || hosts.iter().filter(|h| h["hostId"] == id).count() != 1
+        {
+            return None;
+        }
+        Some((id, target(entry)?))
+    });
+    let distributions = projects.iter().filter_map(|p| {
+        let id = name(p, "hostId")?;
+        p["remotePath"]
+            .as_str()
+            .filter(|path| path.starts_with('/') && folders::valid_path(path))?;
+        Some((id, wsl.remove(id)?))
+    });
+    ssh.chain(distributions)
+        .map(|(id, host)| {
+            let host_key = digest(json!(["host", id, host.fingerprint()]));
             let alias = host_label(hosts, id);
             let cwd = projects
                 .iter()
                 .filter(|p| p["hostId"] == id)
                 .filter_map(|p| p["remotePath"].as_str())
-                .find(|path| folders::valid_path(path))
+                .find(|path| {
+                    folders::valid_path(path)
+                        && (!matches!(host, Host::Wsl { .. }) || path.starts_with('/'))
+                })
                 .unwrap_or_default();
-            Some(Workspace {
+            Workspace {
                 id: digest(json!(["account", host_key])),
                 cwd: cwd.into(),
                 paths: Vec::new(),
                 account: true,
+                desktop_host: Some(id.into()),
                 label: alias.clone(),
                 alias,
                 host_key,
                 host: Some(host),
                 wsl: None,
                 desktop_project_id: None,
-            })
+            }
         })
         .collect()
+}
+
+// 只接入桌面已保存且仍属于当前 Windows 用户的发行版。重装同名发行版会改变 GUID。
+fn wsl_hosts(projects: &[Value]) -> std::collections::HashMap<String, Host> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let mut result = std::collections::HashMap::new();
+    if !projects.iter().any(|p| {
+        name(p, "hostId").is_some_and(|s| {
+            s.starts_with("remote-wsl:") || s.starts_with("remote-ssh-discovered:wsl-")
+        })
+    }) {
+        return result;
+    }
+    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+    else {
+        return result;
+    };
+    for key in root.enum_keys().flatten() {
+        let Ok(guid) = uuid::Uuid::parse_str(&key) else {
+            continue;
+        };
+        let Ok(distro) = root.open_subkey(key) else {
+            continue;
+        };
+        let Ok(distribution) = distro.get_value::<String, _>("DistributionName") else {
+            continue;
+        };
+        let uid = distro.get_value::<u32, _>("DefaultUid").unwrap_or_default();
+        result.insert(
+            format!("remote-wsl:{distribution}"),
+            Host::Wsl {
+                guid: guid.braced().to_string(),
+                uid,
+            },
+        );
+    }
+    result
 }
 
 fn projects(data: &Value) -> Option<Vec<Workspace>> {
@@ -235,17 +329,37 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     let projects = data["remote-projects"].as_array();
     if automatic_projects() {
         let projects = projects.map_or(&[][..], |p| &p[..p.len().min(1024)]);
-        let mut result = accounts(hosts, projects);
-        result.extend(wsl::projects(
-            hosts,
-            projects,
-            &data["local-projects"],
-            data,
-        ));
+        let mut registered = wsl_hosts(projects);
+        registered.retain(|host, _| !wsl::native_connection_disabled(data, host));
+        let mut result = accounts_with_wsl(hosts, projects, registered);
+        let registry = wsl_hosts(projects);
+        result.extend(
+            wsl::projects(hosts, projects, &data["local-projects"], data)
+                .into_iter()
+                .filter_map(|mut project| {
+                    if let Some(wsl::Origin::Native(distribution)) = &project.wsl {
+                        if project
+                            .desktop_host
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("remote-wsl:"))
+                        {
+                            // Registered native connections use the desktop account view.
+                            return None;
+                        }
+                        let host = registry.get(&format!("remote-wsl:{distribution}"))?.clone();
+                        let identity = host.fingerprint();
+                        project.id = digest(json!([project.id, identity]));
+                        project.host_key = digest(json!([project.host_key, identity]));
+                        project.host = Some(host);
+                    }
+                    Some(project)
+                }),
+        );
         return Some(result);
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;
     let mut seen = HashSet::new();
+    let wsl = wsl_hosts(projects);
     Some(
         projects
             .iter()
@@ -255,14 +369,19 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                 if !folders::valid_path(cwd) || !seen.insert((id, cwd)) {
                     return None;
                 }
-                let mut matches = hosts.iter().filter(|h| h["hostId"] == id);
-                let host = matches
-                    .next()
-                    .and_then(target)
-                    .filter(|_| matches.next().is_none());
-                let target = host
-                    .as_ref()
-                    .map(|h| json!([h.hostname, h.port, h.identity]));
+                let host = if id.starts_with("remote-wsl:") {
+                    if !cwd.starts_with('/') {
+                        return None;
+                    }
+                    wsl.get(id).cloned()
+                } else {
+                    let mut matches = hosts.iter().filter(|h| h["hostId"] == id);
+                    matches
+                        .next()
+                        .and_then(target)
+                        .filter(|_| matches.next().is_none())
+                };
+                let target = host.as_ref().map(Host::fingerprint);
                 let label = name(p, "label").unwrap_or(cwd.rsplit(['/', '\\']).next()?);
                 #[cfg(test)]
                 let test_workspace = std::env::var("JMUX_WORKSPACE_HOME").ok().filter(|_| {
@@ -277,6 +396,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     cwd: cwd.into(),
                     paths: vec![cwd.into()],
                     account: false,
+                    desktop_host: None,
                     label: label.chars().take(120).collect(),
                     host,
                     wsl: None,
@@ -288,7 +408,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
 }
 
 // 桌面端迁移后 JSON 文件可能长期保留旧项目。存在 SQLite 时只信任当前配置。
-fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
+fn sqlite_settings(home: &Path, path: &Path, labels: bool) -> Option<Value> {
     use rusqlite::{Connection, OpenFlags};
     let mut pins = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -312,19 +432,28 @@ fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
     db.busy_timeout(Duration::from_millis(150)).ok()?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
         .ok()?;
-    let mut stmt = db.prepare(
+    // 终端输入等授权检查无需读取会话归属表。
+    let sql = if labels {
+        "SELECT key,value FROM settings WHERE scope='global' AND key IN
+        ('local-projects','remote-projects','project-order','thread-project-assignments',
+         'thread-project-membership-host-ids','app-server-project-id-by-legacy-project-id-by-host')
+        AND length(value)<=?1"
+    } else {
         "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
-         AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
-           (key IN ('local-projects','thread-project-assignments','app-server-project-id-by-legacy-project-id-by-host')
-            OR key GLOB ?3)))",
-    ).ok()?;
-    let mut rows = stmt
-        .query(rusqlite::params![
+        AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
+          (key='local-projects' OR key GLOB ?3)))"
+    };
+    let mut stmt = db.prepare(sql).ok()?;
+    let mut rows = if labels {
+        stmt.query([LIMIT]).ok()?
+    } else {
+        stmt.query(rusqlite::params![
             LIMIT,
             automatic_projects(),
             format!("{}*", wsl::CONNECTION_PREFERENCE)
         ])
-        .ok()?;
+        .ok()?
+    };
     let mut data = json!({});
     while let Some(row) = rows.next().ok()? {
         let key: String = row.get(0).ok()?;
@@ -342,7 +471,7 @@ fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
 }
 
 pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
-    let mut found = projects(&desktop_data(home)?)?;
+    let mut found = projects(&settings(home, false)?)?;
     if automatic_projects() {
         return Some(found);
     }
@@ -371,6 +500,7 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
                 cwd: path.into(),
                 paths: vec![path.into()],
                 account: false,
+                desktop_host: None,
                 host: source.host.clone(),
                 wsl: None,
                 desktop_project_id: None,
@@ -383,10 +513,10 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
     Some(found)
 }
 
-fn desktop_data(home: &Path) -> Option<Value> {
+pub(super) fn settings(home: &Path, labels: bool) -> Option<Value> {
     let sqlite = home.join(".codex-global-state.sqlite");
     if sqlite.try_exists().ok()? {
-        return sqlite_data(home, &sqlite);
+        return sqlite_settings(home, &sqlite, labels);
     }
     let path = home.join(".codex-global-state.json");
     if automatic_projects() && !path.try_exists().ok()? {
@@ -452,7 +582,8 @@ fn apply_local_project_names(data: &Value, home: &Path, rows: &mut Vec<Value>) {
     rows.retain_mut(|row| {
         let Some(thread) = row["id"].as_str() else { return false; };
         let assignment = &data["thread-project-assignments"][thread];
-        let preferred = (assignment["projectKind"] == "local")
+        let membership = &data["thread-project-membership-host-ids"][thread];
+        let preferred = (assignment["projectKind"] == "local" && (membership.is_null() || membership == "local"))
             .then_some(assignment["projectId"].as_str())
             .flatten();
         let server = row["projectId"].as_str().map(|id| {
@@ -481,16 +612,9 @@ fn apply_local_project_names(data: &Value, home: &Path, rows: &mut Vec<Value>) {
     });
 }
 
-pub(in crate::codex) async fn label_local_tasks(socket: &Path, rows: &mut Vec<Value>) {
-    if rows.is_empty() || !automatic_projects() {
-        return;
-    }
-    let Some(home) = socket.parent().and_then(Path::parent).map(Path::to_owned) else {
-        return;
-    };
-    let path = home.clone();
-    if let Ok(Some(data)) = tokio::task::spawn_blocking(move || desktop_data(&path)).await {
-        apply_local_project_names(&data, &home, rows);
+pub(super) fn label_local_tasks(data: &Value, home: &Path, rows: &mut Vec<Value>) {
+    if automatic_projects() {
+        apply_local_project_names(data, home, rows);
     }
 }
 
@@ -659,6 +783,48 @@ mod tests {
         let mut unmanaged = h;
         unmanaged["source"] = json!("manual");
         assert!(accounts(&[unmanaged], &[]).is_empty());
+    }
+
+    #[test]
+    fn wsl_saved_projects_share_only_the_registered_distribution() {
+        let projects = [
+            json!({"hostId":"remote-wsl:Ubuntu","remotePath":"C:\\bad"}),
+            json!({"hostId":"remote-wsl:Ubuntu","remotePath":"/work/a"}),
+            json!({"hostId":"remote-wsl:Ubuntu","remotePath":"/work/b"}),
+            json!({"hostId":"remote-wsl:removed","remotePath":"/work/a"}),
+        ];
+        let load = |guid: &str| {
+            accounts_with_wsl(
+                &[],
+                &projects,
+                [
+                    (
+                        "remote-wsl:Ubuntu".into(),
+                        Host::Wsl {
+                            guid: guid.into(),
+                            uid: 1000,
+                        },
+                    ),
+                    (
+                        "remote-wsl:other".into(),
+                        Host::Wsl {
+                            guid: "other".into(),
+                            uid: 1000,
+                        },
+                    ),
+                ]
+                .into(),
+            )
+        };
+        let rows = load("original");
+        assert_eq!(rows.len(), 1);
+        let ws = &rows[0];
+        assert_eq!(ws.public()["host"], "WSL · Ubuntu");
+        assert_eq!(ws.public()["platform"], "linux");
+        assert_eq!(ws.cwd, "/work/a");
+        assert!(!ws.contains(r"C:\work"));
+        assert_ne!(ws.id, load("reinstalled")[0].id);
+        assert!(!ws.public().to_string().contains("original"));
     }
 
     #[test]

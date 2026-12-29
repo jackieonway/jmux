@@ -48,8 +48,12 @@ pub fn capture_environment() {
     let _ = LOADED.set(loaded);
     let _ = INHERITED.set(inherited);
 }
+pub(super) fn restarting() -> bool {
+    RESTART.load(Ordering::Acquire)
+}
+
 pub fn restart_if_requested() {
-    if !RESTART.load(Ordering::Acquire) {
+    if !restarting() {
         return;
     }
     let restart = || -> io::Result<()> {
@@ -63,6 +67,7 @@ pub fn restart_if_requested() {
                 cmd.env_remove(key);
             }
         }
+        crate::codex::desktop::lifetime::handoff(&mut cmd);
         cmd.arg("--headless")
             .arg(std::env::current_exe()?)
             .arg("tray");
@@ -141,7 +146,9 @@ pub(super) fn overrides() -> Vec<&'static str> {
 }
 
 pub(super) fn flag_enabled(key: &str) -> bool {
-    if key == "JMUX_READ_ONLY" {
+    if key == "JMUX_CODEX_DESKTOP" {
+        std::env::var_os(key).is_none_or(|v| v == "1")
+    } else if key == "JMUX_READ_ONLY" {
         std::env::var_os(key).is_some_and(|v| v != "0")
     } else {
         field(key) == "1"

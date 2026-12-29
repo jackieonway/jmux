@@ -7,6 +7,7 @@ const workspaces = [
   {id:"limited",host:"Windows",path:"G:\\研发项目",platform:"windows",writable:true,available:true},
   {id:"linux",host:"Linux",path:"/",platform:"linux",writable:true,available:true},
   {id:"account-win",host:"Windows 账号",path:"F:\\现有项目",platform:"windows",account:true,writable:true,available:true},
+  {id:"wsl",host:"WSL · Ubuntu",path:"/srv",platform:"linux",account:true,writable:true,available:true},
   {id:"account-linux",host:"Linux 账号",path:null,platform:"unknown",account:true,writable:true,available:true},
   {id:"offline",host:"失联",path:"/",platform:"linux",writable:true,available:false},
   {id:"read",host:"只读",path:"/",platform:"linux",writable:false,available:true},
@@ -104,6 +105,13 @@ await run(async ({browser,base,state}) => {
   await create.click();
   await page.getByText(/会创建空白 Codex 任务/).waitFor();
   await page.getByRole("dialog").getByText("返回",{exact:true}).click();
+  // 本机没有 Claude，远程的独立检测结果只适用于已选主机。
+  await page.getByRole("button",{name:/Claude.*远程可用/}).click();
+  assert.equal(await picker.innerText(),"Linux · /");
+  await model.locator('option[value="team/sonnet"]').waitFor({state:"attached"});
+  assert.equal(await model.locator('option[value="remote-linux"]').count(),0);
+  assert(await button("创建专用会话").isEnabled());
+  await page.getByRole("button",{name:/Codex.*OpenAI/}).click();
   await suggestions("linux");
   await picker.click();
   await host.selectOption("Windows");
@@ -138,6 +146,24 @@ await run(async ({browser,base,state}) => {
     });
   }
 
+  await page.goto(base+"/?claude#/new");
+  await picker.click();
+  await button("远程").click();
+  await host.selectOption("Linux");
+  await button("/").click();
+  await use.click();
+  await page.getByRole("button",{name:/Claude.*远程可用/}).click();
+  await model.selectOption({label:"远程 Sonnet"});
+  await page.getByLabel(/^思考强度/).selectOption("high");
+  await prompt.fill("hello remote");
+  await button("创建专用会话").click();
+  await button("确认创建").click();
+  await page.waitForURL("**#/dedicated/ssh-id/terminal");
+  assert.equal(posts.at(-1).cli,"claude");
+  assert.equal(posts.at(-1).model,"team/sonnet");
+  assert.equal(posts.at(-1).effort,"high");
+  assert.equal(posts.at(-1).directoryId,"linux-id");
+  assert.equal(posts.at(-1).prompt,"hello remote");
   // 即使本机禁用写入，远端写入仍由目标主机独立授权。
   local=false;
   const since=state.requests.length;
@@ -152,7 +178,7 @@ await run(async ({browser,base,state}) => {
   assert(!state.requests.slice(since).some(url => url.startsWith("/api/providers/fs/") || url === "/api/providers/models"));
   assert(!state.writes.includes("/api/providers/dedicated"));
   assert(!state.writes.some(url=>url.startsWith("/api/providers/initial/")));
-  assert.deepEqual(state.writes.filter(url => url.endsWith("/start")),[api+"/disk/start",api+"/disk/start"]);
+  assert.deepEqual(state.writes.filter(url => url.endsWith("/start")),[api+"/disk/start",api+"/disk/start",api+"/linux/start"]);
   // 从已知项目跨盘，或从没有任何已知项目的主机进入主目录和文件系统根。
   await picker.click();
   await host.selectOption("account-win");
@@ -160,6 +186,19 @@ await run(async ({browser,base,state}) => {
   await page.getByLabel("目录路径").fill("X:\\外部项目");
   await use.click();
   assert.equal(await picker.innerText(), "Windows 账号 · X:\\外部项目");
+  await picker.click();
+  await host.selectOption("wsl");
+  await page.getByText("没有匹配的子目录").waitFor();
+  assert.equal(await page.getByLabel("目录路径").inputValue(),"/home/test");
+  await button("根目录 /").click();
+  await button("other").click();
+  await use.click();
+  assert.equal(await picker.innerText(),"WSL · Ubuntu · /other");
+  await picker.click();
+  await host.selectOption("wsl");
+  await page.getByLabel("已保存的项目").selectOption({label:"已保存项目甲"});
+  await use.click();
+  assert.equal(await picker.innerText(),"WSL · Ubuntu · /srv");
   await picker.click();
   await host.selectOption("account-linux");
   const input = page.getByLabel("目录路径");
@@ -219,12 +258,13 @@ await run(async ({browser,base,state}) => {
       const platform = windows ? "windows" : "linux";
       const home = windows ? "C:\\Users\\test" : "/home/test";
       if (params.get("view") === "drives")
-        return {data:{rootId:id,platform,home,drives:windows ? ["C:\\","F:\\","X:\\"] : []}};
+        return {data:{rootId:id,platform,home,projects:id==="wsl"?[{label:"已保存项目甲",path:"/srv"}]:undefined,drives:windows ? ["C:\\","F:\\","X:\\"] : []}};
       assert.equal(params.get("rootId"), id);
       const prefix = params.get("prefix");
       const current = prefix === "~" ? home : prefix;
-      assert((windows ? ["X:\\", "X:\\外部项目"] : [home, "/", "/srv"]).includes(current));
+      assert((windows ? ["X:\\", "X:\\外部项目"] : [home, "/", "/srv", "/other"]).includes(current));
       const entries = current === "/" ? [{path:"/srv", name:"srv"}] : [];
+      if (id==="wsl" && current==="/") entries.push({path:"/other",name:"other"});
       return {data:{rootId:id,home,current,parent:current === "/srv" ? "/" : null,
         directoryId:"account-id",platform,entries,suggestions:[],exact:true}};
     }
@@ -239,12 +279,19 @@ await run(async ({browser,base,state}) => {
       drives:root.platform==="windows"?["F:\\","G:\\","H:\\"]:undefined,
       entries:[],suggestions:[],exact:true,hasMore:false}};
   }
+  if (action==="claude") return {available:id==="linux"};
+  if (action==="models" && req.url.endsWith("?cli=claude")) return {models:[{value:"team/sonnet",displayName:"远程 Sonnet",efforts:["high"]}]};
   if (action==="models") return {models:[{model:"remote-"+id,efforts:["high"]}]};
   if (action==="start" && req.method==="POST") {
     let data="";
     req.on("data",chunk=>data+=chunk);
     req.on("end",()=>{
       posts.push(JSON.parse(data));
+      if (posts.at(-1).cli === "claude") {
+        res.writeHead(201,{"content-type":"application/json"});
+        res.end(JSON.stringify({data:{id:"ssh-id",workspaceId:id,kind:"terminal"}}));
+        return;
+      }
       res.writeHead(posts.length===1?409:201,{"content-type":"application/json"});
       res.end(JSON.stringify(posts.length===1?{code:"WORKSPACE_CHANGED"}:{data:{id:"thread",workspaceId:id,kind:"remote"}}));
     });

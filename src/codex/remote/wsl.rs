@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(super) const CONNECTION_PREFERENCE: &str =
     "electron-account-remote-preference:remote-connection-auto-connect-by-host-id:";
 
-fn native_connection_disabled(settings: &Value, host: &str) -> bool {
+pub(super) fn native_connection_disabled(settings: &Value, host: &str) -> bool {
     let Some(settings) = settings.as_object() else {
         return false;
     };
@@ -150,6 +150,7 @@ fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalo
         paths,
         host: None,
         wsl: Some(origin),
+        desktop_host: None,
         desktop_project_id,
         account: false,
         host_key,
@@ -255,12 +256,14 @@ pub(super) fn projects(
         }
         let label = catalog::name(project, "label")
             .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
-        result.push(workspace(
+        let mut target = workspace(
             path,
             label,
             Origin::Native(distribution.to_owned()),
             vec![path.to_owned()],
-        ));
+        );
+        target.desktop_host = Some(id.to_owned());
+        result.push(target);
     }
     result.extend(unc_projects);
     result

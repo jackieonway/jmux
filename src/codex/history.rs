@@ -345,7 +345,7 @@ impl CodexTasks {
                 tasks.push(row);
             }
         }
-        super::remote::label_local_tasks(&self.socket_path, &mut tasks).await;
+        remote::labels::local(self, &mut tasks).await;
         Ok(json!({"tasks":tasks,"nextCursor":page["nextCursor"]}))
     }
 
@@ -390,7 +390,7 @@ impl CodexTasks {
                     row["archiveRevision"] = archive_revision(row, &dir.id);
                 }
             }
-            super::remote::label_local_tasks(&self.socket_path, &mut rows).await;
+            remote::labels::local(self, &mut rows).await;
             rows
         };
         #[cfg(not(windows))]

@@ -12,7 +12,7 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
-Windows 托盘版另外读取桌面保存的 WSL 项目。Linux 路径项目使用对应发行版的本机控制端点，WSL UNC 项目读取 Windows 控制端点中的会话。两类均按当前账号、发行版和保存的目录根过滤，在重叠目录中优先按最具体的项目统计，历史读取前后复核项目与会话归属。WSL UNC 解析仅用于会话目录匹配。
+Windows 托盘版读取桌面保存的 WSL 项目。启用的原生 WSL 连接通过当前用户注册的发行版 GUID 访问 Linux 控制端点，并按桌面名称分组。识别出的本机 WSL 别名按桌面保存的工作区根过滤。WSL UNC 项目通过 Windows 控制端点读取会话和创建任务，新建前核验所选项目根。历史读取前后复核会话归属。
 
 Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页按启动模式和账号展示本机 App Server 的项目、活动线程和历史记录，控制服务离线时仍能打开独立终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 只访问本机资源与 CLI，不启动 tmux、systemd 或 Linux PTY 代理。
 
@@ -22,7 +22,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
-Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。与 windows-parity 一致，优先读取同一 CODEX_HOME 下最新的本地额度事件。没有可用窗口时查询控制端的 `account/rateLimits/read`。采样时间和来源跟随数据返回。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
+Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。优先读取同一 CODEX_HOME 下最新的本地额度事件。没有可用窗口、采样超过 15 分钟、采样时间异常或窗口已到重置时间时，查询控制端的 `account/rateLimits/read`。实时查询失败时保留原始采样时间和来源，附带查询失败原因。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
 
 ### Windows 专用终端
 
@@ -32,11 +32,13 @@ Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额�
 
 Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。授权后点击已绑定的卡片进入聊天，未绑定时使用原始终端。聊天使用 `/shell` 的专用模式和 `purpose=claude`，与终端共用同一个独占名额，建连及派发输入前均校验转录绑定。模型与强度依据同会话原命令及其子事件确认，只有读取到相应的原生目标事件后才能标注暂停或删除状态。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
 
+Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/claude` 检测目标主机。选择 Claude 时，`GET .../models?cli=claude` 通过无 PTY 的 SSH 或 WSL 在目标账号下执行 Claude 初始化请求，复用本机模型解析逻辑，隔离本机网关配置。指定模型或强度时创建前重新校验。项目快捷新建按当前主机授权重新取得目录标识。`POST .../start` 以 `cli=claude` 创建独占 SSH 或 WSL 终端，省略 cli 时保持 Codex 任务行为。SSH 复用 Codex 保存的主机、密钥和系统 OpenSSH 严格主机校验。WSL 将桌面端的 `remote-wsl:<发行版>` 与当前用户 Lxss 注册表匹配，以发行版 GUID 和注册的默认 UID 参与工作区标识计算。系统 `wsl.exe` 按 GUID 调用 Linux 程序，目录和提示词以独立参数传递。创建前重新检查 CLI、远程目录身份、当前设备及任务和终端写权限。SSH 禁用转发和本地转义命令，复用专用终端的限额和设备撤销，连接与输入时复核远端授权。远程终端不绑定本机 Claude 转录或本地恢复代理。
+
 ### Windows Codex 控制端点
 
-Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。JMux 不代启服务，不接管独立 Desktop 实例。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。已授权工作区且端点不存在时，使用选中的兼容 CLI 启动普通 App Server。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
-任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。服务离线时保留终端入口，不自动启动替代服务。
+任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。运行中断线保留终端入口，已绑定任务不自动切换端点。
 
 Windows 的任务创建和轮次写入需显式开启 `JMUX_TASK_WRITE=1`，新建另需 `JMUX_TERMINAL_WRITE=1`。空白任务不分配终端，首轮落盘前仅凭本次创建的线程标识、账号、创建时间、提供方与目录身份核验。模型、思考强度和最多八项技能在服务端复核，模型失效后保留草稿。已保存线程发送前重新确认原目录和末轮。
 
@@ -55,6 +57,8 @@ Windows 附件写入私有数据目录下的 uploads，按线程或会话标识�
 ### Windows 本机管理与资源边界
 
 `tray` 在现有服务进程内保留 Win32 托盘消息循环与数据库互斥。Tauri 2 的事件循环在首次打开管理页时创建。关窗默认销毁 WebView，托盘、原有终端和本机服务继续运行。启动项使用 `tray --autostart`，常规静默启动无需创建管理页面。管理页只使用软件渲染，使图形子进程占用可控。WebView2 用户目录位于经权限检查的私有数据目录内。存量用户安装前应核对运行时和磁盘余量，实测成本参见[桌面验证](validation/windows-desktop.md#d10)。
+
+托盘默认请求打开 Codex 共享桌面。每次启动用独立标识关联官方桌面主进程和已收到共享响应的桥接进程。配置重启在托盘进程之间传递该标识、PID 和进程创建时间。正常退出时核对共享标识、当前用户、MSIX 程序路径和创建时间，再通过 Windows Restart Manager 仅请求该桌面正常退出。
 
 `web/desktop` 和手机端共享 React、TypeScript 与 Tailwind 工具链，产物分开。桌面静态文件由 Tauri 内嵌，管理命令只对 management 窗口授予，限制本机来源和页面导航。Rust 端接收封闭的操作列表，按现有设备、目录和配置规则再次校验。命令无法访问任意文件或启动任意外部命令。网络配置仅向前端返回非凭据字段，受管隧道仅使用当前用户保存的凭据。登录票据、线程正文和用户输入不进入资源测试报告。
 
@@ -289,7 +293,7 @@ Codex 有两种提问通道。`item/tool/requestUserInput` 使用原请求令牌
 
 ### 7.6 状态与通知
 
-- 三端状态页分别展示系统资源、网络、专用终端容量、CLI 检测和已提供的配额窗口。资源和容量使用率达到 90% 提示临界，达到 100% 提示已用尽。样本超过 60 秒或刷新失败时标为过期。
+- 三端状态页分别展示系统资源、网络、专用终端容量、CLI 检测和已提供的配额窗口。资源和容量使用率达到 90% 提示临界，达到 100% 提示已用尽。系统资源和容量样本超过 60 秒或刷新失败时标为过期。配额样本超过 15 分钟只显示上次用量，不参与告警。窗口到达重置时间后隐藏上个周期的比例。
 - Windows 从 IP Helper 的 GetIfTable2 读取工作中硬件接口，Linux 与 WSL2 从 /proc/net/dev 读取并过滤回环及常见虚拟接口。服务端按网卡身份分别计算累计字节增量再求和，首次采样、网卡变化、计数器回退、间隔不足 100 毫秒或超过 60 秒均显示未知。
 - 状态接口的 terminals 仅统计当前账号，包含存活的归档终端和任务绑定终端。Windows 计入启动预留，Linux 创建锁被占用或无法核实监听状态时返回未知。CLI 检测复用启动时的程序查找逻辑，不代表已登录或控制通道可用。
 - 资源 90% 为本地占用提示阈值，未接入推送；保存通知偏好不等于告警已投递。
@@ -303,7 +307,7 @@ Codex 有两种提问通道。`item/tool/requestUserInput` 使用原请求令牌
 - 技术栈：React 19、TypeScript 5.9、Vite 8、Tailwind CSS 4、react-markdown/remark-gfm；生产二进制不携带 Node。
 - `app/shell.tsx` 负责四个底部导航入口、认证、主题、语言、深链和全局浮层；路由使用 hash 形式。
 - 触屏设备的终端、Codex、状态和设置主标签使用浏览器页面滚动，底部导航固定，各标签单独记忆位置。会话详情保持时间线独立滚动。
-- Windows 远程账号目录通过 App Server 读取当前账号索引，首批最多 100 条。后续一次 SSH 连接最多取四页，每页校验游标、路径和会话归属。手机锁屏时取消目录及列表请求，解锁、网络恢复或手动刷新时重新发现已授权主机。目录请求失败后 4 秒重试，空目录每 12 秒重新检查。
+- Windows 远程账号目录通过 App Server 读取当前账号索引，首批最多 100 条。后续一次 SSH 或 WSL 连接最多取四页，每页校验游标、路径和会话归属。手机锁屏时取消目录及列表请求，解锁、网络恢复或手动刷新时重新发现已授权主机。目录请求失败后 4 秒重试，空目录每 12 秒重新检查。
 - `app/viewport.ts` 优先使用实际可见区域和键盘边界。竖屏触摸输入且浏览器未报告明显缩小时，显示可微调的键盘避让栏。调整值按窗口宽度保存在本机；最近一次输入的布局数值仅保留在本页内存，供「设置 → 键盘布局诊断」查看。
 - `screens/` 包含配对、终端列表、Codex 项目列表、共享会话、Codex 对话、新建、专用会话、状态、设置。
 - `features/` 包含时间线、Markdown、代码复制、草稿与附件、技能/模型选择、审批卡、工具面板、终端与安装提示。
@@ -313,7 +317,7 @@ Codex 有两种提问通道。`item/tool/requestUserInput` 使用原请求令牌
 ### 8.1 移动端目录与消息编辑
 
 - 启用任务写入后，新建页的 Codex 任务显式传递 `kind=codex`。空白任务只创建并命名线程，不启动模型轮次，也不占 PTY 名额。独立 Codex 终端仍走专用终端入口。名称支持中文，任务未填名称时默认取可用的目录名。
-- 本机 Codex 和 Claude 通过 `/api/providers/initial/{kind}` 查询技能和工作区文件。服务端校验账号、终端能力、客户端版本和工作目录。远程 Codex 通过 `/api/jmux/codex-remote/{workspace}/initial/{kind}` 读取目标主机的技能或文件名，需要设备配对、任务写入能力、可写工作区和有效的目录标识。初始提示可留空。新建线程在索引前通过同一连接回读并绑定账号、线程、目录、创建时间和模型提供方。Codex 首轮重新校验技能 ID，`/goal` 和 `/review` 使用原生命令。项目分组优先显示末级目录，重名时补充区分所需的父目录。
+- 本机 Codex 和 Claude 通过 `/api/providers/initial/{kind}` 查询技能和工作区文件。服务端校验账号、终端能力、客户端版本和工作目录。远程 Codex 通过 `/api/jmux/codex-remote/{workspace}/initial/{kind}` 读取目标主机的技能或文件名，需要设备配对、任务写入能力、可写工作区和有效的目录标识。初始提示可留空。新建线程在索引前通过同一连接回读并绑定账号、线程、目录、创建时间和模型提供方。Codex 首轮重新校验技能 ID，`/goal` 和 `/review` 使用原生命令。Windows 安装版为已授权的本地、SSH 及 WSL 会话附加 `desktopProject`。按主机核对 `thread-project-assignments` 与 `thread-project-membership-host-ids`，缺少有效归属时按最长的完整项目根路径匹配。名称取自 `local-projects.name` 或 `remote-projects.label`，顺序取自 `project-order`。仅返回分组标识、名称与顺序，真实工作目录和操作授权保持独立。无匹配时显示末级目录，重名时补充区分所需的父目录。
 - 新建会话默认从运行账号的系统主目录开始浏览，不把服务进程的隔离 `HOME` 或 `JMUX_WORKSPACE_HOME` 当成表单默认值。目录弹层中的浏览与搜索不修改待提交路径，直至点击「使用此目录」。最终路径仍由服务端校验。
 - 消息编辑保留系统原生文本框和文件选择器。无键盘尺寸信号时不主动缩小页面，可在输入框聚焦时手动开启键盘避让。`@` 引用在草稿中显示短名和标签，未编辑的引用在提交时还原为完整路径。
 - Codex 的 `/` 工具栏打开非模态技能／内置命令搜索；模型摘要打开独立选择区。运行中选择模型只修改本机下一轮草稿，不会切换正在运行的轮次。历史气泡只隐藏可识别的桌面附件包装，保留原始会话数据与图片；无法识别的文本照常展示。

@@ -88,9 +88,15 @@ impl Replay {
 mod claude;
 mod codex;
 
+enum Target {
+    Local(windows::Directory, Option<codex::Binding>),
+    Remote(String, Permit),
+}
+
 struct Terminal {
     pid: u32,
     remote: Option<agent::Remote>,
+    remote_permission: Option<Permit>,
     claude: Option<claude::Binding>,
     codex: Option<codex::Binding>,
     info: Mutex<Value>,
@@ -102,6 +108,9 @@ struct Terminal {
     input: mpsc::SyncSender<Pending>,
 }
 impl Terminal {
+    fn authorized(&self) -> bool {
+        self.remote_permission.as_ref().is_none_or(|check| check())
+    }
     fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         self.job.lock().unwrap().take();
@@ -135,7 +144,7 @@ impl Drop for Connection {
 impl Connection {
     pub async fn read(&mut self) -> Option<Vec<u8>> {
         loop {
-            if self.terminal.closed.load(Ordering::Acquire) {
+            if self.terminal.closed.load(Ordering::Acquire) || !self.terminal.authorized() {
                 return None;
             }
             if let Some(bytes) = self.terminal.replay.lock().unwrap().read(&mut self.cursor) {
@@ -339,6 +348,7 @@ impl Sessions {
             .clone()
             .ok_or(Unavailable)?;
         if term.closed.load(Ordering::Acquire)
+            || !term.authorized()
             || term.codex.as_ref().is_some_and(|binding| !binding.valid())
         {
             return Err(Gone);
@@ -389,7 +399,6 @@ impl Sessions {
         args: Vec<String>,
         bound: Option<(codex::Binding, windows::Directory)>,
     ) -> Result<Value, AppError> {
-        let key = slot.1;
         let (binding, dir) = match bound {
             Some((binding, dir)) => (Some(binding), dir),
             None => (
@@ -402,25 +411,74 @@ impl Sessions {
         if let Some(registry) = self.2.get() {
             return registry.open(self, slot, spec, binding);
         }
+        self.spawn_terminal(slot, spec, program, args, Target::Local(dir, binding))
+    }
+
+    pub(crate) fn launch_remote(
+        &self,
+        spec: Launch,
+        workspace: String,
+        permission: Permit,
+        command: impl FnOnce(Uuid) -> Result<(provider_cli::Program, Vec<String>), AppError>,
+    ) -> Result<Value, AppError> {
+        let slot = self.reserve(spec.user)?;
+        let (program, args) = command((slot.1).1)?;
+        if !permission() || !crate::capabilities::Capability::Terminal.enabled() {
+            return Err(AppError::bare(403, "远程终端授权已改变"));
+        }
+        self.spawn_terminal(
+            slot,
+            spec,
+            program,
+            args,
+            Target::Remote(workspace, permission),
+        )
+    }
+
+    fn spawn_terminal(
+        &self,
+        slot: Reservation,
+        spec: Launch,
+        program: provider_cli::Program,
+        args: Vec<String>,
+        target: Target,
+    ) -> Result<Value, AppError> {
+        let key = slot.1;
+        let local_dir = match &target {
+            Target::Local(dir, _) => &dir.path,
+            Target::Remote(..) => program.exe.parent().ok_or_else(failed)?,
+        };
         let replay = Arc::new(Mutex::new(Replay::default()));
         let updated = watch::channel(()).0;
         let ring = replay.clone();
         let wake = updated.clone();
         let started = std::time::SystemTime::now();
-        let child = conpty::spawn(&program, &args, &dir.path, move |b| {
+        let child = conpty::spawn(&program, &args, local_dir, move |b| {
             ring.lock().unwrap().append(b);
             wake.send_replace(());
         })
         .map_err(|_| failed())?;
-        drop(dir);
-        let info = json!({"id":key.1.to_string(),"provider":spec.cli,"owner":spec.user,"title":spec.name,
+        let (binding, claude, workspace, remote_permission) = match target {
+            Target::Local(_, binding) => (
+                binding,
+                claude::Binding::new(&spec, key.1, &child.process, started),
+                None,
+                None,
+            ),
+            Target::Remote(id, check) => (None, None, Some(id), Some(check)),
+        };
+        let mut info = json!({"id":key.1.to_string(),"provider":spec.cli,"owner":spec.user,"title":spec.name,
             "dedicated":true,"codexThreadId":binding.as_ref().map(|b|&b.id),"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
+        if let Some(id) = &workspace {
+            info["workspaceId"] = json!(id);
+        }
         let (tx, rx) = mpsc::sync_channel::<Pending>(32);
         let term = Arc::new(Terminal {
             pid: child.pid,
             remote: None,
             codex: binding,
-            claude: claude::Binding::new(&spec, key.1, &child.process, started),
+            claude,
+            remote_permission,
             info: Mutex::new(info.clone()),
             replay,
             updated,
@@ -438,6 +496,7 @@ impl Sessions {
                 while let Ok(msg) = rx.recv() {
                     if msg.active.strong_count() == 0
                         || !(msg.permitted)()
+                        || !writer.upgrade().is_some_and(|t| t.authorized())
                         || msg.active.strong_count() == 0
                     {
                         continue;

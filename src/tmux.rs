@@ -2325,35 +2325,44 @@ fn custom_models_without_optional_effort_metadata() {
 /// Asks the `claude` binary on PATH for its model list through the headless
 /// control protocol. Returns None when unavailable or malformed.
 pub async fn probe_claude_models() -> Option<Value> {
+    let mut cmd = tokio::process::Command::from(crate::provider_cli::resolve("claude")?.command());
+    cmd.args(CLAUDE_MODEL_ARGS)
+        .current_dir(std::env::temp_dir());
+    read_claude_models(cmd, true).await
+}
+
+pub(crate) const CLAUDE_MODEL_ARGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--settings",
+    "{\"disableAllHooks\":true}",
+];
+
+pub(crate) async fn read_claude_models(
+    mut cmd: tokio::process::Command,
+    local: bool,
+) -> Option<Value> {
     let request_id = format!("jmux-models-{}", uuid::Uuid::new_v4());
-    let args = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--strict-mcp-config",
-        "--settings",
-        "{\"disableAllHooks\":true}",
-    ];
-    let mut child =
-        tokio::process::Command::from(crate::provider_cli::resolve("claude")?.command())
-            .args(args)
-            .kill_on_drop(true)
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let request = json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "initialize" } });
         let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
     }
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let timeout = Duration::from_secs(if local { 15 } else { 25 });
+    let result = tokio::time::timeout(timeout, async {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let stdout = child.stdout.take()?;
         let mut reader = BufReader::new(stdout);
@@ -2437,7 +2446,7 @@ pub async fn probe_claude_models() -> Option<Value> {
                 let efforts = claude_efforts(entry);
                 models.push(json!({
                     "value": value,
-                    "gatewayModel": claude_gateway_model(&value),
+                    "gatewayModel": local.then(|| claude_gateway_model(&value)).flatten(),
                     "resolvedModel": resolved,
                     "efforts":efforts,
                     "displayName": display_name,
