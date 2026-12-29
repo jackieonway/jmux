@@ -11,6 +11,7 @@ mod catalog;
 #[cfg(test)]
 mod live_test;
 mod transport;
+mod wsl;
 use crate::{auth::require_auth, capabilities::can_read_tasks, errors::AppError, state::AppState};
 use axum::{
     extract::{Path, State},
@@ -216,7 +217,20 @@ fn summary_paths(paths: &mut [Vec<String>]) {
     }
 }
 
-// 单台主机一次握手，按精确 cwd 分组，防止跨项目串入同名会话。
+// Nested WSL roots can overlap. Count each session under the most specific saved root.
+fn wsl_project(projects: &[&catalog::Workspace], cwd: &str) -> Option<usize> {
+    projects
+        .iter()
+        .enumerate()
+        .filter_map(|(index, project)| {
+            let depth = project.wsl.as_ref()?.match_depth(&project.paths, cwd)?;
+            Some((depth, std::cmp::Reverse(index)))
+        })
+        .max()
+        .map(|(_, std::cmp::Reverse(index))| index)
+}
+
+// 单台主机一次握手，按授权 cwd 分组，防止跨项目串入同名会话。
 pub(crate) async fn summary(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -261,18 +275,36 @@ pub(crate) async fn summary(
             .collect();
         let mut group_paths: Vec<_> = projects.iter().map(|p| p.paths.clone()).collect();
         summary_paths(&mut group_paths);
-        let mut params = list_params(&group_paths.concat());
-        params["archived"] = json!(archived);
+        let mut params = if first.wsl.is_some() {
+            catalog_params(first, archived)
+        } else {
+            let mut params = list_params(&group_paths.concat());
+            params["archived"] = json!(archived);
+            params
+        };
         let mut groups = vec![Vec::new(); projects.len()];
         let mut cursors = HashSet::new();
         loop {
             let page = client.request("thread/list", params.clone()).await?;
             check_page(&page, params["cursor"].as_str())?;
-            for ((p, paths), entries) in projects.iter().zip(&group_paths).zip(&mut groups) {
+            for (index, ((project, paths), entries)) in projects
+                .iter()
+                .zip(&group_paths)
+                .zip(&mut groups)
+                .enumerate()
+            {
+                let scope = if project.wsl.is_some() {
+                    Selection::Wsl(project)
+                } else {
+                    Selection::Directories(paths)
+                };
                 entries.extend(
-                    scoped_rows(&page, &p.id, Selection::Directories(paths), archived)?
+                    scoped_rows(&page, &project.id, scope, archived)?
                         .into_iter()
-                        .map(|r| r.public),
+                        .filter(|row| {
+                            project.wsl.is_none() || wsl_project(&projects, row.cwd) == Some(index)
+                        })
+                        .map(|row| row.public),
                 );
             }
             let Some(cursor) = page["nextCursor"].as_str() else {
@@ -338,6 +370,7 @@ fn thread_key(workspace: &str, id: &str, cwd: &str, account: bool, archived: boo
 #[derive(Clone, Copy)]
 enum Selection<'a> {
     Directories(&'a [String]),
+    Wsl(&'a catalog::Workspace),
     Account { windows: bool },
 }
 
@@ -360,6 +393,15 @@ fn scoped_rows<'a>(
                 true
             }
             Selection::Directories(paths) if paths.iter().any(|allowed| allowed == cwd) => false,
+            Selection::Wsl(project)
+                if project
+                    .wsl
+                    .as_ref()?
+                    .match_depth(&project.paths, cwd)
+                    .is_some() =>
+            {
+                true
+            }
             _ => return None,
         };
         if !seen.insert(id) {
@@ -379,7 +421,7 @@ fn scoped_rows<'a>(
             "status":remote_status(&t["status"]),
             "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
         });
-        if account {
+        if matches!(selection, Selection::Account { .. }) {
             public["cwd"] = json!(cwd);
         }
         Some(Row {
@@ -400,9 +442,12 @@ fn list_params(cwd: &[String]) -> Value {
 fn catalog_params(project: &catalog::Workspace, archived: bool) -> Value {
     let mut params = list_params(&project.paths);
     params["archived"] = json!(archived);
-    if project.account {
+    if project.account || project.wsl.is_some() {
         params.as_object_mut().unwrap().remove("cwd");
         params["sourceKinds"] = json!(crate::codex::THREAD_SOURCES);
+    }
+    if project.wsl.is_some() {
+        params["useStateDbOnly"] = json!(true);
     }
     params
 }
@@ -412,6 +457,8 @@ fn selection<'a>(project: &'a catalog::Workspace, client: &transport::Connection
         Selection::Account {
             windows: client.platform == "windows",
         }
+    } else if project.wsl.is_some() {
+        Selection::Wsl(project)
     } else {
         Selection::Directories(&project.paths)
     }
@@ -424,7 +471,8 @@ async fn find_thread(
     archived: bool,
 ) -> Result<(String, String, bool), AppError> {
     let mut params = catalog_params(project, archived);
-    if project.account {
+    let direct_lookup = project.account || project.wsl.is_some();
+    if direct_lookup {
         let id = key
             .get(..32)
             .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
@@ -432,7 +480,7 @@ async fn find_thread(
         params["includedThreadIds"] = json!([id.to_string()]);
     }
     // 显式项目的归档汇总可能跨页。桌面按 UUID 回查，匹配完整标识后才能读取或接入。
-    for _ in 0..if archived && !project.account { 32 } else { 1 } {
+    for _ in 0..if archived && !direct_lookup { 32 } else { 1 } {
         let page = client.request("thread/list", params.clone()).await?;
         let entries = scoped_rows(&page, &project.id, selection(project, client), archived)?;
         if let Some(row) = entries.iter().find(|e| e.public["id"] == key) {
@@ -582,6 +630,33 @@ fn messages(page: &Value, legacy: bool) -> Result<Value, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wsl_summary_selects_the_most_specific_project_and_binds_history() {
+        let local = json!({
+            "a":{"name":"Root","rootPaths":[r"\\wsl.localhost\Ubuntu\home\work"]},
+            "b":{"name":"Nested","rootPaths":[r"\\wsl.localhost\Ubuntu\home\work\repo"]}
+        });
+        let projects = wsl::projects(&[], &[], &local);
+        let projects = projects.iter().collect::<Vec<_>>();
+        let cwd = r"\\?\UNC\wsl$\Ubuntu\home\work\repo\src";
+        let id = "12345678-1234-4234-9234-123456789012";
+        assert_eq!(wsl_project(&projects, cwd), Some(1));
+        assert_eq!(wsl_project(&projects, r"\\wsl$\Other\home\work\repo"), None);
+        let page = json!({"data":[
+            {"id":id,"cwd":cwd,"name":"Allowed"},
+            {"id":"12345678-1234-4234-9234-123456789013","cwd":"/home/work/repo","name":"Other protocol"}
+        ]});
+        let project = projects[1];
+        let rows = scoped_rows(&page, &project.id, Selection::Wsl(project), false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].public["id"],
+            thread_key(&project.id, id, cwd, true, false)
+        );
+        assert!(rows[0].public.get("cwd").is_none());
+        assert!(catalog_params(project, false).get("cwd").is_none());
+    }
+
     #[test]
     fn history_pages_are_bounded_and_scoped() {
         let uri = "/ws/id?archived=true&cursor=a%2Bb%2F%3D".parse().unwrap();

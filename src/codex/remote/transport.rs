@@ -1,4 +1,4 @@
-//! Windows 远程项目。SSH 子进程与 WebSocket 由同一个 Connection 持有。
+//! Windows 远程项目的 SSH、WSL 和本机控制端点。
 use crate::{config::RUNNING_VERSION, errors::AppError};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
@@ -9,8 +9,8 @@ use std::{
     process::Stdio,
 };
 use tokio::{
-    io::{join, Join},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{join, AsyncRead, AsyncWrite},
+    process::{Child, Command},
 };
 use tokio_tungstenite::{
     client_async_with_config,
@@ -25,15 +25,17 @@ const LIMIT: usize = 32 * 1024 * 1024;
 // 远端命令不拼接主机、密钥、线程或请求内容。仅缺少 PATH 入口时使用登录 shell。
 const PROXY: &str = "if command -v codex >/dev/null 2>&1; then exec codex app-server proxy; else exec bash -lc 'exec codex app-server proxy'; fi";
 
-type Socket = WebSocketStream<Join<ChildStdout, ChildStdin>>;
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+type Socket = WebSocketStream<Box<dyn Stream>>;
 pub(super) struct Connection {
     socket: Socket,
     pub platform: String,
     pub home: Option<String>,
     codex_home: Option<String>,
     next_id: i64,
-    // 超时、握手失败和调用方取消都会释放管道并终止本次 ssh.exe。
-    _ssh: Child,
+    // 超时、握手失败和调用方取消都会释放本次代理。
+    proxy: Option<Child>,
 }
 
 fn offline() -> AppError {
@@ -175,17 +177,105 @@ pub(super) async fn connect(
     Ok(conn)
 }
 
+fn wsl_command() -> Result<Command, AppError> {
+    let system = system_directory()?;
+    let root = system.parent().ok_or_else(offline)?;
+    let mut cmd = Command::new(system.join("wsl.exe"));
+    cmd.current_dir(&system)
+        .env_clear()
+        .env("SystemRoot", root)
+        .env("WINDIR", root)
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .stderr(Stdio::null());
+    for key in ["USERPROFILE", "LOCALAPPDATA"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    Ok(cmd)
+}
+
+fn listed_distribution(stdout: &[u8], distribution: &str) -> bool {
+    let decoded = if stdout.contains(&0) {
+        let wide = stdout
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&wide)
+    } else {
+        String::from_utf8_lossy(stdout).into_owned()
+    };
+    decoded.lines().any(|line| {
+        line.trim_start_matches('\u{feff}')
+            .trim()
+            .eq_ignore_ascii_case(distribution)
+    })
+}
+
+pub(super) async fn connect_wsl(distribution: &str) -> Result<Connection, AppError> {
+    if !super::wsl::valid_distribution(distribution) {
+        return Err(offline());
+    }
+    let listed = wsl_command()?
+        .args(["--list", "--running", "--quiet"])
+        .output()
+        .await
+        .map_err(|_| offline())?;
+    if !listed.status.success() || !listed_distribution(&listed.stdout, distribution) {
+        return Err(offline());
+    }
+    // 固定命令。在 WSL 中优先使用 Linux 安装，避免挑到 Windows Interop 的 PATH 入口。
+    let script = r#"export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+if [ -x "$HOME/.local/bin/codex" ]; then exec "$HOME/.local/bin/codex" app-server proxy; fi
+exec codex app-server proxy"#;
+    let mut cmd = wsl_command()?;
+    cmd.args([
+        "--distribution",
+        distribution,
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        script,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
+    let connection = handshake(cmd).await?;
+    if connection.platform != "linux" {
+        return Err(offline());
+    }
+    Ok(connection)
+}
+
+pub(super) async fn connect_windows() -> Result<Connection, AppError> {
+    let client = crate::codex::CodexTasks::new();
+    let stream = crate::codex::connect_control(&client.socket_path).await?;
+    let connection = handshake_stream(Box::new(stream), None).await?;
+    if connection.platform != "windows" {
+        return Err(offline());
+    }
+    Ok(connection)
+}
+
 async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
-    let mut ssh = cmd.spawn().map_err(|_| offline())?;
-    let stdout = ssh.stdout.take().ok_or_else(offline)?;
-    let stdin = ssh.stdin.take().ok_or_else(offline)?;
+    let mut proxy = cmd.spawn().map_err(|_| offline())?;
+    let stdout = proxy.stdout.take().ok_or_else(offline)?;
+    let stdin = proxy.stdin.take().ok_or_else(offline)?;
+    handshake_stream(Box::new(join(stdout, stdin)), Some(proxy)).await
+}
+
+async fn handshake_stream(
+    stream: Box<dyn Stream>,
+    proxy: Option<Child>,
+) -> Result<Connection, AppError> {
     let config = WebSocketConfig::default()
         .max_frame_size(Some(LIMIT))
         .max_message_size(Some(LIMIT));
-    let (mut socket, _) =
-        client_async_with_config("ws://localhost/", join(stdout, stdin), Some(config))
-            .await
-            .map_err(|_| offline())?;
+    let (mut socket, _) = client_async_with_config("ws://localhost/", stream, Some(config))
+        .await
+        .map_err(|_| offline())?;
     send(
         &mut socket,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize",
@@ -212,7 +302,7 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
         home,
         codex_home: hello["codexHome"].as_str().map(str::to_owned),
         next_id: 2,
-        _ssh: ssh,
+        proxy,
     })
 }
 
@@ -283,14 +373,15 @@ impl Connection {
         id: &str,
         user: i64,
         mut scope: super::Scope,
-    ) -> std::sync::Arc<crate::codex::runtime::Runtime> {
+    ) -> Result<std::sync::Arc<crate::codex::runtime::Runtime>, AppError> {
+        let proxy = self.proxy.ok_or_else(offline)?;
         scope.remote_codex_home = self.codex_home;
-        crate::codex::runtime::Runtime::attach_stream(
+        Ok(crate::codex::runtime::Runtime::attach_stream(
             self.socket,
             id,
             Some(user),
-            Some((scope, self._ssh)),
-        )
+            Some((scope, proxy)),
+        ))
     }
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppError> {
         if !allowed(method) {

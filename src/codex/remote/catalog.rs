@@ -21,8 +21,9 @@ pub(super) struct Workspace {
     pub id: String,
     pub cwd: String,
     pub host: Option<Host>,
-    label: String,
-    alias: String,
+    pub wsl: Option<wsl::Origin>,
+    pub(super) label: String,
+    pub(super) alias: String,
     pub host_key: String,
     pub paths: Vec<String>,
     pub account: bool,
@@ -33,6 +34,12 @@ impl Workspace {
         !self.cwd.is_empty() && !self.cwd.starts_with('/')
     }
     pub async fn connect(&self) -> Result<transport::Connection, AppError> {
+        if let Some(origin) = &self.wsl {
+            return match origin {
+                wsl::Origin::Native(distribution) => transport::connect_wsl(distribution).await,
+                wsl::Origin::WindowsUnc(_) => transport::connect_windows().await,
+            };
+        }
         let h = self.host.as_ref().ok_or_else(denied)?;
         let platform = (!self.cwd.is_empty()).then_some(self.windows());
         transport::connect(&h.hostname, h.port, &h.identity, platform).await
@@ -46,7 +53,7 @@ impl Workspace {
         }
     }
     pub fn readable(&self) -> bool {
-        if self.account {
+        if self.account || self.wsl.is_some() {
             automatic_projects()
         } else {
             readable(&self.id)
@@ -65,11 +72,11 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some() || self.wsl.is_some(),"showEmpty":self.wsl.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
     }
 }
 
-fn name<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn name<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
@@ -163,6 +170,7 @@ fn accounts(hosts: &[Value], projects: &[Value]) -> Vec<Workspace> {
                 alias,
                 host_key,
                 host: Some(host),
+                wsl: None,
             })
         })
         .collect()
@@ -177,10 +185,10 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
     }
     let projects = data["remote-projects"].as_array();
     if automatic_projects() {
-        return Some(accounts(
-            hosts,
-            projects.map_or(&[], |p| &p[..p.len().min(1024)]),
-        ));
+        let projects = projects.map_or(&[][..], |p| &p[..p.len().min(1024)]);
+        let mut result = accounts(hosts, projects);
+        result.extend(wsl::projects(hosts, projects, &data["local-projects"]));
+        return Some(result);
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;
     let mut seen = HashSet::new();
@@ -217,6 +225,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
                     account: false,
                     label: label.chars().take(120).collect(),
                     host,
+                    wsl: None,
                 })
             })
             .collect(),
@@ -224,7 +233,7 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
 }
 
 // 桌面端迁移后 JSON 文件可能长期保留旧项目。存在 SQLite 时只信任当前配置。
-fn sqlite_projects(home: &Path, path: &Path) -> Option<Vec<Workspace>> {
+fn sqlite_data(home: &Path, path: &Path) -> Option<Value> {
     use rusqlite::{Connection, OpenFlags};
     let mut pins = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -248,19 +257,34 @@ fn sqlite_projects(home: &Path, path: &Path) -> Option<Vec<Workspace>> {
     db.busy_timeout(Duration::from_millis(150)).ok()?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
         .ok()?;
-    let mut stmt=db.prepare("SELECT key,value FROM settings WHERE scope='global' AND key IN ('remote-projects','codex-managed-remote-connections') AND length(value)<=?1").ok()?;
-    let mut rows = stmt.query([LIMIT]).ok()?;
+    let mut stmt = db
+        .prepare(
+            "SELECT key,value FROM settings WHERE scope='global' AND length(value)<=?1
+         AND (key IN ('remote-projects','codex-managed-remote-connections') OR (?2 AND
+           key='local-projects'))",
+        )
+        .ok()?;
+    let mut rows = stmt
+        .query(rusqlite::params![LIMIT, automatic_projects()])
+        .ok()?;
     let mut data = json!({});
     while let Some(row) = rows.next().ok()? {
         let key: String = row.get(0).ok()?;
         let value: String = row.get(1).ok()?;
-        data[key] = serde_json::from_str(&value).ok()?;
+        if matches!(
+            key.as_str(),
+            "remote-projects" | "codex-managed-remote-connections"
+        ) {
+            data[key] = serde_json::from_str(&value).ok()?;
+        } else if let Ok(value) = serde_json::from_str::<Value>(&value) {
+            data[key] = value;
+        }
     }
-    projects(&data)
+    Some(data)
 }
 
 pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
-    let mut found = desktop(home)?;
+    let mut found = projects(&desktop_data(home)?)?;
     if automatic_projects() {
         return Some(found);
     }
@@ -290,6 +314,7 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
                 paths: vec![path.into()],
                 account: false,
                 host: source.host.clone(),
+                wsl: None,
                 label: path.into(),
                 alias: source.alias.clone(),
                 host_key: source.host_key.clone(),
@@ -299,15 +324,15 @@ pub(super) fn load(home: &Path) -> Option<Vec<Workspace>> {
     Some(found)
 }
 
-fn desktop(home: &Path) -> Option<Vec<Workspace>> {
+fn desktop_data(home: &Path) -> Option<Value> {
     let sqlite = home.join(".codex-global-state.sqlite");
     if sqlite.try_exists().ok()? {
-        return sqlite_projects(home, &sqlite);
+        return sqlite_data(home, &sqlite);
     }
     let path = home.join(".codex-global-state.json");
     if automatic_projects() && !path.try_exists().ok()? {
         // 尚未在此账号打开 Codex 桌面。文件存在但无法打开时仍报告配置错误。
-        return Some(Vec::new());
+        return Some(json!({}));
     }
     let file = read_file(&path, Some(".codex"))?;
     if !quota_file(&file, &path) || file.metadata().ok()?.len() > LIMIT {
@@ -318,7 +343,7 @@ fn desktop(home: &Path) -> Option<Vec<Workspace>> {
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    projects(&serde_json::from_slice(&bytes).ok()?)
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn allowlist(input: &str) -> Option<HashSet<&str>> {

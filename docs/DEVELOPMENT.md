@@ -65,6 +65,8 @@ Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返
 
 ### Windows 桌面远程项目
 
+Windows 托盘版在 Codex 页读取桌面保存的 WSL 项目及备注。原生 WSL 项目和同一发行版的桌面发现连接通过本机 wsl.exe 读取 Linux Codex App Server。发行版和控制服务需已运行。桌面本地项目中以 \\wsl.localhost 或 \\wsl$ 开头的根由 Windows Codex App Server 的会话目录读取，支持同一项目的多个根和子目录。两类项目均可查看未归档、归档及历史，浏览权限限于桌面保存的目录。未归档列表中，项目没有会话时仍显示备注名。WSL 项目通过只读会话页打开。
+
 托盘启动时根据 Codex 当前账号与已保存主机自动列出项目。验证时用 `python -X utf8 tests/windows_remote_control.py --mode automatic`，夹具使用独立控制端点、本机代理与模拟模型，覆盖无固定项目、目录新建、归档、恢复、删除二次确认、重复提交和只读保护。只在隔离环境运行，测试会永久删除夹具创建的临时会话。浏览器回归使用 `windows-remote-archive.mjs`、`windows-remote-new.mjs`、`windows-remote-parity.mjs` 和 `matrix.mjs`。下载、通知和终端恢复分别使用 `windows-downloads.mjs`、`tests/windows_notifications.py`、`tests/windows_recovery.py`。真实跨机访问需单独验收。
 
 以下项目范围配置仅适用于显式 CLI 启动。桌面入口无需手动填写项目标识。

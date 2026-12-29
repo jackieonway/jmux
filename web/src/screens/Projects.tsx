@@ -155,7 +155,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     : undefined;
   const rows = archiveMode ? mergeTasks([], library.rows)
     : mergeTasks(active.rows, saved.rows, activity).filter(row => !archived.has(row.id));
-  const { controls, visible } = useFilter<ProjectTask>(
+  const { controls, visible, includeProject } = useFilter<ProjectTask>(
     [...rows, ...remote.tasks], t, true, archiveMode,
   );
   useEffect(() => {
@@ -182,7 +182,9 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
-    if (!workspace.account && rows.length) {
+    const showEmpty = workspace.showEmpty && !archiveMode &&
+      includeProject({id: workspace.id, title: workspace.label, alias: workspace.host});
+    if (!workspace.account && (rows.length || showEmpty)) {
       groups.push({ key: workspace.id, name: workspace.label, rows, workspace });
     } else if (workspace.account) {
       const byPath = new Map<string, ProjectTask[]>();
@@ -287,11 +289,12 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         const expanded = opened.get(section) ?? (!workspace && !compact);
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
-        const count = !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const count = workspace?.showEmpty && !page?.data && !rows.length ? "—"
+          : !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
         return (
         <section className={workspace ? "project remote-project" : "project"} key={section}>
           <h3><button type="button" className="project-toggle"
-            title={workspace ? rows[0].projectPath + " · " + workspace.host : rows[0].projectPath || key}
+            title={workspace ? (rows[0]?.projectPath || name) + " · " + workspace.host : rows[0].projectPath || key}
             aria-expanded={expanded} onClick={() => {
               reveal("");
               setOpened(previous => new Map(previous).set(section, !expanded));
@@ -304,6 +307,9 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
             </span>
           </button></h3>
           {expanded && page?.data?.hasMore && !page.data.nextCursor && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
+          {expanded && workspace?.showEmpty && !rows.length && page?.data && (
+            <p className="sub">{t("没有匹配的任务", "No matches")}</p>
+          )}
           {expanded && rows.map((row) => {
             const state = status(row.status);
             const actions = canManage(row);

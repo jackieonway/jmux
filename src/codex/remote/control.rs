@@ -249,13 +249,13 @@ async fn connect(
             return Err(denied());
         }
         let scope = Scope::for_folder(client, p, &binding.cwd)?;
-        let next = connection.attach(&binding.id, user, scope);
+        let next = connection.attach(&binding.id, user, scope)?;
         binding.bind(&next)?;
         return Ok(next);
     }
     let (id, cwd, _) = find_thread(&mut connection, p, key, false).await?;
     let scope = Scope::for_folder(client, p, &cwd)?;
-    Ok(connection.attach(&id, user, scope))
+    connection.attach(&id, user, scope)
 }
 
 async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {

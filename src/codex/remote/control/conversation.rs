@@ -355,7 +355,7 @@ async fn fresh(
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
     let key = thread_key(&project.id, id, cwd, project.account, false);
     let owner = permit.session.user.id;
-    let next = client.attach(id, owner, scope);
+    let next = client.attach(id, owner, scope)?;
     Scope::remember_created(&next, thread).await?;
     let _ = next.subscribed.set(());
     state

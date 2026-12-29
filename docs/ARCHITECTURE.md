@@ -12,6 +12,8 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
+Windows 托盘版另外读取桌面保存的 WSL 项目。Linux 路径项目使用对应发行版的本机控制端点，WSL UNC 项目读取 Windows 控制端点中的会话。两类均按当前账号、发行版和保存的目录根过滤，在重叠目录中优先按最具体的项目统计，历史读取前后复核项目与会话归属。WSL UNC 解析仅用于会话目录匹配。
+
 Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页按启动模式和账号展示本机 App Server 的项目、活动线程和历史记录，控制服务离线时仍能打开独立终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 只访问本机资源与 CLI，不启动 tmux、systemd 或 Linux PTY 代理。
 
 ### 平台能力与新建意图

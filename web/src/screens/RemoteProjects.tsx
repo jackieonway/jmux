@@ -23,6 +23,7 @@ export type Workspace = {
   archiveWrite?: boolean;
   platform?: string;
   account?: boolean;
+  showEmpty?: boolean;
 };
 type Thread = { id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
 

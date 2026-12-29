@@ -507,7 +507,7 @@ async fn launch_task(
     }
     let key = thread_key(&project.id, id, cwd, project.account, false);
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
-    let rt = client.attach(id, session.user.id, scope);
+    let rt = client.attach(id, session.user.id, scope)?;
     Scope::remember_created(&rt, thread).await?;
     let _ = rt.subscribed.set(());
     let view = rt.bind(session)?;
