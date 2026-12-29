@@ -66,6 +66,19 @@ use util::json_response;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|s| s == "--purge-default-data") {
+        // 卸载向导已确认删除，启动前不加载服务环境或打开数据库。
+        match args.as_slice() {
+            [_, yes, path] if yes == "--yes" && windows_data::purge_default(path).is_ok() => return,
+            _ => std::process::exit(1),
+        }
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|s| s == "--firewall") {
+        // UAC 只启动规则维护入口，不能读取用户配置或启动管理服务。
+        std::process::exit(windows_tray::apply_firewall(&args[1..]).unwrap_or(2));
+    }
     // Desktop 的专属子进程不读取 JMux 的服务配置，标准输出只承载官方协议。
     #[cfg(windows)]
     if let Some(status) = codex::desktop::child(&args) {
@@ -429,6 +442,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/codex-remote/{workspace}/models",
             get(codex::remote::models),
+        )
+        .route(
+            "/codex-remote/{workspace}/initial/{kind}",
+            post(codex::remote::initial).layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/codex-remote/{workspace}/start",

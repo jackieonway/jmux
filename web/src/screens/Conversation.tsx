@@ -1,7 +1,7 @@
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { GoalBar, type Goal } from "../features/GoalBar";
 import { ModelPicker } from "../features/ModelPicker";
-import { ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
+import { restoreCursor, ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
 import { ReloadButton } from "./StartupNotice";
 import { KeyboardAssist } from "../features/KeyboardAssist";
 import { Prompts } from "../features/Prompts";
@@ -473,19 +473,19 @@ export function Conversation({
             const next = insertReference(draft.text, start, end, item.value, draft.refs, !!item.directory);
             change(next); setCursor(next.cursor);
             editor.current?.focus({preventScroll:true});
-            requestAnimationFrame(() => editor.current?.setSelectionRange(next.cursor,next.cursor));
+            restoreCursor(editor.current,next);
             return;
           }
           const text = draft.text.slice(0,start) + item.value + draft.text.slice(end);
           change({text, ...(item.skill && !skills.some(s => s.id === item.skill!.id) ? {skills:[...skills,{id:item.skill.id,name:item.skill.name}]} : {})});
-          const pos = start + item.value.length; setCursor(pos); requestAnimationFrame(() => {editor.current?.focus(); editor.current?.setSelectionRange(pos,pos);});
+          const pos = start + item.value.length; setCursor(pos); restoreCursor(editor.current,{text,cursor:pos},true);
         }} />}
         <div id="task-palette" />
         {taskModels && menu.panel === "model-picker" && !frozen && live && taskWrite &&
           <ModelPicker t={t} options={modelOptions} model={draft.model} effort={draft.effort} running={running}
             select={change} close={menu.back} />}
         <div className="composer">
-          <ReferenceTags refs={draft.refs} text={draft.text} disabled={frozen} label={t("移除引用","Remove reference")} remove={next=>{change(next);setCursor(next.cursor);requestAnimationFrame(()=>editor.current?.setSelectionRange(next.cursor,next.cursor));}} />
+          <ReferenceTags refs={draft.refs} text={draft.text} disabled={frozen} label={t("移除引用","Remove reference")} remove={next=>{change(next);setCursor(next.cursor);restoreCursor(editor.current,next);}} />
           <textarea
             id="msg"
             rows={1}

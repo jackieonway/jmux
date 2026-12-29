@@ -225,10 +225,22 @@ fn allowed(method: &str) -> bool {
             | "fs/readDirectory"
             | "fs/getMetadata"
             | "model/list"
+            | "skills/list"
     )
 }
 
 impl Connection {
+    // 新建页还没有线程。仅复用并发读取目录元数据的通道，不注册视图或订阅线程。
+    pub(super) async fn initial_files(
+        self,
+        cwd: &str,
+        dir: &str,
+        body: &Value,
+    ) -> Result<Value, AppError> {
+        let reader = crate::codex::runtime::Runtime::attach_stream(self.socket, "", None, None);
+        super::files::listing(&reader, cwd, dir, body).await
+    }
+
     pub(super) async fn create(
         &mut self,
         params: Value,

@@ -133,7 +133,7 @@ export function Terminals({
             y: p.clientY,
             key: (e.target as HTMLElement).closest<HTMLElement>("[data-key]")
               ?.dataset.key,
-            top: e.currentTarget.parentElement!.scrollTop === 0,
+            top: window.scrollY <= 0 && e.currentTarget.parentElement!.scrollTop === 0,
           };
         }}
         onTouchCancel={() => {

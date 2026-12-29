@@ -59,32 +59,35 @@ fn display(app: AppHandle) {
     }
     // WebView2 的同步创建不能阻塞其事件线程。
     host().runtime.spawn_blocking(move || {
-        if let Some(window) = app.get_webview_window(LABEL) {
-            let _ = window.unminimize();
+        let window = app.get_webview_window(LABEL).or_else(|| {
+            let directory = config::data_dir().join("webview");
+            windows_data::prepare(true).ok()?;
+            windows_data::verify_private_path(&directory, true).ok()?;
+            WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("index.html".into()))
+                .title("JMux · 本机管理")
+                .visible(false)
+                .inner_size(1090., 758.)
+                .min_inner_size(660., 480.)
+                .center()
+                .decorations(false)
+                .data_directory(directory)
+                .use_https_scheme(true)
+                // 管理页主要是表单，使用软件渲染避免额外的图形进程工作集。
+                .additional_browser_args("--disable-gpu")
+                .disable_drag_drop_handler()
+                .on_navigation(trusted)
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .build()
+                .ok()
+        });
+        if let Some(window) = window {
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
             let _ = window.show();
             let _ = window.set_focus();
         } else {
-            let directory = config::data_dir().join("webview");
-            if windows_data::prepare(true).is_err()
-                || windows_data::verify_private_path(&directory, true).is_err()
-                || WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("index.html".into()))
-                    .title("JMux · 本机管理")
-                    .inner_size(1090., 758.)
-                    .min_inner_size(660., 480.)
-                    .center()
-                    .decorations(false)
-                    .data_directory(directory)
-                    .use_https_scheme(true)
-                    // 管理页主要是表单，使用软件渲染避免额外的图形进程工作集。
-                    .additional_browser_args("--disable-gpu")
-                    .disable_drag_drop_handler()
-                    .on_navigation(trusted)
-                    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                    .build()
-                    .is_err()
-            {
-                fallback()
-            }
+            fallback()
         }
         OPENING.store(false, Ordering::Release);
     });

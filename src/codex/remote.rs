@@ -5,7 +5,7 @@ mod folders;
 pub(crate) use control::control;
 pub(crate) use control::{prompt, resource};
 pub(super) use control::{Registry, Scope};
-pub(crate) use folders::{directories, models, start};
+pub(crate) use folders::{directories, initial, models, start};
 mod archive;
 mod catalog;
 #[cfg(test)]
@@ -456,24 +456,48 @@ async fn query(
     let mut client = project.connect().await?;
     let mut params = catalog_params(project, archived);
     let Some(key) = thread else {
-        if let Some(token) = cursor {
-            params["cursor"] = json!(token);
+        let mut threads = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursors = HashSet::new();
+        let mut next = cursor.map(str::to_owned);
+        // 首屏立即返回。后续最多四页共用本次 SSH 握手，仍逐页校验游标和归属。
+        let batch = if project.account && cursor.is_some() {
+            4
+        } else {
+            1
+        };
+        if project.account {
+            params["useStateDbOnly"] = json!(true);
         }
-        let page = client.request("thread/list", params).await?;
-        check_page(&page, cursor)?;
-        let mut rows = scoped_rows(&page, &project.id, selection(project, &client), archived)?;
-        if project.account && project.writable() {
-            let version = registry.archive_version(&project.id);
-            for row in &mut rows {
-                if let Some(revision) = archive::revision(row.source, &row.public["id"], version) {
+        let version =
+            (project.account && project.writable()).then(|| registry.archive_version(&project.id));
+        for _ in 0..batch {
+            if let Some(token) = &next {
+                cursors.insert(token.clone());
+                params["cursor"] = json!(token);
+            }
+            let page = client.request("thread/list", params.clone()).await?;
+            check_page(&page, next.as_deref())?;
+            for mut row in scoped_rows(&page, &project.id, selection(project, &client), archived)? {
+                if !seen.insert(row.id.to_owned()) {
+                    continue;
+                }
+                if let Some(revision) =
+                    version.and_then(|v| archive::revision(row.source, &row.public["id"], v))
+                {
                     row.public["archiveRevision"] = json!(revision);
                 }
+                threads.push(row.public);
+            }
+            next = page["nextCursor"].as_str().map(str::to_owned);
+            let Some(token) = &next else { break };
+            if cursors.contains(token) {
+                return Err(invalid());
             }
         }
-        let mut result = json!({"threads":rows.into_iter().map(|e| e.public).collect::<Vec<_>>(),
-            "hasMore":page["nextCursor"].is_string()});
+        let mut result = json!({"threads":threads,"hasMore":next.is_some()});
         if project.account {
-            result["nextCursor"] = page["nextCursor"].clone();
+            result["nextCursor"] = json!(next);
             result["archived"] = json!(archived);
         }
         return Ok(result);

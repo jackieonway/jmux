@@ -168,7 +168,8 @@ await run(
       p.goto(base + "/?case=" + requests.length + "#/" + path);
     const choose = async (field, which) => {
       const old = await field.inputValue();
-      await field.fill(old + "@同名 文件");
+      await field.press("End");
+      await p.keyboard.insertText("@同名 文件");
       const name = "目录 " + which + "/同名 文件.txt";
       await option(p, name).waitFor();
       assert.equal(await p.locator(".suggestions [role=option]").count(), 2);
@@ -185,6 +186,20 @@ await run(
       await button(p, "D:\\").click();
       await button(p, cwd).click();
       await button(p, "使用此目录").click();
+      if (cli === "claude") {
+        await p.getByLabel("名称", { exact: true }).fill("");
+        await button(p, "创建专用会话").click();
+        await p.getByText(/会创建空白 Claude 会话/).waitFor();
+        await button(p,"确认创建").click();
+        await p.getByText(/创建被拒绝/).waitFor();
+        assert.equal(writes.at(-1).prompt, "");
+        assert.equal(writes.at(-1).cli, "claude");
+        for (const prefix of ["$", "/"]) {
+          await prompt.fill(prefix + "demo");
+          await option(p.locator(".suggestions"), prefix === "$" ? "demo" : "/demo").click();
+          assert.equal(await prompt.inputValue(), "/demo ");
+        }
+      }
       await choose(prompt, "甲");
       assert.equal(
         await p.locator(".reference-tags span").getAttribute("title"),
@@ -198,7 +213,7 @@ await run(
       await p.getByText(/创建被拒绝/).waitFor();
       const post = writes.at(-1);
       assert.equal(post.cli, cli);
-      assert.equal(post.prompt, "@" + cwd + "\\目录 甲\\同名 文件.txt ");
+      assert.equal(post.prompt, (cli === "claude" ? "/demo " : "") + "@" + cwd + "\\目录 甲\\同名 文件.txt ");
       assert.equal(post.rootId, "root");
       assert.equal(post.directoryId, "directory");
       assert(
@@ -536,6 +551,13 @@ await run(
         }
         requests.push({ url, body });
         assert.equal(body.expectedRoot, sessionCwd());
+        if (url.endsWith("/initial/skills")) {
+          assert.equal(body.cli,"claude");
+          assert.equal(body.rootId,"root");
+          assert.equal(body.directoryId,"directory");
+          res.end(JSON.stringify({skills:[{id:"project:demo",name:"demo"}]}));
+          return;
+        }
         if (url.endsWith("/initial/files")) {
           assert.equal(body.rootId, "root");
           assert.equal(body.directoryId, "directory");

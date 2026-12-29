@@ -17,6 +17,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
     },
 };
+pub(crate) use tunnel::remove_tunnel_secret;
 use windows_sys::core::w;
 use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::{
@@ -120,6 +121,29 @@ fn instance_key() -> io::Result<String> {
     Ok(format!("JMux.Desktop.{digest:x}"))
 }
 
+pub fn apply_firewall(args: &[String]) -> io::Result<i32> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::os::windows::process::CommandExt;
+    let [data] = args else { return Ok(2) };
+    let system = console_host()?;
+    let directory = system.parent().unwrap();
+    let script: Vec<u8> = include_str!("../windows/firewall-apply.ps1")
+        .trim_start_matches('\u{feff}')
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let status =
+        std::process::Command::new(directory.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .current_dir(directory)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+            .arg(STANDARD.encode(script))
+            .env("JMUX_FW_INPUT", data)
+            .env("JMUX_FW_PROGRAM", std::env::current_exe()?)
+            .status()?;
+    Ok(status.code().unwrap_or(2))
+}
+
 pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
     let class = instance_key()?;
     let name = wide(&format!("Local\\{class}"));
@@ -141,6 +165,12 @@ pub fn claim(tray: bool, args: &[String]) -> io::Result<Option<Instance>> {
             let window = FindWindowW(wide(&class).as_ptr(), std::ptr::null());
             if !window.is_null() {
                 if tray && !args.iter().any(|arg| arg == "--autostart") {
+                    // 让收到用户启动操作的新进程把前台权限交给已运行的托盘实例。
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(window, &mut pid);
+                    if pid != 0 {
+                        AllowSetForegroundWindow(pid);
+                    }
                     PostMessageW(window, ACTIVATE, 0, 0);
                 }
                 return Ok(None);

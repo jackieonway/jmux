@@ -8,6 +8,19 @@ export type Reference = {
   directory?: boolean;
 };
 
+// 用户可能在下一帧前继续输入，不能再用旧选项的位置覆盖当前光标。
+export function restoreCursor(
+  input: HTMLTextAreaElement | null,
+  next: { text: string; cursor: number },
+  focus = false,
+) {
+  requestAnimationFrame(() => {
+    if (!input?.isConnected || input.value !== next.text || input.selectionStart !== input.selectionEnd) return;
+    if (focus) input.focus({ preventScroll: true });
+    input.setSelectionRange(next.cursor, next.cursor);
+  });
+}
+
 export function rebaseReferences(
   before: string,
   after: string,
@@ -126,12 +139,12 @@ export function ReferenceTags({
   ) : null;
 }
 
-// 新建和目标沿用 Unix 的完整路径编辑；盘符路径使用与两类会话相同的短名草稿。
-export function useDraftReferences(text:string) {
+// 远程和盘符路径用短名草稿，发送时展开，并在切换目录时移除。
+export function useDraftReferences(text:string, remote = false) {
   const [refs, setRefs] = useState<Reference[]>([]);
   function edit(next:string) { setRefs(rebaseReferences(text,next,refs)); }
   function select(start:number,end:number,value:string,directory=false) {
-    if (value.startsWith("@") && windowsPath(value.slice(1))) {
+    if (value.startsWith("@") && (remote || windowsPath(value.slice(1)))) {
       const next=insertReference(text,start,end,value,refs,directory);
       setRefs(next.refs);
       return next;

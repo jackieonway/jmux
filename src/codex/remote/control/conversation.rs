@@ -352,14 +352,11 @@ async fn fresh(
     if id == rt.thread || thread["cwd"] != cwd {
         return Err(stale());
     }
-    *scope.unindexed.lock().unwrap() = Some((
-        thread["createdAt"].as_i64().ok_or_else(stale)?,
-        thread["modelProvider"].as_str().ok_or_else(stale)?.into(),
-    ));
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
     let key = thread_key(&project.id, id, cwd, project.account, false);
     let owner = permit.session.user.id;
     let next = client.attach(id, owner, scope);
+    Scope::remember_created(&next, thread).await?;
     let _ = next.subscribed.set(());
     state
         .codex

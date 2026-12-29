@@ -26,7 +26,7 @@ pub(super) fn skills(page: &Value, cwd: &str) -> Result<Vec<Value>, AppError> {
         })
         .collect())
 }
-fn resolve(ids: &[Value], entries: &[Value]) -> Result<Vec<Value>, AppError> {
+pub(super) fn resolve(ids: &[Value], entries: &[Value]) -> Result<Vec<Value>, AppError> {
     if ids.len() > 8 {
         return Err(invalid());
     }

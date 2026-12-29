@@ -343,23 +343,7 @@ impl Registry {
                 Some(permit.clone()),
             )
             .await;
-        let mut body = json!({"text":prompt,"expectedTurnId":null,"lastStoredTurnId":null});
-        if !skill_ids.is_empty() {
-            body["skillIds"] = json!(skill_ids);
-        }
-        let (verb, args) = prompt
-            .split_once(char::is_whitespace)
-            .unwrap_or((prompt, ""));
-        let initial = match verb {
-            "" if skill_ids.is_empty() => Ok(Value::Null),
-            "/review" | "/goal" if skill_ids.is_empty() => {
-                body["command"] = json!(&verb[1..]);
-                body["instructions"] = json!(args.trim());
-                body["objective"] = json!(args.trim());
-                rt.command(&body, permit).await
-            }
-            _ => rt.send_message(&body, permit).await,
-        };
+        let initial = rt.initial_prompt(prompt, skill_ids, permit).await;
         if initial.is_err() {
             rt.release(&view);
             return Err(AppError::new(
@@ -385,6 +369,30 @@ impl Registry {
     }
 }
 impl Runtime {
+    pub(super) async fn initial_prompt(
+        &self,
+        prompt: &str,
+        skill_ids: &[Value],
+        permit: actions::Permit,
+    ) -> Result<Value, AppError> {
+        let mut body = json!({"text":prompt,"expectedTurnId":null,"lastStoredTurnId":null});
+        if !skill_ids.is_empty() {
+            body["skillIds"] = json!(skill_ids);
+        }
+        let (verb, args) = prompt
+            .split_once(char::is_whitespace)
+            .unwrap_or((prompt, ""));
+        match verb {
+            "" if skill_ids.is_empty() => Ok(Value::Null),
+            "/review" | "/goal" if skill_ids.is_empty() => {
+                body["command"] = json!(&verb[1..]);
+                body["instructions"] = json!(args.trim());
+                body["objective"] = json!(args.trim());
+                self.command(&body, permit).await
+            }
+            _ => self.send_message(&body, permit).await,
+        }
+    }
     pub fn watch_completion(
         &self,
         state: &Arc<crate::state::AppState>,

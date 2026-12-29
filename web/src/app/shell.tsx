@@ -10,7 +10,7 @@ import { Projects } from "../screens/Projects";
 import { Terminals } from "../screens/Terminals";
 import { TerminalChoices } from "../features/TerminalChoices";
 import { hasTerminal, type Server } from "../transport/read";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon, Panel } from "../design/kit";
 import { appearance, type Theme } from "../design/theme";
 import { tabs, isTab, useNavigation } from "./navigation";
@@ -59,6 +59,15 @@ export function Shell({ server }: { server: Server }) {
     if (!supported(route.name)) go("list",true);
   }, [taskRead,mirrorRead,server.capabilities.remoteCodex,route.name]);
   const primary = isTab(route.name);
+  // 手机主标签采用文档滚动。分别记住位置，详情页继续使用独立的消息滚动区。
+  const positions = useRef(new Map<string, number>());
+  useLayoutEffect(() => {
+    if (!primary || !matchMedia("(pointer: coarse)").matches) return;
+    window.scrollTo(0, positions.current.get(route.name) ?? 0);
+    const remember = () => positions.current.set(route.name, window.scrollY);
+    window.addEventListener("scroll", remember);
+    return () => window.removeEventListener("scroll", remember);
+  }, [route.name, primary]);
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (isTab(route.name)) setVisited((prev) => new Set(prev).add(route.name));
@@ -69,7 +78,7 @@ export function Shell({ server }: { server: Server }) {
   if (!supported(route.name)) return null;
   return (
     <DownloadEnabled.Provider value={!!server.capabilities.download}>
-    <div className="frame" data-route={route.name} data-target={route.id}>
+    <div className="frame" data-tabs={primary || undefined} data-route={route.name} data-target={route.id}>
       {tabs.map(
         (tab) =>
           supported(tab) && (visited.has(tab) || route.name === tab) && (

@@ -135,7 +135,34 @@ type Summary = { archived?: boolean; projects: (Parameters<typeof threads>[0] & 
 
 export function useRemoteProjects(enabled: boolean, polling = true, archived = false) {
   const [version, reload] = useState(0);
-  const directory = useRemote(enabled ? base : undefined, version, workspaces);
+  const [visible, setVisible] = useState(!document.hidden);
+  const directory = useRemote(enabled && visible ? base : undefined, version, workspaces);
+  // 锁屏时浏览器可能冻结请求和超时计时器。恢复时从授权目录开始，废弃旧队列。
+  useEffect(() => {
+    if (!enabled) return;
+    setVisible(!document.hidden);
+    function resume() {
+      setVisible(!document.hidden);
+      if (!document.hidden) reload(n => n + 1);
+    }
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) resume();
+    }
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", restore);
+    window.addEventListener("online", resume);
+    return () => {
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", restore);
+      window.removeEventListener("online", resume);
+    };
+  }, [enabled]);
+  // 解锁初期网络和桌面目录可能尚未就绪。空目录也要能发现后来连接的主机。
+  useEffect(() => {
+    if (!polling || !directory || directory.data?.length) return;
+    const timer = window.setTimeout(() => reload(n => n + 1), directory.failed ? 4000 : 12000);
+    return () => clearTimeout(timer);
+  }, [directory, polling]);
   // 按标签隔离结果。切换当次渲染就丢弃旧行，不能等待 effect 清空。
   const [snapshot, save] = useState({archived, pages: new Map<string, Page>()});
   const pages = snapshot.archived === archived ? snapshot.pages : new Map<string, Page>();
@@ -219,6 +246,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
             if (!next) throw Error();
             for (const row of next.threads) if (!rows.has(row.id)) rows.set(row.id, row);
             page = next;
+            if (page.hasMore) publish({data:{...page, threads:[...rows.values()]}});
           }
           const all = [...rows.values()];
           history.set(p.id, {head, older:all.slice(data.threads.length)});
@@ -247,10 +275,8 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     }
     poll();
     const timer = archived ? undefined : window.setInterval(poll, 12000);
-    document.addEventListener("visibilitychange", poll);
     return () => {
       clearInterval(timer);
-      document.removeEventListener("visibilitychange", poll);
       for (const controller of active.values()) controller.abort();
     };
   }, [enabled, polling, directory?.data, archived]);
@@ -273,6 +299,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     failed: directory?.failed,
     loading: enabled && (!directory || projects.some(p=>p.available && !pages.get(p.id)?.data && !pages.get(p.id)?.failed)),
     refresh: () => {
+      setVisible(!document.hidden);
       setPages(() => new Map());
       reload(n => n + 1);
     },

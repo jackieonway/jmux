@@ -380,6 +380,7 @@ mod tests {
                 .method(if body.is_null() {
                     "GET"
                 } else if url.ends_with("/goal")
+                    || url.ends_with("/initial/skills")
                     || url.ends_with("/files")
                     || url.ends_with("/attachments")
                 {
@@ -543,6 +544,12 @@ mod tests {
         .await;
         assert_eq!(skills["skills"][0]["name"], "demo");
         assert_eq!(skills["skills"][1]["name"], "global");
+        let initial = "/api/providers/initial/skills";
+        let mut request =
+            json!({"cli":"claude","expectedRoot":root,"directoryId":dir["directoryId"]});
+        assert_eq!(api(initial.into(), request.clone(), 200).await, skills);
+        request["directoryId"] = json!("stale");
+        api(initial.into(), request, 409).await;
         let mut controller = state.terminals.connect(user.id, &a).unwrap();
         assert!(state.terminals.connect(user.id, &a).is_err());
         let mut screen = Vec::new();

@@ -1,4 +1,4 @@
-import { ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
+import { restoreCursor, ReferenceTags, expandReferences, insertReference, rebaseReferences, type Reference } from "../features/references";
 import { ClaudeQuestion, readClaudeQuestion, answerQuestion, type QuestionScreen } from "../features/ClaudeQuestion";
 import { Suggestions } from "../features/Suggestions";
 import { KeyboardAssist } from "../features/KeyboardAssist";
@@ -539,7 +539,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
           const next = insertReference(draft,start,end,item.value,refs,!!item.directory);
           setDraft(next.text); setRefs(next.refs); setCursor(next.cursor);
           editor.current?.focus({preventScroll:true});
-          requestAnimationFrame(() => editor.current?.setSelectionRange(next.cursor,next.cursor));
+          restoreCursor(editor.current,next);
         } else {
           const text = draft.slice(0,start)+item.value+draft.slice(end);
           setRefs(rebaseReferences(draft,text,refs)); setDraft(text); setCursor(start+item.value.length);
@@ -548,7 +548,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
       <div id="task-palette" />
       {modelOpen && !locked && <ModelPicker t={t} options={modelOptions} model={staged.model} effort={staged.effort} running={running} select={part=>void switchModel(part)} close={menu.back}/>}
       <div className="composer">
-        <ReferenceTags refs={refs} text={draft} disabled={locked} label={t("移除引用","Remove reference")} remove={next=>{setDraft(next.text);setRefs(next.refs);setCursor(next.cursor);requestAnimationFrame(()=>editor.current?.setSelectionRange(next.cursor,next.cursor));}} />
+        <ReferenceTags refs={refs} text={draft} disabled={locked} label={t("移除引用","Remove reference")} remove={next=>{setDraft(next.text);setRefs(next.refs);setCursor(next.cursor);restoreCursor(editor.current,next);}} />
         <textarea inputMode="text" aria-label={t("消息", "Message")} placeholder={t("发消息给 Claude…", "Message Claude…")} value={draft} readOnly={locked} style={{height:expanded ? "min(180px, 35vh)" : "44px"}} onCompositionStart={() => {composing.current = true;}} onCompositionEnd={() => {composing.current = false;}} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current && !matchMedia("(pointer:coarse)").matches) {e.preventDefault(); void send();} }} ref={editor} onSelect={e => setCursor(e.currentTarget.selectionStart)} onChange={e => {setCursor(e.target.selectionStart);setRefs(rebaseReferences(draft,e.target.value,refs));setDraft(e.target.value);}} maxLength={12000} />
         <div className="dedicated-toolbar">
           <div className="toolrow">
@@ -556,7 +556,7 @@ export function DedicatedSession({ id, server, t, menu, drafts, back, terminal: 
             {detail && <Tools view={view} server={server} menu={{...menu,open:key=>{setGoalSeed("");menu.open(key);}}} t={t} extra={{files,skills}} change={change} disabled={locked || !server.capabilities.terminalWrite} insert={(value,directory)=>{
               const next=insertReference(draft,cursor,editor.current?.selectionEnd??cursor,value,refs,directory);
               setDraft(next.text);setRefs(next.refs);setCursor(next.cursor);menu.back();
-              requestAnimationFrame(()=>{editor.current?.focus();editor.current?.setSelectionRange(next.cursor,next.cursor);});
+              restoreCursor(editor.current,next,true);
             }}/>}
             <button type="button" onPointerDown={e => { if (e.pointerType === "touch") e.preventDefault(); }} aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起", "Collapse") : t("展开", "Expand")}</button>
           </div>

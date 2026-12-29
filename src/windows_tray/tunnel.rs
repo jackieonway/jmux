@@ -179,6 +179,29 @@ fn store_secret(name: &str, secret: Option<&[u8]>) -> io::Result<()> {
     Ok(())
 }
 
+// 即使 frpc.exe 已移走，也能按原配置定位本实例的凭据。
+pub(crate) fn remove_tunnel_secret() -> io::Result<()> {
+    let pairs = config::read_env_file(&config::env_file_path())?;
+    let [Some(exe), Some(host), Some(port), Some(subdomain)] = KEYS.map(|key| {
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    }) else {
+        return Ok(());
+    };
+    let config = Config {
+        exe: exe.into(),
+        host: host.clone(),
+        port: port.parse().map_err(|_| io::ErrorKind::InvalidData)?,
+        subdomain: subdomain.clone(),
+    };
+    match store_secret(&config.target()?, None) {
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) => Ok(()),
+        result => result,
+    }
+}
+
 pub(super) fn open(hwnd: HWND) {
     page(hwnd, 534);
     label(hwnd, TITLE, "网络接入", [22, 14, 420, 30]);

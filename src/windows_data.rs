@@ -234,6 +234,37 @@ pub fn verify_env() -> io::Result<()> {
     Ok(())
 }
 
+/// 只清理卸载向导显示并确认的默认目录，不跟随服务实例的自定义路径。
+pub fn purge_default(confirmed: &str) -> io::Result<()> {
+    for key in ["JMUX_DATA_DIR", "JMUX_ENV_FILE", "DATABASE_PATH"] {
+        std::env::remove_var(key);
+    }
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(denied)?;
+    let parent = Path::new(&local).join("JMux");
+    let root = parent.join("data");
+    if !root.is_absolute() || root != Path::new(confirmed) {
+        return Err(denied());
+    }
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    if fs::symlink_metadata(&parent)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(denied());
+    }
+    prepare(false)?;
+    if root.join("claude-quota-owner.json").try_exists()? {
+        if let Err(e) = crate::windows_quota::change(false) {
+            if e.code.as_deref() != Some("CLAUDE_STATUSLINE_CHANGED") {
+                return Err(io::Error::other(e.message));
+            }
+        }
+    }
+    crate::windows_tray::remove_tunnel_secret()?;
+    fs::remove_dir_all(&root)?;
+    let _ = fs::remove_dir(parent);
+    Ok(())
+}
+
 pub fn prepare(create: bool) -> io::Result<()> {
     let user = User::current()?;
     let root = config::data_dir();

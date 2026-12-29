@@ -220,6 +220,7 @@ dialog::backdrop {
   padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
 }
 .frame {
+  height: var(--visible-height, 100vh);
   height: min(100dvh, var(--visible-height, 100dvh));
   padding-top: env(safe-area-inset-top);
   position: fixed;
@@ -1612,3 +1613,26 @@ dialog.image-viewer > section { height:100%; display:flex; flex-direction:column
 .zip-transfer a { display:inline-flex; align-items:center; min-height:44px; color:var(--accent); font-weight:600; }
 
 .model-picker .model-search { display:block; width:calc(100% - 20px); margin:8px 10px 0; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--ink); font-size:16px; }
+
+/* 触屏主标签交给浏览器原生页面滚动，避开固定外框中的嵌套滚动。
+   远程会话仍需要固定输入区和独立时间线。 */
+@media (pointer: coarse) {
+  .frame[data-tabs]:not(:has(.remote-detail)) {
+    position: static;
+    display: block;
+    height: auto;
+    overflow: visible;
+    padding-bottom: calc(69px + env(safe-area-inset-bottom));
+  }
+  .frame[data-tabs]:not(:has(.remote-detail)) > .screen {
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+  .frame[data-tabs] > nav {
+    position: fixed;
+    inset-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+    bottom: 0;
+    z-index: 5;
+  }
+  .frame[data-tabs] > .screen > .top { top: env(safe-area-inset-top); }
+}

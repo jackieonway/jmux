@@ -4,6 +4,7 @@
 #define Running "Local\JMux.Windows.x64.Running"
 
 [Setup]
+SetupArchitecture=x64
 AppId=JMux.Windows.x64
 AppName=JMux
 AppVersion={#AppVersion}
@@ -39,12 +40,20 @@ DialogFontName=Microsoft YaHei UI
 DialogFontSize=10
 
 [Messages]
-SetupWindowTitle=JMux 安装向导
+SetupWindowTitle=安装 JMux
+UninstallAppFullTitle=卸载 JMux
+ConfirmUninstall=要卸载 JMux 吗？%n%n接下来可以选择是否保留本机数据。
+WizardUninstalling=正在卸载 JMux
+UninstallStatusLabel=正在移除应用和快捷方式，请稍候。
+StatusUninstalling=正在清理安装文件…
+UninstalledAll=JMux 已卸载。
+UninstalledMost=JMux 已卸载。部分文件仍被占用，请退出相关程序后检查原安装目录。
 WizardSelectDir=安装 JMux
 SelectDirDesc=Windows x64    ·    {#AppVersion}    ·    仅当前用户
 SelectDirLabel3=安装位置
 SelectDirBrowseLabel=选择一个当前用户可写的本地文件夹。
-ButtonInstall=开始安装(&I)
+ButtonInstall=开始安装
+ButtonFinish=完成
 WizardInstalling=正在安装 JMux
 InstallingLabel=正在复制程序并创建开始菜单快捷方式。
 FinishedHeadingLabel=JMux 已安装
@@ -52,6 +61,10 @@ SetupAppRunningError=JMux 正在运行。请从系统托盘退出 JMux，再点�
 
 [Files]
 Source: "..\target\release\jmux.exe"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef UninstallEntry
+Source: "..\web\public\icon-192.png"; DestDir: "{app}"; DestName: "jmux-icon.png"; Flags: ignoreversion
+Source: "..\target\release\uninstall.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "firewall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -66,12 +79,13 @@ Name: "{userprograms}\JMux"; Filename: "{app}\jmux.exe"; Parameters: "tray"; Wor
 
 [Code]
 const
+  GuidedArgs = ' /SILENT /NORESTART /JMUXUI=1';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\JMux.Windows.x64_is1';
 
 var
   SavedExe: String;
-  FirewallCheck: TNewCheckBox;
+  FirewallCheck, LaunchCheck, ShortcutCheck: TNewCheckBox;
   FirewallResult: String;
 
 procedure InitializeWizard;
@@ -130,18 +144,40 @@ begin
     AdjustLabelHeight(FirewallHint);
     DiskSpaceLabel.Font.Color := $725D4B;
     FinishedHeadingLabel.Font.Color := $341C10;
+    LaunchCheck := TNewCheckBox.Create(WizardForm);
+    LaunchCheck.Parent := FinishedPage;
+    LaunchCheck.Caption := '启动 JMux';
+    LaunchCheck.Checked := True;
+    ShortcutCheck := TNewCheckBox.Create(WizardForm);
+    ShortcutCheck.Parent := FinishedPage;
+    ShortcutCheck.Caption := '创建桌面快捷方式';
+    ShortcutCheck.Checked := True;
   end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpSelectDir then
-    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
+  begin
+    with WizardForm do
+    begin
+      NextButton.Caption := SetupMessage(msgButtonInstall);
+      CancelButton.SetBounds(ClientWidth - ScaleX(72), CancelButton.Top, ScaleX(60), ScaleY(22));
+      NextButton.SetBounds(CancelButton.Left - ScaleX(76), CancelButton.Top, ScaleX(70), ScaleY(22));
+    end;
+  end
   else if (CurPageID = wpFinished) and not WizardSilent then
   begin
-    WizardForm.FinishedLabel.Caption := '从 Windows 开始菜单打开 JMux。' + #13#10#13#10 +
-      FirewallResult;
-    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    with WizardForm do
+    begin
+      NextButton.SetBounds(ClientWidth - ScaleX(72), NextButton.Top, ScaleX(60), ScaleY(22));
+      FinishedLabel.Caption := FirewallResult;
+      AdjustLabelHeight(FinishedLabel);
+      LaunchCheck.SetBounds(FinishedLabel.Left, FinishedLabel.Top + FinishedLabel.Height +
+        ScaleY(20), FinishedLabel.Width, ScaleY(26));
+      ShortcutCheck.SetBounds(FinishedLabel.Left, LaunchCheck.Top + LaunchCheck.Height +
+        ScaleY(4), FinishedLabel.Width, ScaleY(26));
+    end;
   end;
 end;
 
@@ -277,6 +313,56 @@ end;
 
 #endif
 
+function DesktopLink: String;
+begin
+  Result := ExpandConstant('{userdesktop}\JMux.lnk');
+end;
+
+// 使用安装器创建的开始菜单入口，保留图标、工作目录和无控制台启动参数。
+procedure FinishSetup;
+var
+  Link: String;
+  Code: Integer;
+begin
+  Link := ExpandConstant('{userprograms}\JMux.lnk');
+  if ShortcutCheck.Checked and not FileExists(DesktopLink) then
+    if not CopyFile(Link, DesktopLink, True) then
+      MsgBox('未能创建桌面快捷方式。仍可从开始菜单打开 JMux。', mbError, MB_OK);
+  if not LaunchCheck.Checked then
+    Exit;
+#ifdef HeadlessTray
+  if not ExecAsOriginalUser(ExpandConstant('{sys}\conhost.exe'), '--headless "' + AppFile + '" tray',
+#elif defined(PreviousConsole)
+  if not ExecAsOriginalUser(AppFile, 'start --interactive',
+#else
+  if not ExecAsOriginalUser(AppFile, 'tray',
+#endif
+    ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then
+    MsgBox(Format('无法启动 JMux（%d）。请从开始菜单重试。', [Code]), mbError, MB_OK);
+end;
+
+procedure RemoveDesktopLink;
+var
+  Shell, Link, Menu: Variant;
+  MenuPath: String;
+begin
+  MenuPath := ExpandConstant('{userprograms}\JMux.lnk');
+  if not FileExists(DesktopLink) or not FileExists(MenuPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(DesktopLink);
+    Menu := Shell.CreateShortcut(MenuPath);
+    if (CompareText(Link.TargetPath, Menu.TargetPath) = 0) and
+       (CompareText(Link.Arguments, Menu.Arguments) = 0) and
+       (CompareText(Link.WorkingDirectory, ExpandConstant('{app}')) = 0) then
+      if not DeleteFile(DesktopLink) then
+        Log('Could not remove JMux desktop shortcut');
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
@@ -284,6 +370,8 @@ var
   Current: String;
 #endif
 begin
+  if (CurStep = ssDone) and not WizardSilent then
+    FinishSetup;
   if CurStep = ssInstall then
   begin
     CleanOldImages;
@@ -294,6 +382,14 @@ begin
   if not FileExists(AppFile) then
     Exit;
   SavedExe := '';
+#ifdef UninstallEntry
+  if not RegWriteStringValue(HKCU, UninstallKey, 'UninstallString',
+      '"' + ExpandConstant('{uninstallexe}') + '"' + GuidedArgs) then
+    RaiseException('无法登记卸载向导，请核对当前用户注册表权限。');
+  if not RegWriteStringValue(HKCU, 'Software\JMux', 'UninstallEntryHash',
+      GetSHA256OfFile(ExpandConstant('{app}\uninstall.exe'))) then
+    RaiseException('无法登记卸载入口，请核对当前用户注册表权限。');
+#endif
   CleanOldImages;
   RemoveLegacyShortcut;
 #ifdef HeadlessTray
@@ -322,31 +418,81 @@ begin
   end;
 end;
 
+#ifdef UninstallEntry
+#include "uninstall-ui.iss"
+
+procedure AskRemoveData;
+var
+  DataDir: String;
+  Code: Integer;
+begin
+  if Moving or (UninstallSilent and not Guided) then
+    Exit;
+  DataDir := ExpandConstant('{localappdata}\JMux\data');
+  if not Guided then
+    DeleteData := SuppressibleMsgBox('是否删除当前用户的所有 JMux 数据？' + #13#10 + DataDir + #13#10#13#10 +
+      '选择“是”将永久删除配置、设备配对、数据库、备份、缓存、诊断记录和本实例的托管 FRP 凭据。此操作无法恢复。' + #13#10 +
+      '选择“否”可在重装后继续使用。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  if not DeleteData then
+    Exit;
+  while DirExists(DataDir) do
+  begin
+    if not CheckForMutexes('{#Running}') and
+       Exec(AppFile, '--purge-default-data --yes "' + DataDir + '"', ExpandConstant('{app}'),
+         SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and not DirExists(DataDir) then
+      Exit;
+    if MsgBox('未能清空 JMux 数据。请退出 JMux，检查文件占用和目录权限后重试。取消卸载不会恢复已经删除的文件。',
+      mbError, MB_RETRYCANCEL) <> IDRETRY then
+      Abort;
+  end;
+end;
+#endif
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Code: Integer;
+  Code, Attempt: Integer;
   Current: String;
+  Quiet: Boolean;
 begin
+  Quiet := UninstallSilent;
+#ifdef UninstallEntry
+  Quiet := Quiet and not Guided;
+  if (CurUninstallStep = usDone) and Guided and not Moving then
+    UninstallDialog(True);
+#endif
   if CurUninstallStep <> usUninstall then
     Exit;
-  while Busy(AppFile) or not CleanOldImages do
-    if SuppressibleMsgBox('旧版转发程序仍在运行。请退出 JMux 和使用共享连接的 Codex 桌面窗口后重试，或取消卸载。',
+  // 安装刚结束时文件可能短暂被占用，先等句柄释放再提示用户。
+  for Attempt := 1 to 8 do
+  begin
+    if not Busy(AppFile) then
+      Break;
+    Sleep(200);
+  end;
+  while CheckForMutexes('{#Running}') or Busy(AppFile) or not CleanOldImages do
+    if SuppressibleMsgBox('JMux 文件仍被占用。请退出 JMux 和使用共享连接的 Codex 桌面窗口后重试。',
       mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
       Abort;
   repeat
-    Code := RunFirewall('Remove', UninstallSilent);
+    Code := RunFirewall('Remove', Quiet);
     if Code <> 0 then
     begin
-      if UninstallSilent then
+      if Quiet then
         Abort;
       if SuppressibleMsgBox(Format('未能清理 JMux 防火墙规则（%d）。请重试或取消卸载。', [Code]),
         mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
         Abort;
     end;
   until Code = 0;
+#ifdef UninstallEntry
+  AskRemoveData;
+  RegDeleteValue(HKCU, 'Software\JMux', 'UninstallEntryHash');
+#endif
+  RemoveDesktopLink;
   if RegQueryStringValue(HKCU, 'Software\JMux', 'FirewallScope', Current) and
      (CompareText(Current, FirewallScope) = 0) then
     RegDeleteValue(HKCU, 'Software\JMux', 'FirewallScope');
+  RegDeleteKeyIfEmpty(HKCU, 'Software\JMux');
   if RegQueryStringValue(HKCU, RunKey, 'JMux', Current) then
     if (CompareText(Current, LegacyStartup) = 0)
 #ifdef HeadlessTray
@@ -358,7 +504,7 @@ end;
 // 原路径的卸载记录、登录启动项和防火墙规则由原版卸载向导清理，必须由用户确认。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Previous, Uninstaller: String;
+  Previous, Uninstaller, Args: String;
   Code: Integer;
 begin
   Result := '';
@@ -368,17 +514,35 @@ begin
     Exit;
   end;
   Previous := RemoveBackslashUnlessRoot(WizardForm.PrevAppDir);
+#ifdef UninstallEntry
+  Uninstaller := AddBackslash(WizardDirValue) + 'uninstall.exe';
+  if FileExists(Uninstaller) and
+     ((CompareText(Previous, RemoveBackslashUnlessRoot(WizardDirValue)) <> 0) or
+      not RegQueryStringValue(HKCU, 'Software\JMux', 'UninstallEntryHash', Result) or
+      (CompareText(Result, GetSHA256OfFile(Uninstaller)) <> 0)) then
+  begin
+    Result := '该目录已有其他卸载程序。请选择单独的 JMux 安装目录。';
+    Exit;
+  end;
+  Result := '';
+#endif
   if (Previous = '') or (CompareText(Previous, RemoveBackslashUnlessRoot(WizardDirValue)) = 0)
       or not RegKeyExists(HKCU, UninstallKey) then
     Exit;
   Result := '更换安装位置前，请先卸载旧版 JMux。也可返回并选择原目录升级。';
   if WizardSilent or not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller) then
     Exit;
+  Args := '/JMUXKEEPDATA=1';
+  if Copy(Uninstaller, Length(Uninstaller) - Length(GuidedArgs) + 1, Length(GuidedArgs)) = GuidedArgs then
+  begin
+    Delete(Uninstaller, Length(Uninstaller) - Length(GuidedArgs) + 1, Length(GuidedArgs));
+    Args := Args + GuidedArgs;
+  end;
   Uninstaller := RemoveQuotes(Uninstaller);
   if (CompareText(ExtractFileDir(Uninstaller), Previous) <> 0) or
      not WildcardMatch(Lowercase(ExtractFileName(Uninstaller)), 'unins???.exe') then
     Exit;
-  if ExecAsOriginalUser(Uninstaller, '', Previous, SW_SHOW, ewWaitUntilTerminated, Code)
+  if ExecAsOriginalUser(Uninstaller, Args, Previous, SW_SHOW, ewWaitUntilTerminated, Code)
      and (Code = 0) and not RegKeyExists(HKCU, UninstallKey) then
     Result := '';
 end;

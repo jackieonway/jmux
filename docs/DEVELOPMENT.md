@@ -115,7 +115,7 @@ Windows 上的新建 Codex 任务支持远程来源。先选桌面保存的 SSH 
 [{"workspaceId":"Linux 主机的项目标识","path":"/"},{"workspaceId":"Windows 主机的项目标识","path":"D:\\"}]
 ```
 
-把数组作为 `JMUX_CODEX_REMOTE_ROOTS` 的单行值。重新运行列表命令，将新增根的独立标识加入浏览和控制两个授权列表。只配置额外根不会自动放开权限。新建需要当前设备、任务写入授权、所选目录及首条消息。远程操作通过既有 App Server 完成，未配置的文件、技能和本机终端功能不会发往远端。子目录与项目标识的关联保存在原有 app_config，移除授权后不再查询。回退旧版本无需迁移数据库。详见[工作区验证记录](validation/windows-remote-workspaces.md)。
+把数组作为 `JMUX_CODEX_REMOTE_ROOTS` 的单行值。重新运行列表命令，将新增根的独立标识加入浏览和控制两个授权列表。只配置额外根不会自动放开权限。新建需要当前设备、任务写入授权及所选目录。初始提示可留空，空白任务不会启动模型。技能和文件建议由所选主机的 App Server 提供。切换主机或目录时清除绑定的技能和文件引用。子目录与项目标识的关联保存在原有 app_config，移除授权后不再查询。回退旧版本无需迁移数据库。详见[工作区验证记录](validation/windows-remote-workspaces.md)。
 
 ### Windows 托盘验证
 
@@ -144,11 +144,13 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate N -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-N-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 N 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
+先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate P -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-P-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 P 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
 
-安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
+O 版起使用原生 x64 安装向导，避免 32 位进程访问系统目录时重定向到缺少 conhost.exe 的目录。安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
 
-本次安装包需分别在 Windows 10 和 11 的隔离环境验证。检查自选目录、原地升级、换目录时确认或取消旧版卸载，跳过、同意、拒绝及取消防火墙授权均可保留程序。静默安装不弹窗，升级清理旧版防火墙快捷方式。按[同机与跨机配置](DEPLOYMENT.md#windows-防火墙与-frp)验证回环访问、受信代理访问、其他来源被拒和改回同机后撤销局域网规则。卸载前后核对规则的程序路径、地址、端口和归属，同时保留其他应用的规则。
+P 版使用 Windows 自带的 .NET Framework 4.x 编译器构建卸载入口。安装目录中的 `uninstall.exe` 会核对当前用户的安装记录和同目录的 Inno 卸载文件，再打开与 Windows「已安装的应用」相同的向导。普通静默卸载保留数据。交互向导使用 `/SILENT /NORESTART /JMUXUI=1` 替代 Inno 的通用确认和完成弹窗。换目录升级额外传入 `/JMUXKEEPDATA=1`，禁止删除数据。
+
+本次安装包需分别在 Windows 10 和 11 的隔离环境验证。验证两个卸载入口、取消卸载、默认保留、主动清空、静默保留和换目录升级，检查外部自定义路径和目录链接的目标未被删除。检查自选目录、原地升级、换目录时确认或取消旧版卸载，跳过、同意、拒绝及取消防火墙授权均可保留程序。静默安装不弹窗，升级清理旧版防火墙快捷方式。按[同机与跨机配置](DEPLOYMENT.md#windows-防火墙与-frp)验证回环访问、受信代理访问、其他来源被拒和改回同机后撤销局域网规则。卸载前后核对规则的程序路径、地址、端口和归属，同时保留其他应用的规则。
 
 ## 2. 仓库结构
 

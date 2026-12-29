@@ -25,6 +25,23 @@ await run(async ({browser,base,state}) => {
   const host = page.getByLabel("远程主机");
   const use = button("使用此目录");
   const create = button("创建 Codex 任务");
+  const suggestions = async id => {
+    assert.equal(await prompt.getAttribute("placeholder"), "$ 技能 · / 命令 · @ 文件");
+    await prompt.fill("/");
+    await page.getByRole("option",{name:"/review"}).waitFor();
+    await page.getByRole("option",{name:"/goal"}).click();
+    assert(await create.isDisabled());
+    await prompt.fill("/goal 检查文档");
+    assert(await create.isEnabled());
+    await prompt.fill("$");
+    await page.getByRole("option",{name:id+"-skill"}).click();
+    assert.equal(await prompt.inputValue(),"$"+id+"-skill ");
+    await prompt.press("End");
+    await page.keyboard.insertText("@示例");
+    await page.getByRole("option",{name:"src/示例.ts"}).click();
+    await page.locator(".reference-tags").waitFor();
+    assert.equal(await prompt.inputValue(),"$"+id+"-skill @示例.ts ");
+  };
   const capture = async name => {
     const panel = page.locator(".directory-dialog");
     assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
@@ -83,24 +100,26 @@ await run(async ({browser,base,state}) => {
   assert.equal(await model.inputValue(),"");
   assert.equal(await page.getByLabel("权限").inputValue(),"restricted");
   assert.equal(await model.locator('option[value="local"]').count(),0);
-  assert(await create.isDisabled());
-  await prompt.fill("Linux 草稿");
+  assert(await create.isEnabled());
+  await create.click();
+  await page.getByText(/会创建空白 Codex 任务/).waitFor();
+  await page.getByRole("dialog").getByText("返回",{exact:true}).click();
+  await suggestions("linux");
   await picker.click();
   await host.selectOption("Windows");
   await button("F:\\").click();
   await use.click();
   assert.equal(await picker.innerText(),"Windows · F:\\");
   assert.equal(await prompt.inputValue(),"");
-  assert(await create.isDisabled());
-  await prompt.fill("/goal 禁止本机能力");
-  assert(await create.isDisabled());
-  await prompt.fill("远程任务");
+  assert(await create.isEnabled());
+  assert.equal(await page.locator(".reference-tags").count(),0);
+  await suggestions("disk");
   await model.selectOption("remote-disk");
   await page.getByLabel("思考强度").selectOption("high");
   await confirm();
   await page.getByText(/远程创建被拒绝/).waitFor();
   assert.equal(posts.length,1);
-  assert.equal(await prompt.inputValue(),"远程任务");
+  assert.equal(await prompt.inputValue(),"$disk-skill @示例.ts ");
   assert(await create.isDisabled());
   await picker.click();
   await host.selectOption("Windows");
@@ -114,7 +133,8 @@ await run(async ({browser,base,state}) => {
     assert(body.operationId);
     assert.deepEqual(body,{
       operationId:body.operationId, cwd:"F:\\", directoryId:"disk-id", name:"codex",
-      permission:"restricted", fullAccess:false, prompt:"远程任务", model:"remote-disk", effort:"high",
+      permission:"restricted", fullAccess:false, prompt:"$disk-skill @F:\\src\\示例.ts ",
+      skillIds:["disk-id-skill"], model:"remote-disk", effort:"high",
     });
   }
 
@@ -131,6 +151,7 @@ await run(async ({browser,base,state}) => {
   assert(await create.isEnabled());
   assert(!state.requests.slice(since).some(url => url.startsWith("/api/providers/fs/") || url === "/api/providers/models"));
   assert(!state.writes.includes("/api/providers/dedicated"));
+  assert(!state.writes.some(url=>url.startsWith("/api/providers/initial/")));
   assert.deepEqual(state.writes.filter(url => url.endsWith("/start")),[api+"/disk/start",api+"/disk/start"]);
   // 从已知项目跨盘，或从没有任何已知项目的主机进入主目录和文件系统根。
   await picker.click();
@@ -170,8 +191,27 @@ await run(async ({browser,base,state}) => {
   }
   if (path === api) return {workspaces:workspaces.map(w=>({...w,label:w.host}))};
   if (!path.startsWith(api+"/")) return;
-  const [id,action] = path.slice(api.length+1).split("/");
+  const [id,action,kind] = path.slice(api.length+1).split("/");
   const root = workspaces.find(r=>r.id===id);
+  if (action === "initial") {
+    assert.equal(req.method,"POST");
+    let data="";
+    req.on("data",chunk=>data+=chunk);
+    req.on("end",()=>{
+      const body=JSON.parse(data);
+      assert.equal(body.rootId,id);
+      assert.equal(body.directoryId,id+"-id");
+      assert.equal(body.expectedRoot,root.path);
+      assert.equal(body.cli,"codex");
+      assert(["files","skills"].includes(kind));
+      if(kind==="files") assert.equal(body.directory,root.path);
+      res.writeHead(200,{"content-type":"application/json"});
+      res.end(JSON.stringify(kind==="skills"
+        ? {skills:[{name:id+"-skill",id:id+"-id-skill"}]}
+        : {entries:[{kind:"file",name:"示例.ts",path:"src/示例.ts"}]}));
+    });
+    return false;
+  }
   if (action === "directories") {
     const params = new URL(req.url,"http://localhost").searchParams;
     if (root.account) {

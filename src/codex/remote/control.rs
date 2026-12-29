@@ -51,6 +51,28 @@ impl Scope {
                 .to_owned(),
         })
     }
+    pub(super) async fn remember_created(rt: &Runtime, thread: &Value) -> Result<(), AppError> {
+        let scope = rt.remote.as_ref().ok_or_else(stale)?;
+        // 与本机一致，使用首次回读的创建时间，避免 thread/start 恰好跨秒。
+        let reply = rt
+            .call(
+                "thread/read",
+                json!({"threadId":rt.thread,"includeTurns":false}),
+            )
+            .await?;
+        let actual = &reply["thread"];
+        if actual["id"] != rt.thread
+            || actual["cwd"] != scope.cwd
+            || actual["modelProvider"] != thread["modelProvider"]
+        {
+            return Err(stale());
+        }
+        *scope.unindexed.lock().unwrap() = Some((
+            actual["createdAt"].as_i64().ok_or_else(stale)?,
+            thread["modelProvider"].as_str().ok_or_else(stale)?.into(),
+        ));
+        Ok(())
+    }
     pub(in crate::codex) fn selected(&self, model: Value, effort: Value) {
         *self.options.lock().unwrap() = (model, effort);
     }

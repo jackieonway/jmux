@@ -902,7 +902,7 @@ pub async fn initial_suggestions(
                     crate::capabilities::Capability::Task.enabled()
                         && crate::capabilities::can_read_tasks(&state, _session.user.id)
                 }
-                ("files", Some("claude")) => true,
+                ("skills" | "files", Some("claude")) => true,
                 _ => false,
             };
             if !permitted {

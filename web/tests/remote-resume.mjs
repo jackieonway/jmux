@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { run } from "./server.mjs";
+
+const remote = "/api/jmux/codex-remote";
+let directories = 0,
+  summaries = 0,
+  pending;
+const host = {
+  id: "dev",
+  hostKey: "host",
+  host: "dev-linux",
+  label: "dev",
+  account: true,
+  available: true,
+};
+const result = (name) => ({
+  projects: [
+    {
+      id: "dev",
+      hasMore: false,
+      threads: [
+        {
+          id: name,
+          title: name,
+          cwd: "/work/" + name,
+          status: "idle",
+          updatedAt: 123,
+        },
+      ],
+    },
+  ],
+});
+
+await run(
+  async ({ browser, base }) => {
+    const page = await browser.newPage({
+      locale: "zh-CN",
+      hasTouch: true,
+      isMobile: true,
+      viewport: { width: 390, height: 780 },
+    });
+    page.setDefaultTimeout(7000);
+    const visible = (hidden) =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, "hidden", {
+          configurable: true,
+          value,
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+    const waitSummary = () =>
+      page.waitForRequest("**/codex-remote/summary/dev");
+    const start = waitSummary();
+    await page.goto(base + "/#/codex");
+    await start;
+    await visible(true);
+    await visible(false);
+    // 首次解锁目录请求失败，即使没有网络事件，也要再次发现远程主机。
+    await page.getByText("recovered", { exact: true }).waitFor();
+    assert.equal(directories, 3);
+    pending();
+    const refresh = page.getByRole("button", { name: "刷新", exact: true });
+    const hung = waitSummary();
+    await refresh.tap();
+    await hung;
+    await refresh.tap();
+    await page.getByText("manual", { exact: true }).waitFor();
+    pending();
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.getByText("online", { exact: true }).waitFor();
+    assert.equal(await page.getByText("stale", { exact: true }).count(), 0);
+    assert.equal(summaries, 5);
+    console.log(
+      "锁屏中断、解锁目录失败重试、手动刷新、网络恢复和过期响应隔离通过",
+    );
+  },
+  (path, req, res, state) => {
+    if (path.endsWith("/capabilities"))
+      return {
+        bootId: "fixture",
+        platform: "windows",
+        protocolVersion: 2,
+        assetRevision: state.revision,
+        capabilities: {
+          contractVersion: 1,
+          taskRead: true,
+          remoteCodex: true,
+          codexControl: true,
+        },
+      };
+    if (path.startsWith("/api/jmux/codex-tasks")) return { tasks: [] };
+    if (path === remote) {
+      if (++directories === 2) {
+        res.writeHead(503);
+        res.end();
+        return false;
+      }
+      return { workspaces: [host] };
+    }
+    if (path === remote + "/summary/dev") {
+      summaries++;
+      if (summaries === 1 || summaries === 3) {
+        pending = () => res.end(JSON.stringify(result("stale")));
+        return false;
+      }
+      return result(
+        summaries === 2 ? "recovered" : summaries === 4 ? "manual" : "online",
+      );
+    }
+  },
+);

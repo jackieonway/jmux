@@ -1,4 +1,4 @@
-import { ReferenceTags, useDraftReferences } from "../features/references";
+import { restoreCursor, ReferenceTags, useDraftReferences } from "../features/references";
 import { canStartTask, hasTerminal } from "../transport/read";
 import { blockedTaskCommand, validSkills } from "../features/input";
 import { Suggestions } from "../features/Suggestions";
@@ -92,14 +92,15 @@ export function NewSession({
   const localHome = terminalCwd && terminalCwd !== "~" ? terminalCwd : home.page?.home;
   const cwd = selection?.cwd ?? (windows || needsRemote ? "" : localHome ?? "");
   const { rootId, directoryId } = selection ?? {};
-  const references = useDraftReferences(form.prompt);
+  const references = useDraftReferences(form.prompt, !!remote);
+  const commands = !task || !!server.capabilities.taskGoal;
+  const suggestions = !terminalOnly && (task || fileRead);
   const ready = !staleDirectory && !!cwd && (remote
     ? remoteAllowed && remote.available && remote.writable && !!directoryId
     : local && (!windows || !!directoryId));
-  const blockedCommand = task && blockedTaskCommand(form.prompt, remote ? false : server.capabilities.taskGoal);
-  const canCreate = ready && !modelStale && !blockedCommand && (remote
-    ? !!form.prompt.trim() && form.prompt.length <= 16000
-    : references.expanded.length <= 16000 && validSkills(selectedSkills.map(s=>s.id)));
+  const blockedCommand = task && blockedTaskCommand(form.prompt, commands);
+  const canCreate = ready && !modelStale && !blockedCommand &&
+    references.expanded.length <= 16000 && validSkills(selectedSkills.map(s=>s.id));
   const folderName = cwd.split(/[\\/]/).filter(Boolean).at(-1) || "";
   const name = form.name.trim() || (/^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,63}$/u.test(folderName) && !/^company$/i.test(folderName) ? folderName : form.cli);
   const missingGoal = task && !blockedCommand && form.prompt.trim()==="/goal";
@@ -146,7 +147,8 @@ export function NewSession({
         redirect: "error",
         body: JSON.stringify(remote ? {
           operationId: crypto.randomUUID(), cwd, directoryId, name,
-          prompt: form.prompt, permission: form.permission, fullAccess: form.permission === "full",
+          prompt: references.expanded, permission: form.permission, fullAccess: form.permission === "full",
+          skillIds: selectedSkills.length ? selectedSkills.map(s=>s.id) : undefined,
           model: form.model, effort: form.effort,
         } : {
           ...form,
@@ -167,6 +169,9 @@ export function NewSession({
         if (reason?.code === "MODEL_UNAVAILABLE") {
           setModelStale(true);
           refreshModels(n=>n+1);
+        } else if (reason?.code === "SKILL_CHANGED") {
+          setSelectedSkills([]);
+          setLaunchError(t("技能已变化，请重新选择。", "Skills changed. Select again."));
         } else {
           markStale(true);
           setLaunchError(t("远程创建被拒绝，请检查主机、目录和授权后重新选择。", "Remote creation rejected. Check the host, folder and permissions, then reselect."));
@@ -269,9 +274,9 @@ export function NewSession({
           <label>
             {t("名称", "Name")}
             <input
-              required={!task}
+              required={!task && form.cli !== "claude"}
               maxLength={64}
-              placeholder={task ? name : "project-01"}
+              placeholder={task || form.cli === "claude" ? name : "project-01"}
               value={form.name}
               onChange={(e) => edit({ ...form, name: e.target.value })}
             />
@@ -285,13 +290,12 @@ export function NewSession({
           {remote && !remoteAllowed && <p role="alert">{t("远程服务不可用，草稿已保留。","Remote service unavailable. Draft kept.")}</p>}
           <div className="initial-prompt">
             <label>
-              {t("初始提示", "Initial prompt")}
+              {t("初始提示（可选）", "Initial prompt (optional)")}
               <textarea
                 ref={promptInput}
                 maxLength={16000}
-                required={!!remote}
-                placeholder={remote ? t("必填，发送至所选远程主机", "Required. Sent to the selected remote host.") : terminalOnly || (!task && !fileRead) ? t("可选，作为启动参数发送","Optional CLI prompt")
-                  : [t("$ 技能", "$ skills"), (!task || server.capabilities.taskGoal) && t("/ 命令", "/ commands"), fileRead && t("@ 文件", "@ files")].filter(Boolean).join(" · ")}
+                placeholder={!suggestions ? t("可选，作为启动参数发送","Optional CLI prompt")
+                  : [t("$ 技能", "$ skills"), commands && t("/ 命令", "/ commands"), fileRead && t("@ 文件", "@ files")].filter(Boolean).join(" · ")}
                 value={form.prompt}
                 onSelect={e=>setCursor(e.currentTarget.selectionStart)}
                 onChange={e=>{
@@ -304,16 +308,17 @@ export function NewSession({
                 }}
               />
             </label>
-            {!remote && <ReferenceTags refs={references.refs} text={form.prompt} label={t("移除引用","Remove reference")} disabled={state==="busy"} remove={next=>{
+            {suggestions && !cwd && <small>{t("选择工作目录后可使用输入建议。","Choose a working directory for suggestions.")}</small>}
+            <ReferenceTags refs={references.refs} text={form.prompt} label={t("移除引用","Remove reference")} disabled={state==="busy"} remove={next=>{
               references.setRefs(next.refs);
               edit({...form,prompt:next.text});
               setCursor(next.cursor);
-              requestAnimationFrame(()=>promptInput.current?.setSelectionRange(next.cursor,next.cursor));
-            }}/>}
-            {!remote && references.expanded.length>16000 && <small role="alert">{t("展开引用后内容过长。","Prompt too long after expanding references.")}</small>}
-            {!remote && !terminalOnly && (task || fileRead) && ready && !menu.panel && <Suggestions references={references.refs}
-              view={{id:"new",cwd,fileRead}} initial={{cli:form.cli,server,rootId,directoryId}}
-              commands={!task || !!server.capabilities.taskGoal}
+              restoreCursor(promptInput.current,next);
+            }}/>
+            {references.expanded.length>16000 && <small role="alert">{t("展开引用后内容过长。","Prompt too long after expanding references.")}</small>}
+            {suggestions && ready && !menu.panel && <Suggestions key={JSON.stringify([remote?.id,cwd,directoryId,form.cli])} references={references.refs}
+              view={{id:"new",cwd,fileRead}} initial={{cli:form.cli,server,rootId,directoryId,remoteId:remote?.id}}
+              commands={commands}
               value={form.prompt} cursor={cursor} t={t}
               pick={(start,end,item)=>{
                 const before=form.prompt.slice(0,start);
@@ -334,10 +339,7 @@ export function NewSession({
                 const pos=next.cursor;
                 edit({...form,prompt:next.text});
                 setCursor(pos);
-                requestAnimationFrame(()=>{
-                  promptInput.current?.focus({preventScroll:true});
-                  promptInput.current?.setSelectionRange(pos,pos);
-                });
+                restoreCursor(promptInput.current,next,true);
               }}/>}
             {missingGoal && <small role="alert">{t("请在 /goal 后填写目标。","Enter an objective after /goal.")}</small>}
             {blockedCommand && <small role="alert">{t("当前服务未启用这条命令。","This command is disabled on the server.")}</small>}
@@ -395,7 +397,9 @@ export function NewSession({
               {form.model || t("默认模型", "Default model")} · {form.effort || t("默认强度", "Default effort")}
             </p>
             <p>
-              {t(
+              {form.cli === "claude" ? (form.prompt.trim()
+                ? t("会创建 Claude 会话并提交初始提示。", "Starts Claude with your prompt.")
+                : t("会创建空白 Claude 会话，等待你发送第一条消息。", "Starts Claude without sending a message.")) : t(
                 task ? form.prompt.trim() ? "会创建 Codex 任务并提交初始提示。" : "会创建空白 Codex 任务，等待你发送第一条消息。" : "会启动独立终端进程；断开不会结束进程。",
                 task ? form.prompt.trim() ? "Creates a Codex task and submits your prompt." : "Creates a blank Codex task without sending a message." : "Starts a dedicated terminal process; disconnecting leaves it running.",
               )}

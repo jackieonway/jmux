@@ -268,6 +268,15 @@ async fn automatic_contract() {
     assert_eq!(get(&app, &token, &read).await.0, 200);
     let nested = work.join("nested");
     fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("fixture.rs"), "").unwrap();
+    fs::write(nested.join(".env.private"), "").unwrap();
+    let skill = home.join("skills/fixture-initial");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: fixture-initial\ndescription: Offline fixture\n---\nFixture only.\n",
+    )
+    .unwrap();
     let prefix = nested
         .to_str()
         .unwrap()
@@ -277,9 +286,37 @@ async fn automatic_contract() {
     let directory = format!("{project}/directories?prefix={prefix}");
     let selected = get(&app, &token, &directory).await.1;
     assert_eq!(selected["data"]["current"], json!(nested));
+    let files = format!("{project}/initial/files");
+    let initial = json!({"cli":"codex","rootId":ws,"expectedRoot":nested,
+        "directoryId":selected["data"]["directoryId"],"directory":nested});
+    let post = |url, body| request(&app, &token, url, Some((&state.boot_id, body)));
+    let (status, list) = post(&files, initial.clone()).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(list["entries"][0]["name"], "fixture.rs");
+    let mut outside = initial.clone();
+    outside["directory"] = json!(work);
+    assert_eq!(post(&files, outside).await.0, 404);
+    let mut stale = initial.clone();
+    stale["directoryId"] = json!("stale");
+    assert_eq!(post(&files, stale).await.0, 409);
+    let skills_url = format!("{project}/initial/skills");
+    let (status, skills) = post(&skills_url, initial).await;
+    assert_eq!(status, 200, "{skills}");
+    let selected_skill = skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "fixture-initial")
+        .unwrap();
+    assert!(selected_skill.get("path").is_none());
     let start = format!("{project}/start");
     let create = json!({"cwd":nested,"directoryId":selected["data"]["directoryId"],
-        "permission":"restricted","fullAccess":false,"name":"automatic","prompt":"fixture-new"});
+        "permission":"restricted","fullAccess":false,"name":"automatic","prompt":"$fixture-initial fixture-new",
+        "skillIds":[selected_skill["id"]]});
+    let mut forged = create.clone();
+    forged["skillIds"] = json!(["missing"]);
+    assert_eq!(post(&start, forged).await.1["code"], "SKILL_CHANGED");
     env::set_var("JMUX_READ_ONLY", "1");
     assert_eq!(
         get(&app, &token, BASE).await.1["workspaces"][0]["writable"],
@@ -517,6 +554,15 @@ async fn automatic_contract() {
     let remaining = active["threads"].as_array().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["id"], *new_key);
+    let blank = json!({"cwd":nested,"directoryId":selected["data"]["directoryId"],
+        "permission":"restricted","fullAccess":false,"name":"blank","prompt":""});
+    let (status, created) = post(&start, blank).await;
+    assert_eq!(status, 201, "{created}");
+    let blank_url = format!(
+        "{project}/{}/control",
+        created["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(post(&blank_url, json!({"action":"attach"})).await.0, 200);
     fs::remove_file(path).unwrap();
     assert_eq!(get(&app, &token, &read).await.0, 404);
     drop(app);

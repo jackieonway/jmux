@@ -1,4 +1,4 @@
-//! 路径由远端平台解释。所有读写均经当前线程已绑定的 App Server。
+//! 路径由远端平台解释。新建页只在选定的目录内列出文件，其他读写经当前线程绑定的 App Server。
 //! fs/* 只提供路径和元数据，不能提供本地句柄锁或硬链接计数。
 use super::{denied, folders, invalid};
 use crate::{
@@ -310,7 +310,15 @@ fn child_names(list: &Value, cwd: &str, dir: &str) -> Result<Vec<(bool, String)>
     Ok(children)
 }
 
-async fn listing(rt: &Runtime, cwd: &str, dir: &str, body: &Value) -> Result<Value, AppError> {
+pub(super) async fn listing(
+    rt: &Runtime,
+    cwd: &str,
+    dir: &str,
+    body: &Value,
+) -> Result<Value, AppError> {
+    if !within(cwd, dir) {
+        return Err(denied());
+    }
     let query = body["query"].as_str().unwrap_or("").to_lowercase();
     if !query.is_empty() && (query.len() > 255 || !safe_name(&query, false)) {
         return Err(bad_request());

@@ -121,7 +121,23 @@ def check(binary, tmp):
         screen = attach()
         screen.find("本机服务运行中")
         old = screen.proc.pid
-        print("系统快捷方式启动管理页", flush=True)
+        user.GetForegroundWindow.restype = w.HWND
+        user.IsIconic.argtypes = [w.HWND]
+        user.ShowWindow.argtypes = [w.HWND, c.c_int]
+        handle = screen.handle()
+
+        def foreground():
+            return (user.IsWindowVisible(handle) and not user.IsIconic(handle)
+                    and user.GetForegroundWindow() == handle)
+
+        wait(foreground)
+        user.ShowWindow(handle, 6)  # SW_MINIMIZE
+        wait(lambda: user.IsIconic(handle))
+        subprocess.run([sys.executable, "-I", "-c", "import os; os.startfile('JMux-test.lnk')"],
+                       cwd=tmp, env=env, check=True, timeout=20)
+        wait(foreground)
+        assert tray_pid(exe) == old
+        print("系统快捷方式首次启动、最小化后再次启动均显示原管理窗口并置前", flush=True)
         screen.click("环境变量")
         screen.click("编辑")
         screen.click("保存并启动")

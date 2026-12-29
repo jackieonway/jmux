@@ -247,6 +247,36 @@ pub(crate) async fn models(
 ) -> Response {
     serve_new(state, headers, ws, Action::Models).await
 }
+pub(crate) async fn initial(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((ws, kind)): Path<(String, String)>,
+    raw: Bytes,
+) -> Response {
+    let body = match crate::routes::parse_json_body(&raw) {
+        Ok(body) => body,
+        Err(e) => return e.into_response(),
+    };
+    if !matches!(kind.as_str(), "skills" | "files")
+        || body["cli"] != "codex"
+        || body["rootId"] != ws
+    {
+        return bad().into_response();
+    }
+    serve_new(state, headers, ws, Action::Initial(kind, body)).await
+}
+
+async fn initial_skills(
+    client: &mut Connection,
+    cwd: &str,
+    reload: bool,
+) -> Result<Vec<Value>, AppError> {
+    let page = client
+        .request("skills/list", json!({"cwds":[cwd],"forceReload":reload}))
+        .await?;
+    crate::codex::options::skills(&page, cwd)
+}
+
 pub(crate) async fn start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -262,6 +292,7 @@ pub(crate) async fn start(
 enum Action {
     Browse(Uri),
     Models,
+    Initial(String, Value),
     Start(Value),
 }
 async fn serve_new(
@@ -321,6 +352,23 @@ async fn serve_new(
                 }
             }
             Action::Models => model_list(&mut project.connect().await?).await?,
+            Action::Initial(kind, body) => {
+                let cwd = body["expectedRoot"].as_str().ok_or_else(bad)?;
+                let mut client = project.connect().await?;
+                if body["directoryId"] != identity(&mut client, project, cwd).await? {
+                    return Err(changed());
+                }
+                if kind == "files" {
+                    let dir = body["directory"].as_str().ok_or_else(bad)?;
+                    client.initial_files(cwd, dir, &body).await?
+                } else {
+                    let mut skills = initial_skills(&mut client, cwd, false).await?;
+                    for skill in &mut skills {
+                        skill.as_object_mut().unwrap().remove("path");
+                    }
+                    json!({"skills":skills})
+                }
+            }
             Action::Start(body) => {
                 state
                     .launches
@@ -371,10 +419,21 @@ async fn launch_task(
     body: &Value,
 ) -> Result<Value, AppError> {
     let cwd = body["cwd"].as_str().ok_or_else(bad)?;
-    let prompt = body["prompt"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 16000)
-        .ok_or_else(bad)?;
+    let prompt = match body.get("prompt") {
+        None | Some(Value::Null) => Some(""),
+        Some(value) => value.as_str(),
+    }
+    .map(str::trim)
+    .filter(|s| *s != "/goal" && s.encode_utf16().count() <= 16000)
+    .ok_or_else(bad)?;
+    let skill_ids = match body.get("skillIds") {
+        None => &[][..],
+        Some(raw) => raw
+            .as_array()
+            .filter(|ids| ids.len() <= 8)
+            .ok_or_else(bad)?
+            .as_slice(),
+    };
     let name = body["name"]
         .as_str()
         .filter(|s| {
@@ -419,6 +478,10 @@ async fn launch_task(
     if body["directoryId"] != identity(&mut client, project, cwd).await? {
         return Err(changed());
     }
+    if !skill_ids.is_empty() {
+        let entries = initial_skills(&mut client, cwd, true).await?;
+        crate::codex::options::resolve(skill_ids, &entries)?;
+    }
     let scope = control::Scope::for_folder(&state.codex, project, cwd)?;
     let reply = client
         .create(params, || {
@@ -445,6 +508,7 @@ async fn launch_task(
     let key = thread_key(&project.id, id, cwd, project.account, false);
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
     let rt = client.attach(id, session.user.id, scope);
+    Scope::remember_created(&rt, thread).await?;
     let _ = rt.subscribed.set(());
     let view = rt.bind(session)?;
     let permit = || Permit {
@@ -466,20 +530,7 @@ async fn launch_task(
                 Some(permit()),
             )
             .await;
-        let original = rt.call("thread/read", json!({"threadId":id})).await?;
-        if original["thread"]["id"] != id
-            || original["thread"]["cwd"] != cwd
-            || original["thread"]["status"]["type"] != "idle"
-            || !rt.latest().await?.is_null()
-        {
-            return Err(stale());
-        }
-        rt.dispatch(
-            "turn/start",
-            json!({"threadId":id,"input":[{"type":"text","text":prompt,"text_elements":[]}]}),
-            Some(permit()),
-        )
-        .await?;
+        rt.initial_prompt(prompt, skill_ids, permit()).await?;
         Ok::<_, AppError>(())
     }
     .await;

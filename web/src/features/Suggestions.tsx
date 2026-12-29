@@ -25,7 +25,7 @@ export function Suggestions({
 }: {
   view: Pick<View, "id" | "cwd" | "remote"> & { attachment?: string; claudeBase?: string; fileRead?:boolean };
   references?: {start:number}[];
-  initial?: {cli: string; server: Server; rootId?:string; directoryId?:string};
+  initial?: {cli: string; server: Server; rootId?:string; directoryId?:string; remoteId?:string};
   commands?: boolean;
   value: string;
   cursor: number;
@@ -34,6 +34,8 @@ export function Suggestions({
 }) {
   const initialCli = initial?.cli;
   const server = initial?.server;
+  const remoteId = initial?.remoteId;
+  const remote = !!remoteId || !!view.remote;
   const claude = initialCli === "claude" || !!view.claudeBase;
   const before = value.slice(0, cursor);
   const windows = windowsPath(view.cwd);
@@ -54,7 +56,7 @@ export function Suggestions({
   const pathQuery = windows ? slash(query) : query;
   const split = pathQuery.lastIndexOf("/");
   const folder = split < 0 ? "" : pathQuery.slice(0, split + 1);
-  const needle = split < 0 ? query : pathQuery.slice(split + 1);
+  const needle = trigger === "@" ? (split < 0 ? query : pathQuery.slice(split + 1)) : "";
   const directory = windows ? windowsTarget(view.cwd!, folder) :
     (folder.startsWith("/") ? folder : [view.cwd, folder].join("/"))
       .replace(/\/+/g, "/")
@@ -64,7 +66,7 @@ export function Suggestions({
   }, [trigger, directory, needle]);
   useEffect(() => {
     if (trigger !== "@" && trigger !== "$" && !(trigger === "/" && initialCli === "claude")) return;
-    if (trigger === "@" && (!directory || (view.remote && !inWorkspace(view.cwd,directory)) || (windows && initialCli && (!initial?.rootId || !initial.directoryId)))) {
+    if (trigger === "@" && (!directory || (remote && !inWorkspace(view.cwd,directory)) || (windows && initialCli && (!initial?.rootId || !initial.directoryId)))) {
       setError(true);
       setEntries([]);
       setMore(false);
@@ -78,7 +80,7 @@ export function Suggestions({
     setMore(false);
     if (trigger === "@") setEntries([]);
     else setSkills([]);
-    const base =
+    const base = remoteId ? "/api/jmux/codex-remote/" + encodeURIComponent(remoteId) + "/initial" :
       initialCli ? "/api/providers/initial" : view.claudeBase ?? taskBase(view);
     const timer = setTimeout(
       async () => {
@@ -100,7 +102,7 @@ export function Suggestions({
           const response = await fetch(
             base + (trigger === "@" ? "/files" : "/skills"),
             {
-              signal: AbortSignal.any([c.signal, AbortSignal.timeout(10000)]),
+              signal: AbortSignal.any([c.signal, AbortSignal.timeout(remoteId ? 20000 : 10000)]),
               cache: "no-store",
               redirect: "error",
               headers: {
@@ -153,6 +155,8 @@ export function Suggestions({
     view.cwd,
     view.claudeBase,
     initialCli,
+    remoteId,
+    remote,
     windows,
     initial?.rootId,
     initial?.directoryId,
@@ -175,7 +179,7 @@ export function Suggestions({
             .flatMap((e) => {
               if (!directory || !e.name) return [];
               const path = childPath(directory,e.path || e.name,view.cwd || "/",e.kind==="file");
-              if (!path || (view.remote && !inWorkspace(view.cwd,path))) return [];
+              if (!path || (remote && !inWorkspace(view.cwd,path))) return [];
               const label = e.path ? (windows ? slash(e.path) : e.path) : windows ? e.name : path.slice(1);
               return [{
                 label: label + (e.kind === "directory" ? "/" : ""),

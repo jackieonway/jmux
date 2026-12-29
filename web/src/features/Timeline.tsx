@@ -557,16 +557,17 @@ export function Timeline({
           return;
         }
       }
-      el.scrollTop = el.scrollHeight;
+      if (el.scrollHeight - el.clientHeight - el.scrollTop > 1) el.scrollTop = el.scrollHeight;
       restored.current = el.scrollTop;
       return;
     }
     const row = Array.from(
       el.querySelectorAll<HTMLElement>("[data-entry]"),
     ).find((r) => r.dataset.entry === a.key);
-    if (row)
-      el.scrollTop +=
-        row.getBoundingClientRect().top - el.getBoundingClientRect().top - a.y;
+    if (row) {
+      const delta = row.getBoundingClientRect().top - el.getBoundingClientRect().top - a.y;
+      if (Math.abs(delta) >= 1) el.scrollTop += delta;
+    }
     restored.current = el.scrollTop;
   }
   useLayoutEffect(() => {

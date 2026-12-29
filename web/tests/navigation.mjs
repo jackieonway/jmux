@@ -55,10 +55,12 @@ await run(async ({ browser, base, state }) => {
     assert(await screen.evaluate((el) => el.scrollTop > 500));
   }
   await nav.first().click();
-  await p.locator(".list .primary").click();
+  // 此夹具没有终端写权限，禁用入口仍应允许通过深链检查只读新建页。
+  assert(await p.locator(".list .primary").isDisabled());
+  await p.evaluate(() => { location.hash = "#/new"; });
+  await p.locator("[data-route=new]").waitFor();
   assert(await p.getByRole("button", {name:"选择目录"}).isDisabled());
   assert.equal(await p.getByRole("button", {name:"详情"}).count(),0);
-  await p.locator("[data-route=new]").waitFor();
   await p.locator(".compact button").first().click();
   await p.locator("[data-route=list]").waitFor();
   for (const path of [
