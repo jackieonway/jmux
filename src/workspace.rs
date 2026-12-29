@@ -1,4 +1,6 @@
 //! Pin each component before traversing it. Never validate a path then reopen it by name.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod download_tests;
 #[cfg(windows)]
 pub mod windows;
 use crate::errors::AppError;
@@ -94,7 +96,23 @@ fn read_chunk(file: &File, pos: u64, size: usize) -> io::Result<Vec<u8>> {
     std::os::unix::fs::FileExt::read_exact_at(file, &mut buf, pos)?;
     Ok(buf)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_chunk(file: &File, pos: u64, size: usize) -> io::Result<Vec<u8>> {
+    use std::os::windows::fs::FileExt;
+    // seek_read 给每次 ReadFile 指定绝对偏移，短读后继续使用显式偏移。
+    let mut buf = vec![0; size];
+    let mut n = 0;
+    while n < size {
+        match file.seek_read(&mut buf[n..], pos + n as u64) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => n += count,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+#[cfg(not(any(unix, windows)))]
 fn read_chunk(_: &File, _: u64, _: usize) -> io::Result<Vec<u8>> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -148,6 +166,7 @@ fn preview(f: File, len: u64) -> Result<Vec<u8>, AppError> {
 
 // Release artifacts may be built outside the current repository. Only APKs
 // under explicitly configured directories are eligible for this exception.
+#[cfg(not(windows))]
 fn artifact_allowed(path: &Path, roots: &std::ffi::OsStr) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
@@ -164,12 +183,13 @@ pub fn file_response(
     #[cfg(not(windows))]
     let full = Path::new("/").join(relative);
     #[cfg(windows)]
-    let full = windows::within(cwd, relative)?;
+    let (full, _artifact_root) = windows::transfer_path(cwd, relative)?;
     let in_workspace = Path::new(cwd).is_absolute() && full.starts_with(cwd);
-    let can_download = !cfg!(windows)
-        && (in_workspace
-            || std::env::var_os("JMUX_APK_ROOTS")
-                .is_some_and(|roots| artifact_allowed(&full, &roots)));
+    #[cfg(not(windows))]
+    let can_download = in_workspace
+        || std::env::var_os("JMUX_APK_ROOTS").is_some_and(|roots| artifact_allowed(&full, &roots));
+    #[cfg(windows)]
+    let can_download = in_workspace || _artifact_root.is_some();
     if (download && !can_download) || (full.ends_with(".env") && !in_workspace) {
         return Err(unavailable());
     }
@@ -189,6 +209,8 @@ pub fn file_response(
             .to_owned();
         let asset = Asset {
             file: Arc::new(f),
+            #[cfg(windows)]
+            original: full,
             name,
             len,
         };
@@ -416,6 +438,8 @@ use std::{
 #[derive(Clone)]
 struct Asset {
     file: Arc<File>,
+    #[cfg(windows)]
+    original: std::path::PathBuf,
     name: String,
     len: u64,
 }
@@ -515,13 +539,27 @@ pub async fn download(
     };
     let asset = t.asset.clone();
     drop(tickets);
-    asset
-        .send(headers.get("range").and_then(|v| v.to_str().ok()))
-        .unwrap_or_else(|e| e.into_response())
+    // 重复字段也属于多段请求，非法字节不能降级为全量下载。
+    let mut ranges = headers.get_all("range").iter();
+    let range = ranges.next().map(|r| {
+        if ranges.next().is_some() {
+            ""
+        } else {
+            r.to_str().unwrap_or("")
+        }
+    });
+    asset.send(range).unwrap_or_else(|e| e.into_response())
 }
 
 fn byte_range(value: &str, len: u64) -> Option<(u64, u64)> {
     let (left, right) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if !left
+        .bytes()
+        .chain(right.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let (start, end) = if left.is_empty() {
         (len.saturating_sub(right.parse().ok()?), len)
     } else {
@@ -538,6 +576,10 @@ fn byte_range(value: &str, len: u64) -> Option<(u64, u64)> {
 }
 impl Asset {
     fn send(&self, range: Option<&str>) -> Result<Response, AppError> {
+        #[cfg(windows)]
+        if !windows::same_asset(&self.file, &self.original) {
+            return Err(unavailable());
+        }
         let len = self.len;
         let mut builder = Response::builder()
             .header("Accept-Ranges", "bytes")
@@ -609,6 +651,7 @@ fn tray_download_revocation() {
             Ticket {
                 asset: Asset {
                     file: file.clone(),
+                    original: std::env::current_exe().unwrap(),
                     name: "sample.txt".into(),
                     len: 0,
                 },

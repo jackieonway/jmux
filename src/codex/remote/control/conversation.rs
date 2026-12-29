@@ -22,7 +22,7 @@ pub(crate) async fn resource(
             }
             body
         }
-        (Method::POST, "commands" | "files" | "file" | "messages" | "interrupt") => {
+        (Method::POST, "commands" | "files" | "file" | "messages" | "interrupt" | "archived") => {
             match crate::routes::parse_json_body(&raw) {
                 Ok(b) => b,
                 Err(e) => return e.into_response(),
@@ -69,6 +69,21 @@ async fn run(
             .iter()
             .find(|p| p.id == ws && p.writable())
             .ok_or_else(denied)?;
+        if kind == "archived" {
+            if !target.account {
+                return Err(denied());
+            }
+            let value = state
+                .launches
+                .run(
+                    device,
+                    &format!("remote-archive:{ws}:{key}"),
+                    &body,
+                    archive::manage(&state, &session, target, &key, &body),
+                )
+                .await?;
+            return Ok(Json(value).into_response());
+        }
         let slot = state
             .codex
             .remote
@@ -87,7 +102,7 @@ async fn run(
                 let child = body["child"].as_str().ok_or_else(bad_request)?;
                 let binding = crate::codex::agent::Binding::child(rt, child).await?;
                 verify()?;
-                let child_key = digest(json!(["thread", ws, child]));
+                let child_key = thread_key(&ws, child, &binding.cwd, target.account, false);
                 state
                     .codex
                     .agents
@@ -127,6 +142,56 @@ async fn run(
                     .await
                     .ok_or_else(denied)?;
                 crate::routes::phone::secure_image_response(mime, data, "private, no-store")
+            }
+            "file" | "files" if target.account => {
+                let scope = rt.remote.as_ref().ok_or_else(stale)?;
+                let browse = kind == "files" && body["browse"] == true;
+                let roots = if !scope.cwd.starts_with('/')
+                    && (browse || body.get("browseRootId").is_some())
+                {
+                    scope
+                        .drives
+                        .get_or_init(|| async {
+                            let mut drives = Vec::new();
+                            for path in folders::drive_names() {
+                                if rt
+                                    .call("fs/getMetadata", json!({"path":path}))
+                                    .await
+                                    .is_ok_and(|meta| folders::is_drive(&meta))
+                                {
+                                    drives.push(path);
+                                }
+                            }
+                            drives
+                        })
+                        .await
+                        .as_slice()
+                } else {
+                    &[]
+                };
+                let root_id = |path: &str| digest(json!(["drive", ws, path]));
+                let root = match body.get("browseRootId") {
+                    None => None,
+                    Some(id) => Some(
+                        roots
+                            .iter()
+                            .find(|path| *id == root_id(path))
+                            .ok_or_else(denied)?
+                            .as_str(),
+                    ),
+                };
+                let mut value = files::files(rt, &body, kind == "file", root).await?;
+                if browse && !scope.cwd.starts_with('/') {
+                    value["fileRoots"] = json!(roots
+                        .iter()
+                        .map(|path| json!({"id":root_id(path),"path":path}))
+                        .collect::<Vec<_>>());
+                }
+                if kind == "file" {
+                    files::preview_response(value)?
+                } else {
+                    Json(value).into_response()
+                }
             }
             "file" | "files" => {
                 // 不向另一台同名或同盘符的主机发送请求。Linux 仍以会话 cwd 为界。
@@ -292,7 +357,7 @@ async fn fresh(
         thread["modelProvider"].as_str().ok_or_else(stale)?.into(),
     ));
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
-    let key = digest(json!(["thread", project.id, id]));
+    let key = thread_key(&project.id, id, cwd, project.account, false);
     let owner = permit.session.user.id;
     let next = client.attach(id, owner, scope);
     let _ = next.subscribed.set(());

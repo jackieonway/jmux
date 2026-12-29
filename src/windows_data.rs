@@ -354,6 +354,33 @@ pub fn running_marker() -> io::Result<OwnedHandle> {
     }
 }
 
+/// 同一数据库实例在当前登录会话只允许一个恢复宿主。
+pub(crate) fn recovery_marker(instance: uuid::Uuid) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+    let name: Vec<_> = format!(r"Local\JMux.Recovery.{instance}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    with_user_acl(|attrs| {
+        // SAFETY: 独立 DACL 和名称在调用时有效。句柄不可继承，只作生命周期标志。
+        unsafe {
+            let raw = CreateMutexW(attrs, 0, name.as_ptr());
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let occupied = GetLastError() == ERROR_ALREADY_EXISTS;
+            let handle = OwnedHandle::from_raw_handle(raw);
+            if occupied {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(handle)
+        }
+    })
+}
+
 pub(crate) fn same_user(handle: &OwnedHandle) -> bool {
     use std::os::windows::io::AsRawHandle;
     let (Ok(me), Ok(peer)) = (User::current(), User::process(handle.as_raw_handle())) else {

@@ -236,7 +236,7 @@ function Files({
               {e.name}
               {e.kind === "directory" ? "/" : ""}
             </button>
-            {download && !outside && !view.remote && e.kind === "file" && (view.cwd === "/" || path.startsWith(view.cwd + "/") || path.startsWith(view.cwd + "\\")) && <Download view={view} path={path} t={t}/>}
+            {download && !outside && !view.remote && e.kind === "file" && (windowsPath(view.cwd) || view.cwd === "/" || path.startsWith(view.cwd + "/")) && <Download view={view} path={path} t={t}/>}
             </div>
           );
         })}

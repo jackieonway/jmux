@@ -22,7 +22,7 @@ let sample = {
           windowMinutes: 300,
           resetsAt: now + 3600000,
         },
-        { id: "secondary", usedPercent: 20, resetsAt: now + 10000 },
+        { id: "secondary", windowMinutes: 10080, usedPercent: 20, resetsAt: now + 10000 },
       ],
     },
   },
@@ -35,7 +35,9 @@ await run(
       viewport: { width: 390, height: 844 },
     });
     p.setDefaultTimeout(3500);
-    await p.clock.install({ time: now });
+    // 手机时间快了两小时，服务端的 5 小时窗口还有 1 小时才重置。
+    await p.clock.install({ time: now + 7200000 });
+    await p.clock.pauseAt(now + 7205000);
     await p.goto(base + "/#/status");
     const main = p.locator(".metrics");
     await p.locator("#cpu").waitFor();
@@ -47,9 +49,10 @@ await run(
       /1.0 KiB \/ 4.0 KiB/,
       /2.0 KiB\/s · ↑ 未知/,
       /1小时 6分 40秒/,
-      /1小时/,
-      /13:00:00/,
-      /102.0%/,
+      /距重置 1小时/,
+      /重置时间 · .*13:00:00/,
+      /已用 102\.0%/,
+      /剩余 0\.0%/,
       /Claude · 未启用/,
     ])
       assert.match(await text(), re);
@@ -61,11 +64,18 @@ await run(
       await p.locator("#codex0 progress").getAttribute("value"),
       "100",
     );
+    assert.equal(await p.locator("#codex0 h2").innerText(), "Codex · 5小时");
+    assert.equal(await p.locator("#codex1 h2").innerText(), "Codex · 7天");
+    assert.match(await p.locator("#codex1").innerText(), /剩余 80\.0%/);
     await main.locator("button[data-state=error]").click();
     assert.equal(await p.evaluate(() => document.activeElement.id), "codex0");
-    await p.clock.fastForward(11000);
+    await p.clock.fastForward(9000);
+    assert.equal(await p.locator("#codex0 h2").innerText(), "Codex · 5小时");
+    assert.match(await p.locator("#codex1").innerText(), /距重置 1秒/);
+    await p.clock.fastForward(1000);
     assert.match(await p.locator("#codex1").innerText(), /过期/);
-    await p.clock.fastForward(52000);
+    assert.doesNotMatch(await p.locator("#codex1").innerText(), /%|距重置|已用尽/);
+    await p.clock.fastForward(53000);
     assert.match(await p.locator("#cpu").innerText(), /过期/);
     assert.equal(await main.locator("[data-state=run]").count(), 0);
     await p.clock.fastForward(900000);
@@ -78,7 +88,7 @@ await run(
     };
     await p.getByText("刷新", { exact: true }).click();
     await p.getByText("Claude · 未知").waitFor();
-    assert.doesNotMatch(await text(), /%|KiB|倒计时|正常/);
+    assert.doesNotMatch(await text(), /%|KiB|距重置|正常/);
     assert.equal(state.writes.length, 0);
     assert(!state.requests.some((r) => r.includes("claude-quota")));
     console.log(

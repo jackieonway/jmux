@@ -11,14 +11,42 @@ use tower::ServiceExt;
 const BASE: &str = "/api/jmux/codex-remote";
 
 async fn get(app: &Router, token: &str, path: &str) -> (u16, Value) {
-    let req = Request::builder()
+    request(app, token, path, None).await
+}
+
+async fn request(
+    app: &Router,
+    token: &str,
+    path: &str,
+    post: Option<(&str, Value)>,
+) -> (u16, Value) {
+    let mut req = Request::builder();
+    let body = if let Some((boot, mut body)) = post {
+        if body.get("operationId").is_none() {
+            body["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        req = req
+            .method("POST")
+            .header("origin", "http://127.0.0.1")
+            .header("x-jmux-boot", boot)
+            .header("x-jmux-assets", crate::asset_revision())
+            .header(
+                "x-jmux-protocol",
+                crate::config::PROTOCOL_VERSION.to_string(),
+            )
+            .header("content-type", "application/json");
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    let req = req
         .uri(path)
         .header("host", "127.0.0.1")
         .header("cookie", format!("jmux_auth={token}"))
         .extension(ConnectInfo(
             "127.0.0.1:10000".parse::<SocketAddr>().unwrap(),
         ))
-        .body(Body::empty())
+        .body(body)
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status().as_u16();
@@ -82,6 +110,7 @@ async fn remote_routes() {
     assert_eq!(w.len(), 1);
     assert_eq!(w[0]["id"], key);
     assert_eq!(w[0]["available"], false);
+    assert_eq!(w[0]["archiveWrite"], false);
     assert!(w[0]["path"].is_null());
     let summary = format!("{BASE}/summary/{key}");
     assert_eq!(get(&app, "", &summary).await.0, 401);
@@ -165,4 +194,332 @@ async fn remote_routes() {
     drop(app);
     drop(state);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// 仅允许 Python 驱动创建的临时官方端点。连接目标固定在 transport 的测试分支。
+#[tokio::test]
+#[ignore = "tests/windows_remote_control.py --mode automatic 在独立进程运行"]
+async fn automatic_contract() {
+    use std::{env, fs, io::Write, path::PathBuf};
+    let base = env::temp_dir();
+    let home = base.join("h");
+    let work = base.join("work");
+    let socket = home.join("app-server-control/app-server-control.sock");
+    assert_eq!(env::current_dir().unwrap(), work);
+    assert_eq!(PathBuf::from(env::var_os("CODEX_HOME").unwrap()), home);
+    assert_eq!(
+        PathBuf::from(env::var_os("JMUX_TEST_CODEX_SOCKET").unwrap()),
+        socket
+    );
+    let cli = PathBuf::from(env::var_os("JMUX_REMOTE_TEST_PROXY").unwrap());
+    assert!(cli.is_absolute() && cli.is_file());
+    assert_eq!(
+        cli.parent(),
+        Some(PathBuf::from(env::var_os("JMUX_CLI_PATH").unwrap()).as_path())
+    );
+    assert!(cli.file_name().unwrap().eq_ignore_ascii_case("codex.exe"));
+    let id = env::var("JMUX_TEST_CODEX_THREAD").unwrap();
+    crate::codex::validate_thread_id(&id).unwrap();
+    assert!(env::var_os("JMUX_TEST_STORED").is_some());
+    assert!(env::var_os("JMUX_CODEX_REMOTE_WORKSPACES").is_none());
+    assert!(env::var_os("JMUX_CODEX_REMOTE_CONTROL").is_none());
+    assert!(!enabled());
+    // 旧版本保存的主目录已不存在时，桌面仍应按当前账号发现项目。
+    env::set_var("JMUX_WORKSPACE_HOME", base.join("removed"));
+    env::set_var("JMUX_WORKSPACE_ROOTS", "invalid");
+    crate::windows_tray::enable_automatic_projects_for_test();
+    assert!(enabled());
+    let (mut state, db) = crate::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().codex = crate::codex::CodexTasks::new();
+    assert_eq!(state.codex.socket_path, socket);
+    let token = paired(&state);
+    let app = crate::build_router(state.clone());
+    let local = "/api/jmux/codex-tasks/catalog";
+    let (status, catalog) = get(&app, &token, local).await;
+    assert_eq!(status, 200);
+    assert!(catalog["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == id && row["cwd"] == json!(work)));
+    assert_eq!(get(&app, &token, BASE).await.1["workspaces"], json!([]));
+    let fixture = json!({"codex-managed-remote-connections":[{
+        "hostId":"fixture","source":"codex-managed","hostname":"user@fixture.invalid",
+        "sshPort":22,"identity":r"C:\fixture\key"
+    }]});
+    let path = home.join(".codex-global-state.json");
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(fixture.to_string().as_bytes())
+        .unwrap();
+    let data = get(&app, &token, BASE).await.1;
+    let row = &data["workspaces"][0];
+    assert_eq!(row["account"], true);
+    assert_eq!(row["archiveWrite"], true);
+    assert_eq!(row["writable"], true);
+    let ws = row["id"].as_str().unwrap();
+    let summary = format!("{BASE}/summary/{ws}");
+    let project = format!("{BASE}/{ws}");
+    let data = get(&app, &token, &summary).await.1;
+    let thread = &data["projects"][0]["threads"][0];
+    assert_eq!(thread["cwd"], json!(work));
+    let key = thread["id"].as_str().unwrap();
+    let read = format!("{project}/{key}");
+    assert_eq!(get(&app, &token, &read).await.0, 200);
+    let nested = work.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let prefix = nested
+        .to_str()
+        .unwrap()
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect::<String>();
+    let directory = format!("{project}/directories?prefix={prefix}");
+    let selected = get(&app, &token, &directory).await.1;
+    assert_eq!(selected["data"]["current"], json!(nested));
+    let start = format!("{project}/start");
+    let create = json!({"cwd":nested,"directoryId":selected["data"]["directoryId"],
+        "permission":"restricted","fullAccess":false,"name":"automatic","prompt":"fixture-new"});
+    env::set_var("JMUX_READ_ONLY", "1");
+    assert_eq!(
+        get(&app, &token, BASE).await.1["workspaces"][0]["writable"],
+        false
+    );
+    assert_eq!(
+        request(&app, &token, &start, Some((&state.boot_id, create.clone())))
+            .await
+            .0,
+        403
+    );
+    env::remove_var("JMUX_READ_ONLY");
+    let (status, created) = request(&app, &token, &start, Some((&state.boot_id, create))).await;
+    assert_eq!(status, 201);
+    let new_key = &created["data"]["id"];
+    assert_eq!(created["data"]["workspaceId"], ws);
+    assert_ne!(new_key, key);
+    let rows = get(&app, &token, &project).await.1;
+    assert!(rows["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == *new_key && r["cwd"] == json!(nested)));
+    let change = |row: &Value, action: &str| {
+        json!({
+            "action":action, "expectedRoot":row["cwd"],
+            "archiveRevision":row["archiveRevision"], "confirmed":action=="delete",
+            "operationId":uuid::Uuid::new_v4().to_string()
+        })
+    };
+    let manage = format!("{read}/archived");
+    let archive_post = change(thread, "archive");
+    assert!(archive_post["archiveRevision"].is_string());
+    let mut missing_operation = archive_post.clone();
+    missing_operation["operationId"] = Value::Null;
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &manage,
+            Some((&state.boot_id, missing_operation))
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        request(&app, &token, &manage, Some(("stale", archive_post.clone())))
+            .await
+            .0,
+        409
+    );
+    let mut wrong_root = change(thread, "archive");
+    wrong_root["expectedRoot"] = json!(nested);
+    assert_eq!(
+        request(&app, &token, &manage, Some((&state.boot_id, wrong_root)))
+            .await
+            .0,
+        409
+    );
+    let other = format!("{BASE}/{}/{key}/archived", "0".repeat(64));
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &other,
+            Some((&state.boot_id, archive_post.clone()))
+        )
+        .await
+        .0,
+        404
+    );
+    let unpaired = crate::auth::generate_token(&state, &state.db.ensure_owner_user(), None);
+    assert_eq!(
+        request(
+            &app,
+            &unpaired,
+            &manage,
+            Some((&state.boot_id, archive_post.clone()))
+        )
+        .await
+        .0,
+        404
+    );
+    env::set_var("JMUX_READ_ONLY", "1");
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &manage,
+            Some((&state.boot_id, archive_post.clone()))
+        )
+        .await
+        .0,
+        403
+    );
+    env::remove_var("JMUX_READ_ONLY");
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &manage,
+            Some((&state.boot_id, change(thread, "delete")))
+        )
+        .await
+        .0,
+        409
+    );
+    for _ in 0..2 {
+        let result = request(
+            &app,
+            &token,
+            &manage,
+            Some((&state.boot_id, archive_post.clone())),
+        )
+        .await;
+        assert_eq!(result, (200, json!({"ok":true})));
+    }
+    let mut conflict = archive_post.clone();
+    conflict["action"] = json!("restore");
+    let conflict = request(&app, &token, &manage, Some((&state.boot_id, conflict))).await;
+    assert_eq!(conflict.1["code"], "OPERATION_CONFLICT");
+    assert_eq!(get(&app, &token, &read).await.0, 404);
+    let page = get(&app, &token, &format!("{summary}?archived=true"))
+        .await
+        .1;
+    let local_archive = get(&app, &token, &format!("{local}?archived=true")).await.1;
+    assert!(local_archive["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == id && row["archiveRevision"].is_string()));
+    let archive_key = page["projects"][0]["threads"][0]["id"].as_str().unwrap();
+    assert_ne!(archive_key, key);
+    let archive = format!("{project}/{archive_key}");
+    assert_eq!(
+        get(&app, &token, &format!("{archive}?archived=true"))
+            .await
+            .0,
+        200
+    );
+    let attach = json!({"action":"attach"});
+    let control = format!("{archive}/control");
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &control,
+            Some((&state.boot_id, attach.clone()))
+        )
+        .await
+        .0,
+        404
+    );
+    let archived_row = &page["projects"][0]["threads"][0];
+    let archived_manage = format!("{archive}/archived");
+    let mut unconfirmed = change(archived_row, "delete");
+    unconfirmed["confirmed"] = json!(false);
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &archived_manage,
+            Some((&state.boot_id, unconfirmed))
+        )
+        .await
+        .0,
+        400
+    );
+    let restore = request(
+        &app,
+        &token,
+        &archived_manage,
+        Some((&state.boot_id, change(archived_row, "restore"))),
+    )
+    .await;
+    assert_eq!(restore, (200, json!({"ok":true})));
+    assert_eq!(
+        request(
+            &app,
+            &token,
+            &archived_manage,
+            Some((&state.boot_id, change(archived_row, "delete")))
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        request(&app, &token, &control, Some((&state.boot_id, attach)))
+            .await
+            .0,
+        404
+    );
+    // 同秒恢复后再次归档也要重新确认，随后仅删除此临时端点上的首个测试线程。
+    let active = get(&app, &token, &summary).await.1;
+    let row = active["projects"][0]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == key)
+        .unwrap();
+    let second = request(
+        &app,
+        &token,
+        &manage,
+        Some((&state.boot_id, change(row, "archive"))),
+    )
+    .await;
+    assert_eq!(second, (200, json!({"ok":true})));
+    let old = request(
+        &app,
+        &token,
+        &archived_manage,
+        Some((&state.boot_id, change(archived_row, "delete"))),
+    )
+    .await;
+    assert_eq!(old.0, 409);
+    let latest = get(&app, &token, &format!("{summary}?archived=true"))
+        .await
+        .1;
+    let current = &latest["projects"][0]["threads"][0];
+    assert_ne!(current["archiveRevision"], archived_row["archiveRevision"]);
+    let delete = request(
+        &app,
+        &token,
+        &archived_manage,
+        Some((&state.boot_id, change(current, "delete"))),
+    )
+    .await;
+    assert_eq!(delete, (200, json!({"ok":true})));
+    let after = get(&app, &token, &format!("{local}?archived=true")).await.1;
+    assert_eq!(after["tasks"], json!([]));
+    let active = get(&app, &token, &project).await.1;
+    let remaining = active["threads"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], *new_key);
+    fs::remove_file(path).unwrap();
+    assert_eq!(get(&app, &token, &read).await.0, 404);
+    drop(app);
+    drop(state);
+    fs::remove_dir_all(db).unwrap();
 }

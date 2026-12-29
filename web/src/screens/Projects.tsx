@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ProjectName, RemoteDetail, useRemoteProjects, type RemoteSelection, type Workspace } from "./RemoteProjects";
+import { ProjectName, RemoteDetail, updateRemoteArchive, useRemoteProjects, type RemoteSelection, type Workspace } from "./RemoteProjects";
 import { ArchiveScope, SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
@@ -46,6 +46,13 @@ export function Projects(props: ProjectProps) {
 
 type ProjectTask = ReturnType<typeof mergeTasks>[number] & { remote?: Workspace };
 
+// 多台主机和本机可能出现相同的线程 ID。确认框只绑定用户实际选中的版本。
+function selectionKey(row: ProjectTask) {
+  return row.remote
+    ? JSON.stringify([row.remote.id, row.id, row.cwd, row.archiveRevision])
+    : JSON.stringify([row.id]);
+}
+
 function ProjectList({ go, openTerminals, t, catalog, isActive, server }: ProjectProps) {
   const [detail, openDetail] = useState<RemoteSelection>();
   const [archiveMode, setArchiveMode] = useState(false);
@@ -57,13 +64,47 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   const active = useSource(online ? "/api/jmux/codex-tasks" : null, isActive && !archiveMode && !detail),
     saved = useSource(online ? "/api/jmux/codex-tasks/catalog" : null),
     library = useSource(online && archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
-  const [localOpen, setLocalOpen] = useState(new Map<string, boolean>());
+  const [opened, setOpened] = useState(new Map<string, boolean>());
   const [revealed, reveal] = useState("");
   const [archiving, setArchiving] = useState("");
   const [archiveError, setArchiveError] = useState("");
   const [archived, setArchived] = useState<Set<string>>(() => new Set());
   const touch = useRef<{x:number; y:number; id:string} | null>(null);
   const suppressClick = useRef(false);
+  const writingRemote = useRef(false);
+  function canManage(row: ProjectTask) {
+    if (row.externalRunning) return false;
+    const ws = row.remote;
+    if (!ws) return canArchive;
+    return remoteEnabled && server.capabilities.taskWrite === true &&
+      ws.available && ws.writable === true && ws.account === true && ws.archiveRead === true && ws.archiveWrite === true &&
+      !!row.archiveRevision && !!row.cwd && (row.status === "idle" || row.status === "notLoaded");
+  }
+  async function changeArchive(row: ProjectTask, action: "archive" | "restore" | "delete") {
+    if (archiving || writingRemote.current || !canManage(row) || selectionKey(row) !== revealed ||
+      archiveMode !== (action !== "archive")) return;
+    if (!row.remote) return action === "archive" ? archive(row.id) : manage(row.id, action);
+    writingRemote.current = true;
+    reveal(""); setArchiving(row.id); setArchiveError("");
+    try {
+      const result = await updateRemoteArchive(server, row.remote, row, action);
+      if (result === "changed") {
+        setArchiveError(t("远程会话已变化或正在运行，请核对列表后重试。", "Remote session changed or is running. Check the list and retry."));
+      } else if (result === "denied") {
+        setArchiveError(t("远程会话不可用，请检查连接和写入权限。", "Remote session unavailable. Check connectivity and write access."));
+      } else if (result === "unsupported") {
+        setArchiveError(t("此远程 Codex 版本不支持该操作。", "This version of remote Codex does not support this operation."));
+      }
+    } catch {
+      setArchiveError(action === "delete"
+        ? t("删除结果未确认，请核对远程会话和归档列表。", "Deletion not confirmed. Check remote sessions and the archive.")
+        : t("远程操作结果未确认，请核对会话和归档列表。", "Remote change not confirmed. Check sessions and the archive."));
+    } finally {
+      remote.refresh();
+      setArchiving("");
+      writingRemote.current = false;
+    }
+  }
   async function archive(id: string) {
     if (archiving || !canArchive) return;
     reveal(""); setArchiving(id); setArchiveError("");
@@ -121,7 +162,11 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
     if (!isActive) reveal("");
     if (!remoteEnabled) openDetail(undefined);
   }, [isActive, remoteEnabled]);
-  const selected = visible.find(row => !row.remote && row.id === revealed);
+  const selected = revealed ? visible.find(row => selectionKey(row) === revealed) : undefined;
+  const staleSelection = !!revealed && (!selected || (!!selected.remote && !canManage(selected)));
+  useEffect(() => {
+    if (staleSelection) reveal("");
+  }, [staleSelection]);
   const localGroups = new Map<string, ProjectTask[]>();
   const remoteGroups = new Map<string, ProjectTask[]>();
   for (const row of visible) {
@@ -132,13 +177,26 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
   }
   const names = projectLabels([...localGroups].map(([key, group]) => group[0].projectPath || key));
   type Group = { key: string; name: string; rows: ProjectTask[]; workspace?: Workspace };
-  const groups: Group[] = [...localGroups].map(([key, rows], index) => ({
+  const groups: (Group | {more: Workspace})[] = [...localGroups].map(([key, rows], index) => ({
     key, rows, name: names[index] || t("未分组", "Ungrouped"),
   }));
   for (const workspace of remote.projects) {
     const rows = remoteGroups.get(workspace.id) ?? [];
-    if (rows.length)
+    if (!workspace.account && rows.length) {
       groups.push({ key: workspace.id, name: workspace.label, rows, workspace });
+    } else if (workspace.account) {
+      const byPath = new Map<string, ProjectTask[]>();
+      for (const row of rows) {
+        if (!byPath.has(row.projectId)) byPath.set(row.projectId, []);
+        byPath.get(row.projectId)!.push(row);
+      }
+      const labels = projectLabels([...byPath.values()].map(project => project[0].projectPath || workspace.label));
+      let index = 0;
+      for (const [path, project] of byPath) {
+        groups.push({key:JSON.stringify([workspace.id, path]), name:labels[index++], rows:project, workspace});
+      }
+      if (remote.pages.get(workspace.id)?.data?.nextCursor) groups.push({more:workspace});
+    }
   }
   const firstSaved = archiveMode ? undefined : visible.find(item => !item.remote && item.stored);
   const first = useRef<HTMLButtonElement | null>(null);
@@ -208,7 +266,7 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         </button>}
       </div>}
       <ArchiveScope t={t} archived={archiveMode} disabled={(!online && !remote.supportsArchive) || !!archiving}
-        select={value => { setLocalOpen(new Map()); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
+        select={value => { setOpened(new Map()); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
       {archiveError && <p role="alert">{archiveError}</p>}
@@ -223,20 +281,29 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
       {!busy && !remote.loading && !groups.length && !failed && !remote.failed && !remote.incomplete && !remote.disconnected && (
         <p className="sub text-center">{t("没有匹配的任务", "No matches")}</p>
       )}
-      {groups.map(({ key, name, rows, workspace }) => {
-        const page = workspace ? remote.pages.get(key) : undefined;
-        const expanded = workspace ? page?.open === true : localOpen.get(key) ?? !compact;
+      {groups.map(group => {
+        if ("more" in group) {
+          const page = remote.pages.get(group.more.id);
+          return <button type="button" className="notice" key={"more:" + group.more.id}
+            disabled={page?.moreBusy} onClick={() => remote.more(group.more)}>
+            {page?.moreBusy ? t("正在读取…", "Loading…") : page?.moreError ? t("读取失败 · 重试", "Could not load · Retry") : t("更早会话", "Older sessions")}
+            {" · "}<bdi>{group.more.host}</bdi>
+          </button>;
+        }
+        const { key, name, rows, workspace } = group;
+        const page = workspace ? remote.pages.get(workspace.id) : undefined;
+        const section = (workspace ? "remote:" : "local:") + key;
+        const expanded = opened.get(section) ?? (!workspace && !compact);
         const states = rows.map(row => status(row.status));
         const signal = states.includes("wait") ? "wait" : states.includes("run") ? "run" : undefined;
-        const count = page?.data?.hasMore ? rows.length + "+" : rows.length;
+        const count = !workspace?.account && page?.data?.hasMore ? rows.length + "+" : rows.length;
         return (
-        <section className={workspace ? "project remote-project" : "project"} key={(workspace ? "remote:" : "local:") + key}>
+        <section className={workspace ? "project remote-project" : "project"} key={section}>
           <h3><button type="button" className="project-toggle"
-            title={workspace ? workspace.label + " · " + workspace.host : rows[0].projectPath || key}
+            title={workspace ? rows[0].projectPath + " · " + workspace.host : rows[0].projectPath || key}
             aria-expanded={expanded} onClick={() => {
               reveal("");
-              if (workspace) remote.toggle(workspace);
-              else setLocalOpen(previous => new Map(previous).set(key, !expanded));
+              setOpened(previous => new Map(previous).set(section, !expanded));
             }}>
             <ProjectName name={name} host={workspace?.host} t={t} />
             <span className="project-summary">
@@ -245,26 +312,42 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
               <Icon name="next" size={15} />
             </span>
           </button></h3>
-          {expanded && page?.data?.hasMore && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
+          {expanded && page?.data?.hasMore && !page.data.nextCursor && <p className="sub">{t("仅展示最近的会话。", "Showing recent sessions only.")}</p>}
           {expanded && rows.map((row) => {
             const state = status(row.status);
+            const actions = canManage(row);
+            const selection = selectionKey(row);
             const goal = goalLabel(row.goalStatus, t);
             const showGoal = row.goalOnly || (goal && state === "ready");
             const badge = row.externalRunning ? t("外部运行中", "Running externally")
               : showGoal ? goal : label(t)[state];
             return (
-              <div className="task-swipe" key={row.id} onTouchStart={e => { if (workspace || !canArchive || row.externalRunning) return; const p = e.touches[0]; touch.current = {x:p.clientX,y:p.clientY,id:row.id}; }} onTouchEnd={e => { const start = touch.current; touch.current = null; if (workspace || !start || start.id !== row.id) return; const p = e.changedTouches[0]; const dx = p.clientX - start.x, dy = p.clientY - start.y; if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) { reveal(dx < 0 ? row.id : ""); suppressClick.current = true; setTimeout(() => { suppressClick.current = false; }, 350); } }}>
+              <div className="task-swipe" key={row.id} onTouchStart={e => {
+                if (!actions || archiving) return;
+                const p = e.touches[0];
+                touch.current = {x:p.clientX,y:p.clientY,id:selection};
+              }} onTouchEnd={e => {
+                const start = touch.current; touch.current = null;
+                if (!actions || archiving || !start || start.id !== selection) return;
+                const p = e.changedTouches[0];
+                const dx = p.clientX - start.x, dy = p.clientY - start.y;
+                if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  reveal(dx < 0 ? selection : "");
+                  suppressClick.current = true;
+                  setTimeout(() => { suppressClick.current = false; }, 350);
+                }
+              }}>
               <button
                 className="task-card"
                 data-id={row.id}
                 ref={row === firstSaved ? first : null}
                 onClick={() => {
-                  if (suppressClick.current) return;
+                  if (suppressClick.current || archiving) return;
                   if (workspace) {
                     if (!archiveMode && workspace.conversation === true && workspace.writable === true && server.capabilities.taskWrite)
                       go("codex-remote/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(row.id));
                     else openDetail({ workspace, thread: row, archived: archiveMode });
-                  } else if (archiveMode) reveal(row.id);
+                  } else if (archiveMode) reveal(selection);
                   else go("codex-task/" + encodeURIComponent(row.id));
                 }}
               >
@@ -294,28 +377,29 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
                   {!archiveMode && <Badge state={state}>{badge}</Badge>}
                 </span>
               </button>
-              {!workspace && canArchive && !row.externalRunning && <button type="button" className="session-more"
+              {actions && <button type="button" className="session-more"
                 aria-label={t("更多操作", "Actions")} aria-haspopup="dialog" disabled={!!archiving}
-                onClick={() => reveal(row.id)}><Icon name="more" size={18} /></button>}
+                onClick={() => reveal(selection)}><Icon name="more" size={18} /></button>}
               </div>
             );
           })}
         </section>
         );
       })}
-      {isActive && selected && archiveMode && !canArchive && <Panel sheet label={t("归档详情","Archive details")} close={() => reveal("")}>
+      {isActive && selected && !selected.remote && archiveMode && !canArchive && <Panel sheet label={t("归档详情","Archive details")} close={() => reveal("")}>
         <h2>{selected.title || selected.id}</h2>
         <p>{selected.projectPath}</p>
         <code>{selected.id}</code>
         <p>{t("已归档 · 只读", "Archived · Read only")}</p>
         <button onClick={() => reveal("")}>{t("关闭","Close")}</button>
       </Panel>}
-      {isActive && selected && !selected.externalRunning && canArchive && <SessionActions key={selected.id} t={t}
-        title={selected.agentNickname || selected.title || selected.id} subtitle={selected.projectPath || "—"}
+      {isActive && selected && canManage(selected) && <SessionActions key={revealed} t={t}
+        title={selected.agentNickname || selected.title || selected.id}
+        subtitle={selected.remote ? selected.remote.host + " · " + selected.cwd : selected.projectPath || "—"}
         close={() => reveal("")} actions={archiveMode ? [
-          { icon:"restore", label:t("恢复", "Restore"), run:() => void manage(selected.id, "restore") },
-          { icon:"trash", label:t("删除", "Delete"), confirm:t("永久删除这条 Codex 会话？此操作无法撤销。", "Permanently delete this Codex session?"), run:() => void manage(selected.id, "delete") },
-        ] : [{ icon:"archive", label:t("归档", "Archive"), run:() => void archive(selected.id) }]} />}
+          { icon:"restore", label:t("恢复", "Restore"), run:() => void changeArchive(selected, "restore") },
+          { icon:"trash", label:t("删除", "Delete"), confirm:t("永久删除这条 Codex 会话？此操作无法撤销。", "Permanently delete this Codex session?"), run:() => void changeArchive(selected, "delete") },
+        ] : [{ icon:"archive", label:t("归档", "Archive"), run:() => void changeArchive(selected, "archive") }]} />}
       {(archiveMode ? [library] : [active, saved]).map(
         (source, i) =>
           source.failed && (

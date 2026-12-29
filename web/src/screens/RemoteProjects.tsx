@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Translate } from "../app/shell";
 import { Conversation, type Draft } from "./Conversation";
 import type { Overlay } from "../features/Tools";
@@ -6,6 +6,7 @@ import { DownloadEnabled } from "../features/WorkspaceFile";
 import { Icon } from "../design/kit";
 import { mergeTasks } from "../features/tasks";
 import { read, type Server } from "../transport/read";
+import { headers } from "../transport/task";
 import { RemoteControl, RemoteMessages, messages } from "./RemoteControl";
 import "./remote-projects.css";
 
@@ -19,9 +20,11 @@ export type Workspace = {
   writable?: boolean;
   conversation?: boolean;
   archiveRead?: boolean;
+  archiveWrite?: boolean;
   platform?: string;
+  account?: boolean;
 };
-type Thread = { id: string; title?: string; status?: string; updatedAt?: number };
+type Thread = { id: string; title?: string; status?: string; updatedAt?: number; cwd?: string; archiveRevision?: string };
 
 // 仅将已列出的标识作为单个路径段使用。主机、目录、标题与消息正文只作显示。
 function validId(id: unknown) {
@@ -51,7 +54,7 @@ function workspaces(data: { workspaces: Workspace[] }) {
     throw Error();
   return list;
 }
-function threads(data: { threads: Thread[]; hasMore: boolean }) {
+function threads(data: { threads: Thread[]; hasMore: boolean; nextCursor?: string | null; archived?: boolean }) {
   const list = data.threads;
   if (
     !Array.isArray(list) ||
@@ -60,6 +63,7 @@ function threads(data: { threads: Thread[]; hasMore: boolean }) {
         validId(row.id) &&
         typeof row.title === "string" &&
         typeof row.status === "string" &&
+        (row.cwd == null || typeof row.cwd === "string") &&
         Number.isFinite(row.updatedAt),
     ) ||
     new Set(list.map((row) => row.id)).size !== list.length ||
@@ -67,8 +71,12 @@ function threads(data: { threads: Thread[]; hasMore: boolean }) {
   )
     throw Error();
   return {
-    threads: list.map(({ id, title, status, updatedAt }) => ({ id, title, status, updatedAt })),
+    threads: list.map(({ id, title, status, updatedAt, cwd, archiveRevision }) => ({
+      id, title, status, updatedAt, cwd,
+      archiveRevision: typeof archiveRevision === "string" && /^[a-f0-9]{64}$/.test(archiveRevision) ? archiveRevision : undefined,
+    })),
     hasMore: data.hasMore,
+    nextCursor: data.hasMore && typeof data.nextCursor === "string" ? data.nextCursor : undefined,
   };
 }
 function useRemote<T, U>(
@@ -98,8 +106,33 @@ function useRemote<T, U>(
   return result?.key === key || (keepCurrent && result?.path === path && result?.data) ? result : undefined;
 }
 
-type Page = { open: boolean; data?: ReturnType<typeof threads>; failed?: boolean };
+type Page = {
+  data?: ReturnType<typeof threads>;
+  failed?: boolean;
+  moreBusy?: boolean;
+  moreError?: boolean;
+  cursors?: Set<string>;
+};
 export type RemoteSelection = { workspace: Workspace; thread: Thread; archived?: boolean };
+
+export async function updateRemoteArchive(server: Server, workspace: Workspace, thread: Thread, action: "archive" | "restore" | "delete") {
+  const path = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + "/archived";
+  // 不复用本机控制视图，不重放结果未知的写请求。
+  const response = await fetch(path, {
+    method: "POST", headers: headers(server), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(45000),
+    body: JSON.stringify({
+      action, expectedRoot: thread.cwd, archiveRevision: thread.archiveRevision, operationId: crypto.randomUUID(),
+      ...(action === "delete" ? {confirmed: true} : {}),
+    }),
+  });
+  if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
+  if (response.status === 409) return "changed";
+  if ([401, 403, 404].includes(response.status)) return "denied";
+  const data = await response.json();
+  if (!response.ok && data?.code === "CODEX_UNSUPPORTED") return "unsupported";
+  if (!response.ok || data?.ok !== true) throw Error();
+  return "ok";
+}
 
 type Summary = { archived?: boolean; projects: (Parameters<typeof threads>[0] & { id: string })[] };
 
@@ -109,13 +142,17 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   // 按标签隔离结果。切换当次渲染就丢弃旧行，不能等待 effect 清空。
   const [snapshot, save] = useState({archived, pages: new Map<string, Page>()});
   const pages = snapshot.archived === archived ? snapshot.pages : new Map<string, Page>();
+  const requestMore = useRef<((project: Workspace, cursor: string) => void) | undefined>(undefined);
   const projects = (directory?.data ?? []).filter(p => !archived || (p.archiveRead === true && !!p.hostKey));
   function setPages(change: (old: Map<string, Page>) => Map<string, Page>) {
     save(old => ({archived, pages:change(old.archived === archived ? old.pages : new Map())}));
   }
 
   useEffect(() => {
-    if (!enabled) save({archived, pages:new Map()});
+    if (!enabled || snapshot.archived !== archived) save({archived, pages:new Map()});
+    if (enabled && !polling && [...pages.values()].some(page => page.moreBusy)) {
+      setPages(old => new Map([...old].map(([id, page]) => [id, {...page, moreBusy:false}])));
+    }
     if (!polling || !directory?.data) return;
 
     // 只按服务端标识分组。同名主机、目录和线程都可能属于不同的授权范围。
@@ -127,14 +164,20 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
       group.push(p);
       groups.set(key(p), group);
     }
-    const queue = new Set<string>();
+    const queue = new Map<string, string | undefined>();
     const active = new Map<string, AbortController>();
-    async function fetchGroup(group: Workspace[], signal: AbortSignal) {
+    // 浏览历史页时保留当前批次的游标，显式刷新才重取首页。
+    const browsing = new Set(projects.filter(p => pages.get(p.id)?.cursors).map(key));
+    async function fetchGroup(group: Workspace[], signal: AbortSignal, cursor?: string) {
       const first = group[0];
       const id = encodeURIComponent(first.id);
       const result = new Map<string, ReturnType<typeof threads>>();
-      if (!first.hostKey) {
-        const data = await read<Parameters<typeof threads>[0]>(base + "/" + id, signal);
+      if (!first.hostKey || cursor) {
+        const params = new URLSearchParams();
+        if (cursor) params.set("cursor", cursor);
+        if (archived) params.set("archived", "true");
+        const data = await read<Parameters<typeof threads>[0]>(base + "/" + id + (params.size ? "?" + params : ""), signal);
+        if ((data.archived === true) !== archived) throw Error();
         return result.set(first.id, threads(data));
       }
       const data = await read<Summary>(base + "/summary/" + id + (archived ? "?archived=true" : ""), signal);
@@ -146,18 +189,31 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
       }
       return result;
     }
-    async function run(name: string, group: Workspace[]) {
+    async function run(name: string, group: Workspace[], cursor?: string) {
       const controller = new AbortController();
       active.set(name, controller);
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
-      const result = await fetchGroup(group, signal).catch(() => undefined);
+      const result = await fetchGroup(group, signal, cursor).catch(() => undefined);
       if (controller.signal.aborted) return;
       // 整个主机失联或返回缺项时清除旧状态，避免把失联误报成空项目。
       setPages(old => {
         const next = new Map(old);
         for (const p of group) {
           const data = result?.get(p.id);
-          next.set(p.id, { open: old.get(p.id)?.open === true, data, failed: !data });
+          if (!cursor) {
+            if (!browsing.has(name)) next.set(p.id, { data, failed: !data });
+            continue;
+          }
+          const page = old.get(p.id);
+          if (!page?.data || page.data.nextCursor !== cursor) continue;
+          const cursors = new Set(page.cursors).add(cursor);
+          if (!data || (data.hasMore && (!data.nextCursor || cursors.has(data.nextCursor)))) {
+            next.set(p.id, {...page, moreBusy:false, moreError:true});
+            continue;
+          }
+          const rows = new Map(page.data.threads.map(row => [row.id, row]));
+          for (const row of data.threads) if (!rows.has(row.id)) rows.set(row.id, row);
+          next.set(p.id, {cursors, data:{...data, threads:[...rows.values()]}});
         }
         return next;
       });
@@ -166,38 +222,42 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     }
     function drain() {
       if (document.hidden) return;
-      for (const name of queue) {
+      for (const [name, cursor] of queue) {
         if (active.size >= 2) break;
+        if (active.has(name)) continue;
         queue.delete(name);
-        void run(name, groups.get(name)!);
+        void run(name, groups.get(name)!, cursor);
       }
     }
-    function load(p: Workspace) {
+    requestMore.current = (p, cursor) => {
       const name = key(p);
-      if (groups.has(name) && !active.has(name)) queue.add(name);
+      if (!groups.has(name) || !p.account) return;
+      browsing.add(name);
+      setPages(old => new Map(old).set(p.id, {...old.get(p.id), moreBusy:true, moreError:false}));
+      queue.set(name, cursor);
       drain();
-    }
+    };
     function poll() {
       if (document.hidden) return;
-      for (const group of groups.values()) load(group[0]);
+      for (const name of groups.keys()) {
+        if (!active.has(name) && !browsing.has(name)) queue.set(name, undefined);
+      }
       drain();
     }
     poll();
     const timer = archived ? undefined : window.setInterval(poll, 12000);
     document.addEventListener("visibilitychange", poll);
     return () => {
+      requestMore.current = undefined;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
       for (const controller of active.values()) controller.abort();
     };
   }, [enabled, polling, directory?.data, archived]);
 
-  function toggle(project: Workspace) {
-    const { id } = project;
-    setPages(old => {
-      const previous = old.get(id);
-      return new Map(old).set(id, { ...previous, open: !previous?.open });
-    });
+  function more(project: Workspace) {
+    const page = pages.get(project.id);
+    if (page?.data?.nextCursor && !page.moreBusy) requestMore.current?.(project, page.data.nextCursor);
   }
 
   const tasks = projects.flatMap(workspace => {
@@ -205,20 +265,20 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     // 各工作区独立合并，相同线程标识也不会跨主机或并入本地数据。
     return mergeTasks(list, []).map((row) => ({
       ...row,
-      projectPath: workspace.label,
+      projectPath: (workspace.account && row.projectPath) || workspace.label,
       alias: workspace.host,
       remote: workspace,
     }));
   });
   return {
-    projects, tasks, pages, toggle,
+    projects, tasks, pages, more,
     supportsArchive: directory?.data?.some(p=>p.archiveRead === true),
     disconnected: projects.some(p=>!p.available),
     incomplete: projects.some(p=>pages.get(p.id)?.failed),
     failed: directory?.failed,
     loading: enabled && (!directory || projects.some(p=>p.available && !pages.get(p.id)?.data && !pages.get(p.id)?.failed)),
     refresh: () => {
-      setPages(old => new Map([...old].filter(([, p]) => p.open).map(([id]) => [id, { open: true }])));
+      setPages(() => new Map());
       reload(n => n + 1);
     },
   };
@@ -254,6 +314,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
   selection: RemoteSelection; server: Server; t: Translate; back: () => void;
 }) {
   const { workspace, thread, archived } = selection;
+  const scope = (cwd?: string) => <ProjectName name={(workspace.account && cwd) || workspace.label} host={workspace.host} t={t}/>;
   const [version, refresh] = useState(0);
   const [released, leave] = useState(false);
   const detail = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + (archived ? "?archived=true" : "");
@@ -270,7 +331,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
     <div className="min-w-0 flex-1">
       <h1 className="truncate">{thread.title || t("未命名会话", "Untitled session")}</h1>
       <div className="scope-label">
-        <ProjectName name={workspace.label} host={workspace.host} t={t} />
+        {scope(thread.cwd)}
       </div>
     </div>
   </>;
@@ -279,7 +340,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
       <Conversation key={detail} id={thread.id} server={server} t={t} back={back} {...controls}
         remote={{workspace:workspace.id, platform:workspace.platform, label:workspace.label, host:workspace.host,
           fromAgent:controls.fromAgent,
-          scope:<ProjectName name={workspace.label} host={workspace.host} t={t}/>}} />
+          scope}} />
     </DownloadEnabled.Provider>;
   }
   if (controlling) return (

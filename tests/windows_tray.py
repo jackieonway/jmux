@@ -114,14 +114,8 @@ def capture(h,name):
 def check_tray(binary,tmp):
     env=env_for(tmp)
     port=free_port()
-    codex=Path(tmp)/".codex"
-    codex.mkdir()
-    remote={"remote-projects":[{"hostId":h,"remotePath":"/project"} for h in ("first","second")],
-            "codex-managed-remote-connections":[dict(hostId=h,hostname="user@"+h+".invalid",displayName=h,
-            source="codex-managed",sshPort=22,identity=r"C:\fixture\test") for h in ("first","second")]}
-    (codex/".codex-global-state.json").write_text(json.dumps(remote),encoding="utf8")
     subprocess.run([binary,"setup","--no-service","--origin","https://jmux.test","--rp-id","jmux.test",
-                    "--workspace",tmp,"--port",port],env=env,cwd=tmp,check=True,capture_output=True)
+                    "--port",port,"--workspace",tmp],env=env,cwd=tmp,check=True,capture_output=True)
     proc=start(binary,env,"tray","--native","--autostart")
     try:
         h=wait(lambda:windows(proc.pid))[0]
@@ -140,7 +134,7 @@ def check_tray(binary,tmp):
         for enabled in (1,0):
             invoke(h,109)
             checkbox=wait(lambda:user.GetDlgItem(h,214))
-            assert text(h,206)==tmp
+            assert not user.GetDlgItem(h,206)
             assert user.SendMessageW(checkbox,0xf0,0,0)==1-enabled
             user.SendMessageW(checkbox,0xf1,enabled,0)
             invoke(h,201)
@@ -158,18 +152,6 @@ def check_tray(binary,tmp):
         capture(h,"network")
         invoke(h,111)
         wait(lambda:port in text(h,105))
-        invoke(h,401)
-        wait(lambda:"first" in text(h,410))
-        assert text(h,408)==tmp
-        invoke(h,405)
-        wait(lambda:"只读" in text(h,410))
-        assert user.SendMessageW(user.GetDlgItem(h,403),0x186,1,0)==1
-        invoke(h,406)
-        wait(lambda:"second" in text(h,410) and "允许控制" in text(h,410))
-        capture(h,"projects")
-        invoke(h,111)
-        wait(lambda:port in text(h,105))
-        assert "JMUX_CODEX_REMOTE" not in (Path(tmp)/"JMux/data/jmux.env").read_text(encoding="utf8")
         invoke(h,501)
         wait(lambda:user.GetDlgItem(h,504))
         invoke(h,504)

@@ -12,7 +12,8 @@ type RemoteRoot = {
   label: string;
   available: boolean;
   writable: boolean;
-  platform: "windows" | "linux";
+  platform: "windows" | "linux" | "unknown";
+  account?: boolean;
 };
 type Root = { id?: string; path: string; remote?: RemoteRoot };
 export type Selection = {
@@ -56,7 +57,7 @@ function useQuery<T>(url: string, retry = 0) {
     if (!url) return;
     const c = new AbortController();
     const timer = setTimeout(() => {
-      read<T>(url, AbortSignal.any([c.signal, AbortSignal.timeout(8000)]))
+      read<T>(url, AbortSignal.any([c.signal, AbortSignal.timeout(url.startsWith(remoteBase) ? 25000 : 8000)]))
         .then(data => { if (!c.signal.aborted) setReply({ key, data }); })
         .catch(() => { if (!c.signal.aborted) setReply({ key }); });
     }, 150);
@@ -103,7 +104,8 @@ function Folders({ root, windows, t, back, choose, initialPath }: {
   const [hidden, toggle] = useState(false);
   const [retry, refresh] = useState(0);
   const move = (value: string) => { setPrefix(value); search(""); paginate(0); };
-  const inScope = (path: string) => typeof path === "string" && (!root || contains(root.path, path, windows));
+  const inScope = (path: string) => typeof path === "string" && (!root ||
+    contains(root.remote?.account ? (windows ? drive(path) : "/") : root.path, path, windows));
   const permitted = prefix === "~" || (!!prefix && inScope(prefix));
   const reply = useQuery<{data: Page}>(permitted ? directoryUrl(windows, root, prefix, query, page, hidden) : "", retry);
   const data = reply?.data?.data;
@@ -133,7 +135,7 @@ function Folders({ root, windows, t, back, choose, initialPath }: {
     </label>
     <div className="workspace-nav">
       <button type="button" onClick={() => move("~")}>{t("主目录", "Home")}</button>
-      {!windows && (!root || root.path === "/") && <button type="button" onClick={() => move("/")}>{t("根目录 /", "Root /")}</button>}
+      {!windows && (!root || root.path === "/" || root.remote?.account) && <button type="button" onClick={() => move("/")}>{t("根目录 /", "Root /")}</button>}
       <button type="button" disabled={!valid || !parent || !inScope(parent)} onClick={() => parent && move(parent)}>{t("上一级", "Parent")}</button>
       <button type="button" aria-pressed={hidden} onClick={() => { toggle(!hidden); paginate(0); }}>{t("隐藏目录", "Hidden folders")}</button>
     </div>
@@ -183,6 +185,25 @@ function Roots({ roots, windows, drives, t, choose }: {
   </>;
 }
 
+function RemoteAccount({ remote, t, choose }: { remote: RemoteRoot; t: Translate; choose: (s: Selection) => void }) {
+  const [path, setPath] = useState("");
+  const [retry, refresh] = useState(0);
+  const probe = useQuery<{data: Page}>(remoteUrl(remote.id) + "/directories?view=drives", retry);
+  const data = probe?.data?.data;
+  if (!probe) return <p role="status">{t("正在读取目录…", "Loading directories…")}</p>;
+  if (!data || (data.platform !== "windows" && data.platform !== "linux") || typeof data.home !== "string" ||
+    !Array.isArray(data.drives)) return <ErrorRow remote t={t} retry={() => refresh(n => n + 1)}/>;
+  const windows = data.platform === "windows";
+  const root: Root = {id: remote.id, path: data.home, remote: {...remote, platform: data.platform}};
+  if (!windows || path) return <Folders root={root} windows={windows} t={t} choose={choose}
+    initialPath={path || "~"} back={windows ? () => setPath("") : undefined}/>;
+  return <>
+    <button type="button" className="directory-back" onClick={() => setPath("~")}>{t("主目录", "Home")}</button>
+    <DrivePicker roots={data.drives.filter(letter => typeof letter === "string" && drive(letter)).map(letter => ({path:drive(letter)}))}
+      t={t} select={disk => setPath(disk.path)} partial={setPath}/>
+  </>;
+}
+
 function Remote({ t, choose }: { t: Translate; choose: (s: Selection) => void }) {
   const [host, setHost] = useState("");
   const [retry, refresh] = useState(0);
@@ -191,22 +212,24 @@ function Remote({ t, choose }: { t: Translate; choose: (s: Selection) => void })
   if (!result) return <p role="status">{t("正在读取远程主机…", "Loading remote hosts…")}</p>;
   if (!Array.isArray(rows)) return <ErrorRow remote retry={() => refresh(n=>n+1)} t={t}/>;
   const usable = rows.filter(r => r?.available === true && r.writable === true && typeof r.id === "string" && r.id && typeof r.host === "string" && r.host &&
-    typeof r.path === "string" && (r.platform === "linux" ? r.path.startsWith("/") : r.platform === "windows" && drive(r.path)));
-  const hosts = Array.from(new Set(rows.map(r=>r?.host).filter(name => typeof name === "string" && name)));
-  const projects = usable.filter(r => r.host === host);
+    (r.account === true || (typeof r.path === "string" && (r.platform === "linux" ? r.path.startsWith("/") : r.platform === "windows" && drive(r.path)))));
+  const hostId = (r: RemoteRoot) => r.account === true ? r.id : r.host;
+  const hosts = new Map(rows.filter(r => typeof r?.host === "string" && r.host).map(r => [hostId(r), r.host]));
+  const projects = usable.filter(r => hostId(r) === host);
   return <>
     <label className="directory-host">{t("远程主机", "Remote host")}
       <select value={host} onChange={e => setHost(e.target.value)}>
         <option value="" disabled>{t("请选择主机", "Select a host")}</option>
-        {hosts.map(name => {
-          const available = usable.some(r => r.host === name);
-          return <option key={name} value={name} disabled={!available}>{name}{available ? "" : t(" · 不可创建", " · Unavailable")}</option>;
+        {Array.from(hosts, ([id, name]) => {
+          const available = usable.some(r => hostId(r) === id);
+          return <option key={id} value={id} disabled={!available}>{name}{available ? "" : t(" · 不可创建", " · Unavailable")}</option>;
         })}
       </select>
     </label>
     {!usable.length && <p role="status">{t("没有允许创建任务的远程工作区。请检查连接、服务版本和写入授权。", "No writable remote workspace. Check connectivity, version and permissions.")}</p>}
-    {projects.length > 0 && <Roots key={host} t={t} choose={choose} windows={projects[0].platform==="windows"}
-      roots={projects.map(remote=>({id:remote.id, path:remote.path, remote}))}/>}
+    {projects[0]?.account ? <RemoteAccount key={projects[0].id} remote={projects[0]} t={t} choose={choose}/>
+      : projects.length > 0 && <Roots key={host} t={t} choose={choose} windows={projects[0].platform==="windows"}
+        roots={projects.map(remote=>({id:remote.id, path:remote.path, remote}))}/>}
   </>;
 }
 

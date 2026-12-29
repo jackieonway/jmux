@@ -5,6 +5,7 @@ const now = Date.UTC(2026, 11, 26, 9);
 let preferences = true,
   capture = "off",
   source = "ok",
+  codexSample,
   reason,
   conflict = false;
 const edits = [];
@@ -31,10 +32,55 @@ await run(
     await page.locator("#claude0").waitFor();
     assert.match(await page.locator("#claude0").innerText(), /临界/);
     assert.match(await page.locator("#codex0").innerText(), /已用尽/);
+    assert.match(await page.locator("#codex0").innerText(), /剩余 0\.0%/);
+    assert.equal(await page.locator("#codex0 h2").innerText(), "Codex · 5小时");
+    await page.getByText(/Codex · 实时查询 · .*09:00:00/).waitFor();
     for (const id of ["codex", "claude"]) {
       assert.match(await page.locator("#" + id + "0").innerText(), /10:00:00/);
       assert.match(await page.locator("#" + id + "1").innerText(), /过期/);
+      assert.doesNotMatch(await page.locator("#" + id + "1").innerText(), /%|距重置|已用尽/);
     }
+    await page.setViewportSize({ width: 320, height: 640 });
+    codexSample = {
+      state: "ok", source: "rollout", capturedAt: now - 60000,
+      windows: [
+        { id: "primary", windowMinutes: 300, usedPercent: 23.5, resetsAt: now + 3600000 },
+        { id: "secondary", windowMinutes: 10080, usedPercent: 57, resetsAt: now + 90000000 },
+      ],
+    };
+    await btn("刷新").click();
+    await page.getByText(/Codex · 本地记录 · .*08:59:00/).waitFor();
+    assert.equal(await page.locator("#codex0 h2").innerText(), "Codex · 5小时");
+    assert.equal(await page.locator("#codex1 h2").innerText(), "Codex · 7天");
+    assert.match(await page.locator("#codex0").innerText(), /已用 23\.5%[\s\S]*剩余 76\.5%/);
+    assert.match(await page.locator("#codex1").innerText(), /已用 57\.0%[\s\S]*剩余 43\.0%/);
+    assert.match(await page.locator("#codex1").innerText(), /重置时间 · .*27.*10:00:00/);
+    codexSample = {
+      state: "ok", source: "rollout", capturedAt: now - 901000,
+      windows: [
+        { id: "primary", usedPercent: 100, resetsAt: now + 300000 },
+        { id: "secondary", usedPercent: 99, expired: true, resetsAt: now + 600000 },
+      ],
+    };
+    await btn("刷新").click();
+    await page.getByText(/Codex · 本地记录 · .*08:44:59/).waitFor();
+    assert.match(await page.locator("#codex0").innerText(), /已过期/);
+    assert.doesNotMatch(await page.locator("#codex0").innerText(), /%|距重置|已用尽/);
+    assert.match(await page.locator(".metrics button[data-state=error]").innerText(), /Claude/);
+    codexSample.capturedAt = now;
+    codexSample.windows[0] = { id: "primary", usedPercent: 38, exhausted: true };
+    await btn("刷新").click();
+    await page.getByText(/Codex · 本地记录 · .*09:00:00/).waitFor();
+    const limited = await page.locator("#codex0").innerText();
+    assert.match(limited, /已限流/);
+    assert.match(limited, /已用 38\.0%/);
+    assert.match(limited, /剩余 62\.0%/);
+    assert.match(limited, /重置时间 · 未知/);
+    assert.doesNotMatch(limited, /已用尽|距重置/);
+    assert.equal(await page.locator("#codex0 h2").innerText(), "Codex · 主窗口");
+    assert.match(await page.locator("#codex1").innerText(), /已过期/);
+    assert(await page.locator(".metrics").evaluate(el => el.scrollWidth <= el.clientWidth));
+    codexSample = undefined;
     for (const [state, label] of [
       ["disabled", "未启用"],
       ["unauthorized", "未获授权"],
@@ -73,15 +119,36 @@ await run(
       assert(await page.locator(".metrics").evaluate(el=>el.scrollWidth<=el.clientWidth));
     }
     assert.equal(state.writes.length,0);
-    const en=await browser.newPage({locale:"en-US",viewport:{width:320,height:640}});
+    const en=await browser.newPage({locale:"en-US",timezoneId:"UTC",viewport:{width:320,height:640}});
     reason="provider_no_account";
     source="unsupported";
     await en.goto(base+"/#/status");
     await en.getByText(/Check your provider’s usage dashboard/).waitFor({timeout:5000});
     assert.equal(await en.locator("progress").count(),0);
     assert(await en.locator(".metrics").evaluate(el=>el.scrollWidth<=el.clientWidth));
+    source = "ok";
+    reason = undefined;
+    codexSample = {
+      state: "ok", source: "appServer", capturedAt: now,
+      windows: [
+        { id: "primary", windowMinutes: 300, usedPercent: 0, resetsAt: now + 3600000 },
+        { id: "secondary", windowMinutes: 10080, usedPercent: 99.99, resetsAt: now + 86400000 },
+      ],
+    };
+    await en.getByRole("button", { name: "Refresh", exact: true }).click();
+    await en.getByText(/Codex · Live query/).waitFor({timeout:5000});
+    assert.equal(await en.locator("#codex0 h2").innerText(), "Codex · 5h");
+    assert.equal(await en.locator("#codex1 h2").innerText(), "Codex · 7d");
+    const primary = await en.locator("#codex0").innerText();
+    assert.match(primary, /Used 0\.0%/);
+    assert.match(primary, /Remaining 100\.0%/);
+    assert.match(primary, /Resets in /);
+    assert.match(primary, /Reset time · .*10:00:00/);
+    assert.match(await en.locator("#codex1").innerText(), /Remaining <0\.1%/);
+    assert.doesNotMatch(await en.locator("#codex1").innerText(), /Exhausted/);
+    assert(await en.locator(".metrics").evaluate(el=>el.scrollWidth<=el.clientWidth));
     await en.close();
-    reason=undefined;
+    codexSample=undefined;
     await page.setViewportSize({width:390,height:844});
     await page.goto(base + "/#/settings");
     await btn("启用采集").click();
@@ -135,14 +202,14 @@ await run(
         state: source,
         capturedAt: now,
         windows: [
-          { id: "current", resetsAt: now + 3600000, usedPercent },
+          { id: "current", windowMinutes: 300, resetsAt: now + 3600000, usedPercent },
           { id: "ended", resetsAt: now - 5000, usedPercent: 71 },
         ],
       });
       return {
         generatedAt: now,
         system: { environment: "Windows x64" },
-        quotas: { claude: quota(93), codex: {...quota(100),reason} },
+        quotas: { claude: quota(93), codex: codexSample ?? {...quota(100),source:"appServer",reason} },
       };
     }
     if (path.endsWith("/claude-quota")) {

@@ -8,7 +8,7 @@ import {
 import { createRoot } from "react-dom/client";
 import {
   LayoutGrid,
-  FolderClosed,
+  Terminal,
   TabletSmartphone,
   Waypoints,
   ShieldCheck,
@@ -24,13 +24,12 @@ import {
   Copy,
   Pause,
   Play,
-  ArrowUpRight,
+  PanelsTopLeft,
   RefreshCw,
 } from "lucide-react";
 import Art from "./art";
 import logo from "../public/icon.svg?inline";
 import "./style.css";
-import { Workspace } from "./workspace";
 import {
   command,
   watchExit,
@@ -43,7 +42,7 @@ import { Agent, Title, Row, Toggle, IconButton, DeviceGlyph } from "./ui";
 
 const pages = [
   "概览",
-  "工作区",
+  "会话",
   "设备管理",
   "环境变量",
   "权限设置",
@@ -51,7 +50,7 @@ const pages = [
 ];
 const icons = [
   LayoutGrid,
-  FolderClosed,
+  Terminal,
   TabletSmartphone,
   Waypoints,
   ShieldCheck,
@@ -243,7 +242,6 @@ function Environment({
             type={number ? "number" : "text"}
             min={number ? 1 : undefined}
             max={number ? (key === "SERVER_PORT" ? 65535 : 8) : undefined}
-            required={key === "JMUX_WORKSPACE_HOME"}
             placeholder={placeholder}
             readOnly={locked}
           />
@@ -293,15 +291,9 @@ function Environment({
           {field("CLIENT_IP_HEADER", "客户端 IP 头")}
           {field("TRUSTED_PROXY_HOPS", "代理跳数", "1")}
         </div>
-        <Title>命令行与工作区</Title>
+        <Title>命令行</Title>
         <div className="panel form env-fields p-5">
           {field("JMUX_CLI_PATH", "CLI 搜索路径", "多个目录以分号分隔")}
-          {field("JMUX_WORKSPACE_HOME", "主工作区", "C:\\work")}
-          {field("JMUX_WORKSPACE_ROOTS", "附加工作区", "目录路径的 JSON 数组")}
-          {field("JMUX_WORKSPACE_DRIVES", "开放盘符", "C:,D:")}
-          {field("JMUX_CODEX_REMOTE_WORKSPACES", "远程浏览", "项目标识，以逗号分隔")}
-          {field("JMUX_CODEX_REMOTE_CONTROL", "远程控制", "项目标识，以逗号分隔")}
-          {field("JMUX_CODEX_REMOTE_ROOTS", "远程附加目录", "包含 workspaceId 和 path 的 JSON 数组")}
         </div>
         {data.overrides.length > 0 && (
           <p className="mt-4 break-all">启动环境覆盖　{data.overrides.join("、")}</p>
@@ -704,7 +696,7 @@ function App() {
           </button>
         )}
       </div>
-      <Title link="查看工作区" click={() => go(1)}>
+      <Title link="查看会话" click={() => go(1)}>
         本机会话 <em>{sessions.length}</em>
       </Title>
       {rows}
@@ -765,12 +757,7 @@ function App() {
       </div>
       <Title>关于 JMux</Title>
       <div className="panel">
-        <Row name={"Windows x64 · " + data.version} desc={data.tools}>
-          <button className="textlink" onClick={configure}>
-            首次配置
-            <ArrowUpRight size={16} />
-          </button>
-        </Row>
+        <Row name={"Windows x64 · " + data.version} desc={data.tools} />
         <Row name="诊断报告" desc={"数据目录　" + data.dataDir}>
           <button
             className="secondary"
@@ -798,7 +785,6 @@ function App() {
           origin,
           rp: (rp ?? data.rp).trim(),
           port: Number(fields.get("port")),
-          workspace: String(fields.get("workspace")).trim(),
         };
         if (ready)
           confirm(
@@ -858,16 +844,6 @@ function App() {
           onChange={(e) => setRp(e.target.value)}
         />
       </label>
-      <label>
-        主工作区（本机固定磁盘）
-        <input
-          name="workspace"
-          required
-          readOnly={data.overrides.includes("JMUX_WORKSPACE_HOME")}
-          defaultValue={data.env.JMUX_WORKSPACE_HOME}
-          placeholder="C:\work"
-        />
-      </label>
       {data.overrides.length > 0 && (
         <p>启动环境覆盖　{data.overrides.join("、")}</p>
       )}
@@ -918,17 +894,26 @@ function App() {
         <div className="right">
           {shell}
           <main key={page}>
-            {(!ready || page !== 1) && (
-              <header>
-                <h1>{ready ? pages[page] : "首次配置"}</h1>
-                {ready && (page === 0 || page === 2) && (
-                  <button className="primary" onClick={pair}>
-                    <Plus size={17} />
-                    配对设备
-                  </button>
-                )}
-              </header>
-            )}
+            <header>
+              <h1>{ready ? pages[page] : "首次配置"}</h1>
+              {ready && (page === 0 || page === 2) && (
+                <button className="primary" onClick={pair}>
+                  <Plus size={17} />
+                  配对设备
+                </button>
+              )}
+              {ready && page === 1 && (
+                <button
+                  className="secondary"
+                  onClick={() =>
+                    command({ op: "openDesktop" }).catch((e) => toast(String(e)))
+                  }
+                >
+                  <PanelsTopLeft size={16} />
+                  打开共享桌面
+                </button>
+              )}
+            </header>
             {error && !popup && !editing && (
               <p role="alert" className="mb-4">
                 {error}
@@ -939,11 +924,15 @@ function App() {
             ) : (
               [
                 home,
-                <Workspace
-                  sessions={rows}
-                  home={data.env.JMUX_WORKSPACE_HOME}
-                  notify={toast}
-                />,
+                <>
+                  <div className="panel">
+                    <Row name={data.computer} desc={data.bind + ":" + data.port}>
+                      {paused ? "手机访问已暂停" : "本机服务运行中"}
+                    </Row>
+                  </div>
+                  <Title>专用终端 <em>{sessions.length}</em></Title>
+                  {rows}
+                </>,
                 <>
                   <div className="panel">
                     {devices.length ? (

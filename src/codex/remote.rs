@@ -6,6 +6,7 @@ pub(crate) use control::control;
 pub(crate) use control::{prompt, resource};
 pub(super) use control::{Registry, Scope};
 pub(crate) use folders::{directories, models, start};
+mod archive;
 mod catalog;
 #[cfg(test)]
 mod live_test;
@@ -17,9 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-pub(crate) use catalog::{
-    choices, enabled, list_local, valid_allowlist, valid_extra_roots, Choice,
-};
+pub(crate) use catalog::{enabled, list_local};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -47,8 +46,13 @@ pub async fn threads(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(ws): Path<String>,
+    uri: Uri,
 ) -> Response {
-    serve(state, headers, Some(ws), None, false, None).await
+    let (archived, cursor) = match history_scope(&uri) {
+        Ok(value) => value,
+        Err(e) => return e.into_response(),
+    };
+    serve(state, headers, Some(ws), None, archived, cursor.as_deref()).await
 }
 pub async fn history(
     State(state): State<Arc<AppState>>,
@@ -163,7 +167,17 @@ async fn serve(
         if thread.as_deref().is_some_and(|s| !valid_id(s)) {
             return Err(denied());
         }
-        let data = query(project, thread.as_deref(), archived, cursor).await?;
+        if !project.account && thread.is_none() && (archived || cursor.is_some()) {
+            return Err(denied());
+        }
+        let data = query(
+            &state.codex.remote,
+            project,
+            thread.as_deref(),
+            archived,
+            cursor,
+        )
+        .await?;
         // 桌面若在读取期间删除或重新绑定此项目，丢弃响应。
         if !catalog::authorized(&state)
             .await?
@@ -186,6 +200,7 @@ async fn serve(
 }
 
 struct Row<'a> {
+    source: &'a Value,
     id: &'a str,
     public: Value,
     cwd: &'a str,
@@ -226,6 +241,18 @@ pub(crate) async fn summary(
     let fetch = async {
         let list = catalog::authorized(&state).await?;
         let first = list.iter().find(|p| p.id == ws).ok_or_else(denied)?;
+        if first.account {
+            let mut page = query(&state.codex.remote, first, None, archived, None).await?;
+            if !catalog::authorized(&state)
+                .await?
+                .iter()
+                .any(|p| p.id == ws)
+            {
+                return Err(denied());
+            }
+            page["id"] = json!(first.id);
+            return Ok(json!({"archived":archived,"projects":[page]}));
+        }
         let mut client = first.connect().await?;
 
         let projects: Vec<_> = list
@@ -245,7 +272,7 @@ pub(crate) async fn summary(
                     continue;
                 }
                 entries.extend(
-                    scoped_rows(&page, &p.id, paths, archived)?
+                    scoped_rows(&page, &p.id, Selection::Directories(paths), archived)?
                         .into_iter()
                         .map(|r| r.public),
                 );
@@ -302,14 +329,29 @@ fn remote_status(status: &Value) -> &'static str {
     }
 }
 
-fn rows<'a>(page: &'a Value, workspace: &str, paths: &[String]) -> Result<Vec<Row<'a>>, AppError> {
-    scoped_rows(page, workspace, paths, false)
+// 桌面会话索引带 UUID 以便精确回查当前账号，摘要再绑定主机、目录及归档状态。
+// 标识仅用于定位，读写前仍由同一远程连接重新核对成员关系。
+fn thread_key(workspace: &str, id: &str, cwd: &str, account: bool, archived: bool) -> String {
+    let scope = if archived { "archive" } else { "thread" };
+    if account {
+        let uuid = uuid::Uuid::parse_str(id).expect("validated thread UUID");
+        let hash = digest(json!([scope, workspace, cwd, uuid.to_string()]));
+        format!("{}{}", uuid.simple(), &hash[32..])
+    } else {
+        digest(json!([scope, workspace, id]))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Directories(&'a [String]),
+    Account { windows: bool },
 }
 
 fn scoped_rows<'a>(
     page: &'a Value,
     workspace: &str,
-    paths: &[String],
+    selection: Selection<'_>,
     archived: bool,
 ) -> Result<Vec<Row<'a>>, AppError> {
     let mut seen = HashSet::new();
@@ -318,7 +360,16 @@ fn scoped_rows<'a>(
         let id = t["id"].as_str()?;
         super::validate_thread_id(id).ok()?;
         let cwd = t["cwd"].as_str()?;
-        if !paths.iter().any(|allowed| allowed == cwd) || !seen.insert(id) {
+        let account = match selection {
+            Selection::Account { windows }
+                if folders::valid_path(cwd) && windows != cwd.starts_with('/') =>
+            {
+                true
+            }
+            Selection::Directories(paths) if paths.iter().any(|allowed| allowed == cwd) => false,
+            _ => return None,
+        };
+        if !seen.insert(id) {
             return None;
         }
         let title = t["name"]
@@ -329,15 +380,17 @@ fn scoped_rows<'a>(
             .chars()
             .take(200)
             .collect::<String>();
-        // 归档标识不能用于接入控制，即使原端刚刚恢复了该会话。
-        let scope = if archived { "archive" } else { "thread" };
-        let public = json!({
-            "id":digest(json!([scope,workspace,id])),
+        let mut public = json!({
+            "id":thread_key(workspace, id, cwd, account, archived),
             "title":title,
             "status":remote_status(&t["status"]),
             "updatedAt":t["updatedAt"].as_i64().unwrap_or(0)
         });
+        if account {
+            public["cwd"] = json!(cwd);
+        }
         Some(Row {
+            source: t,
             id,
             public,
             cwd,
@@ -351,45 +404,97 @@ fn list_params(cwd: &[String]) -> Value {
     json!({"cwd":cwd,"currentAccountOnly":true,"limit":100,"archived":false,"modelProviders":[],"sortKey":"updated_at"})
 }
 
-async fn query(
-    project: &catalog::Workspace,
-    thread: Option<&str>,
-    archived: bool,
-    cursor: Option<&str>,
-) -> Result<Value, AppError> {
-    let mut client = project.connect().await?;
+fn catalog_params(project: &catalog::Workspace, archived: bool) -> Value {
     let mut params = list_params(&project.paths);
     params["archived"] = json!(archived);
-    let mut found = None;
-    // 归档汇总可能跨页。只在同一连接、当前账号和相同归档状态中解析标识。
-    for _ in 0..if archived { 32 } else { 1 } {
+    if project.account {
+        params.as_object_mut().unwrap().remove("cwd");
+        params["sourceKinds"] = json!(crate::codex::THREAD_SOURCES);
+    }
+    params
+}
+
+fn selection<'a>(project: &'a catalog::Workspace, client: &transport::Connection) -> Selection<'a> {
+    if project.account {
+        Selection::Account {
+            windows: client.platform == "windows",
+        }
+    } else {
+        Selection::Directories(&project.paths)
+    }
+}
+
+async fn find_thread(
+    client: &mut transport::Connection,
+    project: &catalog::Workspace,
+    key: &str,
+    archived: bool,
+) -> Result<(String, String, bool), AppError> {
+    let mut params = catalog_params(project, archived);
+    if project.account {
+        let id = key
+            .get(..32)
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            .ok_or_else(denied)?;
+        params["includedThreadIds"] = json!([id.to_string()]);
+    }
+    // 显式项目的归档汇总可能跨页。桌面按 UUID 回查，匹配完整标识后才能读取或接入。
+    for _ in 0..if archived && !project.account { 32 } else { 1 } {
         let page = client.request("thread/list", params.clone()).await?;
-        let entries = scoped_rows(&page, &project.id, &project.paths, archived)?;
-        let Some(key) = thread else {
-            return Ok(
-                json!({"threads":entries.into_iter().map(|e|e.public).collect::<Vec<_>>(),"hasMore":page["nextCursor"].is_string()}),
-            );
-        };
+        let entries = scoped_rows(&page, &project.id, selection(project, client), archived)?;
         if let Some(row) = entries.iter().find(|e| e.public["id"] == key) {
-            found = Some((row.id.to_owned(), row.legacy));
-            break;
+            return Ok((row.id.to_owned(), row.cwd.to_owned(), row.legacy));
         }
         if !page["nextCursor"].is_string() || page["nextCursor"] == params["cursor"] {
             break;
         }
         params["cursor"] = page["nextCursor"].clone();
     }
-    let (id, legacy) = found.ok_or_else(denied)?;
+    Err(denied())
+}
+
+async fn query(
+    registry: &Registry,
+    project: &catalog::Workspace,
+    thread: Option<&str>,
+    archived: bool,
+    cursor: Option<&str>,
+) -> Result<Value, AppError> {
+    let mut client = project.connect().await?;
+    let mut params = catalog_params(project, archived);
+    let Some(key) = thread else {
+        if let Some(token) = cursor {
+            params["cursor"] = json!(token);
+        }
+        let page = client.request("thread/list", params).await?;
+        check_page(&page, cursor)?;
+        let mut rows = scoped_rows(&page, &project.id, selection(project, &client), archived)?;
+        if project.account && project.writable() {
+            let version = registry.archive_version(&project.id);
+            for row in &mut rows {
+                if let Some(revision) = archive::revision(row.source, &row.public["id"], version) {
+                    row.public["archiveRevision"] = json!(revision);
+                }
+            }
+        }
+        let mut result = json!({"threads":rows.into_iter().map(|e| e.public).collect::<Vec<_>>(),
+            "hasMore":page["nextCursor"].is_string()});
+        if project.account {
+            result["nextCursor"] = page["nextCursor"].clone();
+            result["archived"] = json!(archived);
+        }
+        return Ok(result);
+    };
+    let (id, cwd, legacy) = find_thread(&mut client, project, key, archived).await?;
     let (method, mut request) = history_params(&id, legacy, cursor);
     request["deferImages"] = json!(true);
     let turns = client.request(method, request).await?;
     check_page(&turns, cursor)?;
-    params["cursor"] = Value::Null;
     params["includedThreadIds"] = json!([id]);
     let after = client.request("thread/list", params).await?;
-    if !rows(&after, &project.id, &project.paths)?
+    if !scoped_rows(&after, &project.id, selection(project, &client), archived)?
         .iter()
-        .any(|r| r.id == id)
+        .any(|r| r.id == id && r.cwd == cwd && r.public["id"] == key)
     {
         return Err(denied());
     }
@@ -504,14 +609,38 @@ mod tests {
     }
 
     #[test]
+    fn unpinned_remote_thread_is_bound_to_host_directory_and_archive() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let page = json!({"data":[{"id":id,"cwd":"/unpinned/repo","historyMode":"paginated"},
+            {"id":uuid::Uuid::new_v4().to_string(),"cwd":"/user/.ssh"}]});
+        let selection = Selection::Account { windows: false };
+        let rows = scoped_rows(&page, "host", selection, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].public["cwd"], "/unpinned/repo");
+        assert!(!rows[0].legacy);
+        let key = rows[0].public["id"].as_str().unwrap();
+        assert!(valid_id(key));
+        assert_eq!(uuid::Uuid::parse_str(&key[..32]).unwrap().to_string(), id);
+        assert_ne!(key, thread_key("host", &id, "/unpinned/repo", true, true));
+        assert_ne!(key, thread_key("other", &id, "/unpinned/repo", true, false));
+        assert_ne!(key, thread_key("host", &id, "/another/repo", true, false));
+        assert!(
+            scoped_rows(&page, "host", Selection::Account { windows: true }, false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn remote_projection_is_workspace_scoped() {
         let id = uuid::Uuid::new_v4().to_string();
         let page = json!({"data":[{"cwd":"/repo/other","id":id,"preview":"private"},
             {"cwd":"/repo","id":id,"name":"A","status":{"type":"active","activeFlags":["waitingOnApproval"]},"other":"private"},
             {"cwd":"/repo","id":id},{"cwd":"/repo","id":"invalid"}]});
         assert_eq!(remote_status(&json!({"type":"notLoaded"})), "notLoaded");
-        let a = rows(&page, "a", &["/repo".into()]).unwrap();
-        let archived = scoped_rows(&page, "a", &["/repo".into()], true).unwrap();
+        let a = scoped_rows(&page, "a", Selection::Directories(&["/repo".into()]), false).unwrap();
+        let archived =
+            scoped_rows(&page, "a", Selection::Directories(&["/repo".into()]), true).unwrap();
         assert_ne!(archived[0].public["id"], a[0].public["id"]);
         assert!(archive_scope(&"/summary/a?archived=true".parse().unwrap()).unwrap());
         assert!(
@@ -522,7 +651,8 @@ mod tests {
         assert!(!a[0].public.to_string().contains("private"));
         assert_ne!(
             a[0].public["id"],
-            rows(&page, "b", &["/repo".into()]).unwrap()[0].public["id"]
+            scoped_rows(&page, "b", Selection::Directories(&["/repo".into()]), false).unwrap()[0]
+                .public["id"]
         );
         assert!(super::super::validate_thread_id(a[0].public["id"].as_str().unwrap()).is_err());
         let page = json!({"data":[{"items":[{"type":"agentMessage","text":"2"}]},{"items":[

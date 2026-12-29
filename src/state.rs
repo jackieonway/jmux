@@ -38,6 +38,9 @@ pub struct AppState {
     pub claude_refresh: tokio::sync::Mutex<()>,
     pub claude_models: Mutex<crate::tmux::ClaudeModelCache>,
     pub switched_models: Mutex<HashMap<String, (String, i64)>>,
+    pub recent_codex_turns: Mutex<std::collections::VecDeque<(i64, String, String)>>,
+    #[cfg(test)]
+    pub push_stub: Mutex<crate::push::Stub>,
     pub push_last_test: Mutex<HashMap<i64, i64>>,
     pub codex: CodexTasks,
     pub boot_config: DeploymentConfig,
@@ -73,6 +76,9 @@ impl AppState {
             claude_refresh: tokio::sync::Mutex::new(()),
             claude_models: Mutex::new(crate::tmux::ClaudeModelCache::default()),
             switched_models: Mutex::new(HashMap::new()),
+            recent_codex_turns: Default::default(),
+            #[cfg(test)]
+            push_stub: Default::default(),
             push_last_test: Mutex::new(HashMap::new()),
             codex: CodexTasks::new(),
             boot_config,

@@ -1,11 +1,13 @@
 //! Windows 独立终端宿主。一个进程持有一个 Job 和一个 ConPTY。
-//! P17 接管登记和退出确认完成前，HTTP 仍走进程内 Sessions::launch。
+//! 独立恢复通过显式配置启用，默认保留进程内策略。
+mod recovery;
 use super::{failed, AppError, Launch, Sessions};
 use crate::{conpty, windows_data};
 use hmac::{Hmac, Mac};
+pub(super) use recovery::{Recovery, Remote};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::{
     io,
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -36,21 +38,38 @@ struct Ticket {
     owner: i64,
     session: String,
     key: [u8; 32],
+    target: [u8; 32],
 }
 
 impl Ticket {
+    // 名称允许修改，初始提示不存储。账号、CLI、项目代次和线程绑定必须与原进程一致。
+    fn target(spec: &Launch, binding: Option<&super::codex::Binding>) -> io::Result<[u8; 32]> {
+        let material = serde_json::to_vec(&(
+            spec.user,
+            &spec.cli,
+            &spec.root,
+            &spec.cwd,
+            &spec.directory_id,
+            &spec.permission,
+            &spec.model,
+            &spec.effort,
+            binding,
+        ))?;
+        Ok(Sha256::digest(&material).into())
+    }
     fn name(&self) -> io::Result<String> {
         let id = Uuid::parse_str(&self.session).map_err(|_| io::ErrorKind::InvalidInput)?;
-        Ok(format!(r"\\.\pipe\jmux-pty-v1-{id}"))
+        Ok(format!(r"\\.\pipe\jmux-pty-v2-{id}"))
     }
 
     fn proof(&self, role: u8, server: &[u8; 32], client: &[u8; 32]) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("固定长度密钥");
-        mac.update(b"jmux-pty-v1");
+        mac.update(b"jmux-pty-v2");
         mac.update(&[role]);
         mac.update(self.instance.as_bytes());
         mac.update(&self.owner.to_le_bytes());
         mac.update(self.session.as_bytes());
+        mac.update(&self.target);
         mac.update(server);
         mac.update(client);
         mac
@@ -127,6 +146,7 @@ async fn relay(pipe: &mut NamedPipeServer, sessions: &Sessions, ticket: &Ticket)
         .connect(ticket.owner, &ticket.session)
         .map_err(|_| io::ErrorKind::NotConnected)?;
     pipe.write_u8(1).await?;
+    pipe.write_u32(terminal.terminal.pid).await?;
     let (mut input, mut output) = tokio::io::split(pipe);
     // read_exact 不可取消。把接收中的半帧保留到完整解析，输出不会打断它。
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -158,24 +178,27 @@ async fn relay(pipe: &mut NamedPipeServer, sessions: &Sessions, ticket: &Ticket)
 }
 
 async fn broker(ticket: Ticket) -> io::Result<()> {
+    let _running = windows_data::running_marker()?;
     let mut pipe = windows_data::private_pipe(&ticket.name()?)?;
     let sessions = Sessions::default();
     let id = Uuid::parse_str(&ticket.session).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let spec: Launch = timeout(START, async {
+    let (spec, thread): (Launch, Option<super::codex::Binding>) = timeout(START, async {
         pipe.connect().await?;
         ticket.accept(&mut pipe).await?;
         recv(&mut pipe).await
     })
     .await??;
-    if spec.user != ticket.owner {
+    if spec.user != ticket.owner || Ticket::target(&spec, thread.as_ref())? != ticket.target {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let slot = sessions
         .reserve_id(spec.user, id)
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    sessions
-        .launch_reserved(slot, spec)
-        .map_err(|_| io::ErrorKind::Other)?;
+    match thread {
+        Some(binding) => binding.launch(&sessions, slot, spec),
+        None => sessions.launch_reserved(slot, spec),
+    }
+    .map_err(|_| io::ErrorKind::Other)?;
     loop {
         let _ = relay(&mut pipe, &sessions, &ticket).await;
         pipe.disconnect()?;
@@ -217,6 +240,7 @@ pub(crate) struct Agent {
 #[derive(Debug)]
 pub(crate) struct Link {
     pipe: NamedPipeClient,
+    pid: u32,
     session: String,
 }
 
@@ -268,15 +292,19 @@ impl Agent {
         Ok(pipe)
     }
 
-    async fn open(&self, launch: Option<&Launch>) -> io::Result<Link> {
+    async fn open(
+        &self,
+        launch: Option<(&Launch, Option<&super::codex::Binding>)>,
+    ) -> io::Result<Link> {
         let mut pipe = self.dial().await?;
         if let Some(spec) = launch {
-            send(&mut pipe, spec).await?;
+            send(&mut pipe, &spec).await?;
         }
         if pipe.read_u8().await? != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Link {
+            pid: pipe.read_u32().await?,
             pipe,
             session: self.id().to_owned(),
         })
@@ -311,6 +339,7 @@ impl Sessions {
             owner: spec.user,
             session: (slot.1).1.to_string(),
             key: rand::random(),
+            target: Ticket::target(&spec, None).map_err(|_| failed())?,
         };
         let raw = serde_json::to_string(&ticket).map_err(|_| failed())?;
         let process = Arc::new(conpty::spawn_agent(&raw).map_err(|_| failed())?);
@@ -319,7 +348,7 @@ impl Sessions {
             ticket,
             process: process.clone(),
         };
-        let pipe = timeout(START, agent.open(Some(&spec)))
+        let pipe = timeout(START, agent.open(Some((&spec, None))))
             .await
             .map_err(|_| failed())?
             .map_err(|_| failed())?;

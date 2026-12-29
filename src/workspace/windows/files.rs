@@ -35,6 +35,63 @@ fn protected(path: &Path) -> bool {
         .any(|p| path == *p || path.strip_prefix(p).is_some_and(|s| s.starts_with('\\')))
 }
 
+// 启动时绑定额外 APK 目录。后续仅认可同一目录，且不授予列目录、预览其他格式或写入权限。
+pub(super) fn apk_roots() -> &'static [Root] {
+    static ROOTS: std::sync::OnceLock<Vec<Root>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let Some(value) = std::env::var_os("JMUX_APK_ROOTS") else {
+            return vec![];
+        };
+        std::env::split_paths(&value)
+            .filter_map(|raw| {
+                let path = local(raw.to_str()?)?;
+                if path.parent().is_none() || protected(&path) {
+                    return None;
+                }
+                let id = open(&path, "")?.id;
+                Some(Root { path, id })
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn transfer_path(
+    cwd: &str,
+    input: &str,
+) -> Result<(PathBuf, Option<Directory>), AppError> {
+    if let Ok(full) = within(cwd, input) {
+        return Ok((full, None));
+    }
+    let full = local(input).ok_or_else(unavailable)?;
+    if protected(&full)
+        || !full
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+    {
+        return Err(unavailable());
+    }
+    let root = apk_roots()
+        .iter()
+        .filter(|r| full.starts_with(&r.path))
+        .max_by_key(|r| r.path.components().count())
+        .ok_or_else(unavailable)?;
+    let pin = recheck(&root.path, "", &root.id).ok_or_else(unavailable)?;
+    Ok((full, Some(pin)))
+}
+
+pub(crate) fn same_asset(file: &File, path: &Path) -> bool {
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    identify(
+        file,
+        Path::new(&name.replace('/', "\\")),
+        &mut Sha256::new(),
+        false,
+    )
+    .is_some()
+}
+
 pub fn within(cwd: &str, input: &str) -> Result<PathBuf, AppError> {
     let base = local(cwd).ok_or_else(unavailable)?;
     let path = Path::new(input);

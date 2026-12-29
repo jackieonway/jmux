@@ -677,6 +677,7 @@ pub fn read_deployment_config_env() -> DeploymentConfigResult {
 pub fn require_production_config() -> Result<DeploymentConfig, Vec<String>> {
     #[cfg(windows)]
     if crate::workspace::windows::workspaces().is_none()
+        && !crate::windows_tray::automatic_projects()
         && std::env::var_os("JMUX_WORKSPACE_ROOTS").is_some()
     {
         return Err(vec![

@@ -17,6 +17,8 @@ use tokio::sync::OnceCell;
 pub(in crate::codex) struct Scope {
     id: String,
     cwd: String,
+    account: bool,
+    drives: OnceCell<Vec<String>>,
     home: PathBuf,
     pub(super) remote_codex_home: Option<String>,
     options: Mutex<(Value, Value)>,
@@ -30,11 +32,13 @@ impl Scope {
         p: &catalog::Workspace,
         cwd: &str,
     ) -> Result<Self, AppError> {
-        if !folders::within(&p.cwd, cwd) {
+        if !p.contains(cwd) {
             return Err(denied());
         }
         Ok(Self {
             id: p.id.clone(),
+            account: p.account,
+            drives: OnceCell::new(),
             remote_codex_home: None,
             options: Mutex::default(),
             unindexed: Mutex::default(),
@@ -53,10 +57,10 @@ impl Scope {
 
     // 绑定视图与真正写入连接前复核最新桌面项目映射。
     pub(in crate::codex) fn verify(&self) -> Result<(), AppError> {
-        if catalog::readable(&self.id)
-            && catalog::load(&self.home)
-                .is_some_and(|rows| rows.iter().any(|p| p.id == self.id && p.writable()))
-        {
+        if catalog::load(&self.home).is_some_and(|rows| {
+            rows.iter()
+                .any(|p| p.id == self.id && p.readable() && p.writable() && p.contains(&self.cwd))
+        }) {
             Ok(())
         } else {
             Err(stale())
@@ -68,13 +72,19 @@ impl Scope {
         let rows = catalog::load(&self.home)?;
         let current = rows
             .iter()
-            .find(|p| p.id == self.id && p.writable() && catalog::readable(&p.id))?;
+            .find(|p| p.id == self.id && p.writable() && p.readable())?;
+        if current.account {
+            if !current.contains(path) || path.starts_with('/') != self.cwd.starts_with('/') {
+                return None;
+            }
+            return Some((current.id.clone(), folders::root(path)?.to_owned()));
+        }
         let root = rows
             .iter()
             .filter(|p| {
                 p.host_key == current.host_key
                     && p.writable()
-                    && catalog::readable(&p.id)
+                    && p.readable()
                     && folders::within(&p.cwd, path)
             })
             .max_by_key(|p| p.cwd.len())?;
@@ -82,8 +92,11 @@ impl Scope {
     }
 
     pub(in crate::codex) async fn current(&self, rt: &Runtime) -> Result<Value, AppError> {
-        let params = json!({"cwd":self.cwd,"currentAccountOnly":true,"archived":false,
+        let mut params = json!({"cwd":self.cwd,"currentAccountOnly":true,"archived":false,
             "includedThreadIds":[rt.thread],"limit":1,"modelProviders":[]});
+        if self.account {
+            params["sourceKinds"] = json!(crate::codex::THREAD_SOURCES);
+        }
         let page = rt.call("thread/list", params).await?;
         let row = &page["data"][0];
         let pending = if row["id"] == rt.thread && row["cwd"] == self.cwd {
@@ -144,11 +157,27 @@ impl Scope {
 type Key = (i64, String, String);
 type Slot = Arc<OnceCell<Arc<Runtime>>>;
 #[derive(Default)]
-pub(in crate::codex) struct Registry(Mutex<HashMap<Key, Slot>>);
+pub(in crate::codex) struct Registry {
+    slots: Mutex<HashMap<Key, Slot>>,
+    archive_versions: Mutex<HashMap<String, uuid::Uuid>>,
+}
 
 impl Registry {
+    // 官方更新时间精度为秒。恢复后立即重新归档时也不能接受上次的删除确认。
+    pub(super) fn archive_version(&self, ws: &str) -> uuid::Uuid {
+        let mut versions = self.archive_versions.lock().unwrap();
+        if versions.len() >= 128 && !versions.contains_key(ws) {
+            versions.clear();
+        }
+        *versions.entry(ws.into()).or_insert_with(uuid::Uuid::new_v4)
+    }
+
+    pub(super) fn archive_changed(&self, ws: &str) {
+        self.archive_versions.lock().unwrap().remove(ws);
+    }
+
     pub(in crate::codex) fn release_device(&self, device: Option<&str>) {
-        for slot in self.0.lock().unwrap().values() {
+        for slot in self.slots.lock().unwrap().values() {
             if let Some(rt) = slot.get() {
                 rt.release_device(device);
             }
@@ -165,7 +194,7 @@ impl Registry {
         slot.set(rt).map_err(|_| stale())
     }
     fn slot(&self, key: Key, open: bool) -> Result<Slot, AppError> {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.slots.lock().unwrap();
         map.retain(|_, slot| {
             slot.get()
                 .map_or_else(|| Arc::strong_count(slot) > 1, |rt| rt.live())
@@ -191,7 +220,10 @@ async fn connect(
 ) -> Result<Arc<Runtime>, AppError> {
     let mut connection = p.connect().await?;
     if let Some(binding) = client.agents.lookup(user, key) {
-        if digest(json!(["thread", p.id, binding.id])) != key || !p.paths.contains(&binding.cwd) {
+        if thread_key(&p.id, &binding.id, &binding.cwd, p.account, false) != key
+            || (!p.account && !p.paths.contains(&binding.cwd))
+            || (p.account && (connection.platform == "windows") == binding.cwd.starts_with('/'))
+        {
             return Err(denied());
         }
         let scope = Scope::for_folder(client, p, &binding.cwd)?;
@@ -199,15 +231,9 @@ async fn connect(
         binding.bind(&next)?;
         return Ok(next);
     }
-    let page = connection
-        .request("thread/list", super::list_params(&p.paths))
-        .await?;
-    let row = rows(&page, &p.id, &p.paths)?
-        .into_iter()
-        .find(|r| r.public["id"] == key)
-        .ok_or_else(denied)?;
-    let scope = Scope::for_folder(client, p, row.cwd)?;
-    Ok(connection.attach(row.id, user, scope))
+    let (id, cwd, _) = find_thread(&mut connection, p, key, false).await?;
+    let scope = Scope::for_folder(client, p, &cwd)?;
+    Ok(connection.attach(&id, user, scope))
 }
 
 async fn subscribe(rt: &Runtime, permit: Permit) -> Result<(), AppError> {

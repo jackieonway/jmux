@@ -358,6 +358,33 @@ impl Db {
             .ok()
             == Some(1)
     }
+    /// 登记和回收均按完整旧值比较，过期宿主不能更新新一代登记。
+    #[cfg(windows)]
+    pub(crate) fn windows_registration(
+        &self,
+        key: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> bool {
+        let db = self.conn.lock().unwrap();
+        let result = match (old, new) {
+            (None, Some(value)) => db.execute(
+                "INSERT INTO app_config(key,value) VALUES (?,?)",
+                params![key, value],
+            ),
+            (Some(before), Some(value)) => db.execute(
+                "UPDATE app_config SET value=? WHERE key=? AND value=?",
+                params![value, key, before],
+            ),
+            (Some(before), None) => db.execute(
+                "DELETE FROM app_config WHERE key=? AND value=?",
+                params![key, before],
+            ),
+            _ => return false,
+        };
+        result.ok() == Some(1)
+    }
+
     #[cfg(windows)]
     pub fn mirror_database(&self) -> Option<String> {
         self.conn
@@ -1100,6 +1127,39 @@ impl Db {
                 |r| r.get(0),
             )
             .unwrap_or(false)
+    }
+
+    pub fn owns_push_endpoint(
+        &self,
+        user: i64,
+        device: Option<&str>,
+        version: i64,
+        endpoint: &str,
+    ) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM push_subscriptions JOIN push_devices USING(endpoint)
+             WHERE user_id=? AND credential_id=? AND device_version=? AND endpoint=?)",
+                params![user, device, version, endpoint],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn unsubscribe_device(
+        &self,
+        user: i64,
+        device: Option<&str>,
+        version: i64,
+        endpoint: &str,
+    ) {
+        let _ = self.conn.lock().unwrap().execute(
+            "DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=? AND endpoint IN
+             (SELECT endpoint FROM push_devices WHERE credential_id=? AND device_version=?)",
+            params![user, endpoint, device, version],
+        );
     }
 
     pub fn push_users(&self) -> Vec<i64> {

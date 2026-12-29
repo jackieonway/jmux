@@ -22,7 +22,7 @@ fn separator(path: &str) -> char {
         '\\'
     }
 }
-fn root(path: &str) -> Option<&str> {
+pub(super) fn root(path: &str) -> Option<&str> {
     if path.starts_with('/') {
         Some("/")
     } else if path.as_bytes().first()?.is_ascii_alphabetic() && path.get(1..3) == Some(":\\") {
@@ -91,7 +91,9 @@ pub(super) async fn identity(
     project: &Workspace,
     path: &str,
 ) -> Result<String, AppError> {
-    if !within(&project.cwd, path) {
+    if !project.contains(path)
+        || (project.account && (client.platform == "windows") == path.starts_with('/'))
+    {
         return Err(denied());
     }
     let mut current = root(path).ok_or_else(denied)?.to_owned();
@@ -115,6 +117,30 @@ pub(super) async fn identity(
     Ok(digest(Value::Array(ids)))
 }
 
+fn initial_directory<'a>(client: &'a Connection, project: &'a Workspace) -> &'a str {
+    client
+        .home
+        .as_deref()
+        .filter(|h| project.contains(h) && (client.platform == "windows") != h.starts_with('/'))
+        .unwrap_or_else(|| {
+            if !project.cwd.is_empty() {
+                &project.cwd
+            } else if client.platform == "windows" {
+                r"C:\"
+            } else {
+                "/"
+            }
+        })
+}
+
+pub(super) fn drive_names() -> impl Iterator<Item = String> {
+    ('A'..='Z').map(|letter| format!("{letter}:\\"))
+}
+
+pub(super) fn is_drive(meta: &Value) -> bool {
+    meta["isDirectory"] == true && meta["isSymlink"] == false
+}
+
 async fn browse(
     project: &Workspace,
     client: &mut Connection,
@@ -125,16 +151,17 @@ async fn browse(
     if params.get("rootId").is_some_and(|id| id != &project.id) {
         return Err(denied());
     }
-    let home = client
-        .home
-        .clone()
-        .filter(|h| within(&project.cwd, h))
-        .unwrap_or_else(|| project.cwd.clone());
+    let home = initial_directory(client, project).to_owned();
     let current = match params.get("prefix").map(String::as_str) {
         None | Some("~") => home.as_str(),
         Some(s) => s,
     };
     let id = identity(client, project, current).await?;
+    let boundary = if project.account {
+        root(current).ok_or_else(denied)?
+    } else {
+        &project.cwd
+    };
     let page = client
         .request("fs/readDirectory", json!({"path":current}))
         .await?;
@@ -155,7 +182,7 @@ async fn browse(
         .filter(|e| e["isDirectory"] == true)
         .filter_map(|e| e["fileName"].as_str())
         .filter(|name| {
-            component(name, project.windows())
+            component(name, client.platform == "windows")
                 && (hidden || !name.starts_with('.'))
                 && name.to_lowercase().contains(&query)
         })
@@ -169,7 +196,7 @@ async fn browse(
         .collect();
     Ok(
         json!({"data":{"rootId":project.id,"home":home,"current":current,"directoryId":id,
-        "parent":parent(&project.cwd,current),"platform":client.platform,"drives":drives,
+        "parent":parent(boundary,current),"platform":client.platform,"drives":drives,
         "entries":entries,"exact":true,"suggestions":entries.iter().map(|v|&v["path"]).collect::<Vec<_>>(),
         "hasMore":names.len()>offset.saturating_add(50)}}),
     )
@@ -269,7 +296,29 @@ async fn serve_new(
                     .collect();
                 drives.sort();
                 drives.dedup();
-                browse(project, &mut project.connect().await?, &uri, drives).await?
+                let mut client = project.connect().await?;
+                if project.account
+                    && crate::routes::query_params(&uri)
+                        .get("view")
+                        .is_some_and(|v| v == "drives")
+                {
+                    drives.clear();
+                    if client.platform == "windows" {
+                        for path in drive_names() {
+                            if client
+                                .request("fs/getMetadata", json!({"path":path}))
+                                .await
+                                .is_ok_and(|meta| is_drive(&meta))
+                            {
+                                drives.push(path);
+                            }
+                        }
+                    }
+                    json!({"data":{"rootId":project.id,"drives":drives,
+                        "platform":client.platform,"home":initial_directory(&client, project)}})
+                } else {
+                    browse(project, &mut client, &uri, drives).await?
+                }
             }
             Action::Models => model_list(&mut project.connect().await?).await?,
             Action::Start(body) => {
@@ -393,7 +442,7 @@ async fn launch_task(
     if thread["cwd"] != cwd {
         return Err(stale());
     }
-    let key = digest(json!(["thread", project.id, id]));
+    let key = thread_key(&project.id, id, cwd, project.account, false);
     scope.selected(reply["model"].clone(), reply["reasoningEffort"].clone());
     let rt = client.attach(id, session.user.id, scope);
     let _ = rt.subscribed.set(());
@@ -436,7 +485,7 @@ async fn launch_task(
     .await;
     rt.release(&view);
     sent.map_err(|_| AppError::new(502, "OUTCOME_UNKNOWN", "远程任务已创建，请核对首轮。"))?;
-    if cwd != project.cwd {
+    if !project.account && cwd != project.cwd {
         state.db.set_config(
             &format!("remote-dir:{}:{}", project.id, digest(json!(cwd))),
             cwd,

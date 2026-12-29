@@ -10,6 +10,11 @@ use std::collections::HashSet;
 mod activity;
 
 pub(super) fn scope(cursor: Option<&str>) -> Value {
+    #[cfg(windows)]
+    if crate::windows_tray::automatic_projects() {
+        return json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
+            "modelProviders":[],"sourceKinds":THREAD_SOURCES,"sortKey":"updated_at"});
+    }
     json!({"cursor":cursor,"limit":40,"archived":false,"currentAccountOnly":true,
            "modelProviders":[],"sourceKinds":["cli","vscode","appServer","subAgent","subAgentThreadSpawn","subAgentOther"],"sortKey":"updated_at"})
 }

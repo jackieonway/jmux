@@ -127,7 +127,7 @@ pub(super) async fn connect(
     hostname: &str,
     port: u16,
     identity: &Path,
-    windows: bool,
+    windows: Option<bool>,
 ) -> Result<Connection, AppError> {
     #[cfg(test)]
     if hostname == "user@fixture.invalid" {
@@ -159,8 +159,17 @@ pub(super) async fn connect(
     if !crate::workspace::windows::quota_file(&pin, identity) {
         return Err(offline());
     }
-    let conn = handshake(ssh_command(hostname, port, identity, windows)?).await?;
-    if conn.platform != if windows { "windows" } else { "linux" } {
+    // 没有已保存项目时先用跨平台命令，找不到 CLI 时再尝试 Linux 登录 shell。
+    let direct = windows.unwrap_or(true);
+    let conn = match handshake(ssh_command(hostname, port, identity, direct)?).await {
+        Err(_) if windows.is_none() => {
+            handshake(ssh_command(hostname, port, identity, false)?).await?
+        }
+        result => result?,
+    };
+    if !matches!(conn.platform.as_str(), "windows" | "linux")
+        || windows.is_some_and(|expected| expected != (conn.platform == "windows"))
+    {
         return Err(offline());
     }
     Ok(conn)
@@ -187,7 +196,10 @@ async fn handshake(mut cmd: Command) -> Result<Connection, AppError> {
     let platform = hello["platformOs"].as_str().unwrap_or_default().to_owned();
     let home = hello["codexHome"]
         .as_str()
-        .and_then(|path| path.strip_suffix("/.codex"))
+        .and_then(|path| {
+            path.strip_suffix("/.codex")
+                .or_else(|| path.strip_suffix(r"\.codex"))
+        })
         .map(str::to_owned);
     send(
         &mut socket,
@@ -222,9 +234,34 @@ impl Connection {
         params: Value,
         verify: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<Value, AppError> {
+        self.checked_write("thread/start", params, verify).await
+    }
+
+    pub(super) async fn archive(
+        &mut self,
+        action: super::archive::Action,
+        thread: &str,
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Value, AppError> {
+        use super::archive::Action::*;
+        let method = match action {
+            Archive => "thread/archive",
+            Restore => "thread/unarchive",
+            Delete => "thread/delete",
+        };
+        self.checked_write(method, json!({"threadId":thread}), verify)
+            .await
+    }
+
+    async fn checked_write(
+        &mut self,
+        method: &str,
+        params: Value,
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Value, AppError> {
         let id = self.next_id;
-        self.next_id += 1;
-        let frame = json!({"jsonrpc":"2.0","id":id,"method":"thread/start","params":params});
+        self.next_id = id.checked_add(1).ok_or_else(offline)?;
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         verify()?;
         send(&mut self.socket, frame).await?;
         crate::codex::read_response(&mut self.socket, id).await
@@ -277,6 +314,8 @@ mod tests {
             "turn/start",
             "turn/steer",
             "thread/archive",
+            "thread/unarchive",
+            "thread/delete",
             "thread/read/",
             "account/read",
             "initialize",

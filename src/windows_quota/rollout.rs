@@ -209,6 +209,7 @@ mod tests {
         fs::write(&target, fixture()).unwrap();
         let result = codex(&client).await;
         assert_eq!(result["state"], "ok");
+        assert_eq!(result["source"], "rollout");
         assert_eq!(result["windows"][0]["usedPercent"], 38.0);
         assert_eq!(result["windows"][0]["expired"], true);
         assert_eq!(result["windows"][1]["exhausted"], true);

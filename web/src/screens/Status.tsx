@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { Translate } from "../app/shell";
 import { read } from "../transport/read";
 type Usage = { usedBytes?: number; totalBytes?: number; usedPercent?: number };
 type Quota = {
   state: string;
   reason?: string;
+  source?: "appServer" | "rollout";
   capturedAt?: number;
   windows?: {
     id: string;
@@ -32,6 +33,12 @@ type Sample = {
 const valid = (n?: number): n is number =>
   typeof n === "number" && Number.isFinite(n) && n >= 0;
 const stamp = (n?: number): n is number => valid(n) && n >= 1e11 && n < 1e14;
+function quotaPercent(value: number) {
+  const rounded = value.toFixed(1);
+  if (value > 0 && rounded === "0.0") return "<0.1%";
+  if (value < 100 && rounded === "100.0") return ">99.9%";
+  return rounded + "%";
+}
 function codexNotice(reason: string | undefined, t: Translate) {
   switch (reason) {
     case "provider_no_account":
@@ -85,8 +92,8 @@ function codexNotice(reason: string | undefined, t: Translate) {
 }
 
 export function Status({ t, active }: { t: Translate; active: boolean }) {
-  const [data, save] = useState<Sample>(),
-    [now, tick] = useState(Date.now),
+  const [snapshot, save] = useState<{ data: Sample; received: number }>(),
+    [clock, tick] = useState(() => performance.now()),
     [revision, reload] = useState(0),
     [error, fail] = useState(false);
   useEffect(() => {
@@ -100,9 +107,15 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         const sample = await read<Sample>("/api/jmux/status",
           AbortSignal.any([c.signal, AbortSignal.timeout(10000)]));
         if (!sample || typeof sample !== "object") throw Error();
-        save(sample);
+        if (c.signal.aborted) return;
+        const received = performance.now();
+        // 重复收到同一份缓存样本时，不重置样本年龄和倒计时。
+        save((last) => ({
+          data: sample,
+          received: last && last.data.generatedAt === sample.generatedAt ? last.received : received,
+        }));
         fail(false);
-        tick(Date.now());
+        tick(received);
       } catch {
         if (!c.signal.aborted) fail(true);
       } finally {
@@ -110,21 +123,26 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
       }
     }
     void load();
-    const clock = setInterval(() => tick(Date.now()), 1000),
+    const timer = setInterval(() => tick(performance.now()), 1000),
       refresh = setInterval(load, 30000);
     document.addEventListener("visibilitychange", load, { signal: c.signal });
     return () => {
-      clearInterval(clock);
+      clearInterval(timer);
       clearInterval(refresh);
       c.abort();
     };
   }, [active, revision]);
+  const data = snapshot?.data;
+  // 用服务端采样时间作为基准，再按本机单调时钟推进，避免手机时钟误差。
+  const now = snapshot && stamp(data?.generatedAt)
+    ? data.generatedAt + Math.max(0, clock - snapshot.received)
+    : Date.now();
   const unknown = t("未知", "Unknown"),
     expired = t("已过期", "Expired");
   const date = (n?: number) =>
     stamp(n)
       ? new Date(n).toLocaleString(document.documentElement.lang, {
-          hour12: false,
+          hourCycle: "h23",
         })
       : unknown;
   const bytes = (n?: number) => {
@@ -139,10 +157,6 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
     const parts = [[Math.floor(n / 86400), t("天", "d")], [Math.floor(n % 86400 / 3600), t("小时", "h")], [Math.floor(n % 3600 / 60), t("分", "m")], [n % 60, t("秒", "s")]] as const;
     return parts.filter(([value]) => value > 0).map(([value, unit]) => `${value}${unit}`).join(" ") || `0${t("秒", "s")}`;
   };
-  const quotaDuration = (minutes: number) => {
-    const n = Math.max(0, Math.ceil(minutes));
-    return `${Math.floor(n / 1440)}${t("天", "d")} ${Math.floor(n % 1440 / 60)}${t("小时", "h")} ${n % 60}${t("分", "m")}`;
-  };
   const stale = (n: number | undefined, age: number) =>
     !stamp(n) || now - n > age || n - now > 60000;
   const old = error || stale(data?.generatedAt, 60000),
@@ -154,7 +168,8 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
     value?: number,
     outdated = old,
     exhausted = false,
-    detail = "",
+    detail: ReactNode = "",
+    quotaWindow = false,
   ) {
     const rank =
       outdated || !valid(value)
@@ -169,7 +184,9 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
       : !valid(value)
         ? unknown
         : rank === 3
-          ? t("已用尽", "Exhausted")
+          ? quotaWindow && value < 100
+            ? t("已限流", "Rate limited")
+            : t("已用尽", "Exhausted")
           : rank
             ? t("临界", "Critical")
             : t("正常", "Normal");
@@ -192,9 +209,16 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         </strong>
         {!outdated && valid(value) && (
           <>
-            <span className="float-right">{value.toFixed(1)}%</span>
+            {quotaWindow ? (
+              <div className="flex flex-wrap justify-between gap-x-2 tabular-nums">
+                <span>{t("已用", "Used")} {quotaPercent(value)}</span>
+                <span>{t("剩余", "Remaining")} {quotaPercent(Math.max(0, 100 - value))}</span>
+              </div>
+            ) : (
+              <span className="float-right">{value.toFixed(1)}%</span>
+            )}
             <progress
-              aria-label={name}
+              aria-label={quotaWindow ? name + " · " + t("已用", "Used") : name}
               max={100}
               value={Math.min(100, value)}
             />
@@ -224,27 +248,37 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         </article>
       );
     }
+    const source = key === "codex" && (q.source === "appServer"
+      ? t("实时查询", "Live query")
+      : q.source === "rollout" ? t("本地记录", "Local record") : "");
+    const outdated = error || !stamp(data?.generatedAt) || stale(q.capturedAt, 900000);
     return (
       <div key={key} className="fields">
         <small>
-          {name} · {date(q.capturedAt)}
+          {name} · {source && source + " · "}{date(q.capturedAt)}
         </small>
-        {q.windows.map((w, i) =>
-          meter(
+        {q.windows.map((w, i) => {
+          const title = valid(w.windowMinutes) && w.windowMinutes > 0
+            ? duration(w.windowMinutes * 60)
+            : w.period || (w.id === "primary" ? t("主窗口", "Primary window")
+              : w.id === "secondary" ? t("次窗口", "Secondary window") : w.id || unknown);
+          const reset = stamp(w.resetsAt) ? w.resetsAt : undefined;
+          const ended = outdated || w.expired === true || (reset !== undefined && reset <= now);
+          return meter(
             key + i,
-            name +
-              " · " +
-              (valid(w.resetsAt)
-                ? quotaDuration((w.resetsAt - now) / 60000)
-                : valid(w.windowMinutes) ? quotaDuration(w.windowMinutes) : w.period || w.id),
+            name + " · " + title,
             w.usedPercent,
-            error || stale(q.capturedAt, 900000) ||
-              w.expired ||
-              (valid(w.resetsAt) && w.resetsAt <= now),
+            ended,
             w.exhausted,
-            t("重置", "Resets") + " · " + date(w.resetsAt),
-          ),
-        )}
+            <>
+              {!ended && reset !== undefined && (
+                <>{t("距重置", "Resets in")} {duration(Math.ceil((reset - now) / 1000))}<br /></>
+              )}
+              {t("重置时间", "Reset time")} · {date(reset)}
+            </>,
+            true,
+          );
+        })}
       </div>
     );
   });

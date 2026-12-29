@@ -250,6 +250,13 @@ impl Roots {
         Some(Self(roots))
     }
 
+    fn desktop(home: &Path) -> Option<Self> {
+        // 用户目录仅用作初始位置。若其不可用，仍可从可用固定盘开始。
+        let initial = Self::parse(home.to_str(), None).unwrap_or_else(|| Self(Vec::new()));
+        let roots = initial.with_drives(Some("*"))?;
+        (!roots.0.is_empty()).then_some(roots)
+    }
+
     fn with_drives(mut self, setting: Option<&str>) -> Option<Self> {
         let Some(setting) = setting else {
             return Some(self);
@@ -274,6 +281,11 @@ impl Roots {
         Some(self)
     }
 
+    pub fn authorizes(&self, path: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|root| root.path == path && recheck(&root.path, "", &root.id).is_some())
+    }
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -318,6 +330,10 @@ pub fn workspaces() -> Option<&'static Roots> {
     static ROOTS: std::sync::OnceLock<Option<Roots>> = std::sync::OnceLock::new();
     ROOTS
         .get_or_init(|| {
+            files::apk_roots();
+            if crate::windows_tray::automatic_projects() {
+                return Roots::desktop(&crate::config::home_dir());
+            }
             let home = std::env::var("JMUX_WORKSPACE_HOME").ok()?;
             let extra = std::env::var_os("JMUX_WORKSPACE_ROOTS");
             Roots::parse(
@@ -414,6 +430,28 @@ mod tests {
         assert!(open(Path::new(r"C:\work"), r"D:\work").is_none());
         assert!(open(Path::new(r"C:\work"), r"C:\work2").is_none());
     }
+    #[test]
+    fn desktop_discovers_sibling_projects_without_an_explicit_root() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let home = base.join("home");
+        let project = base.join("other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        let roots = Roots::desktop(&home).unwrap();
+        assert_eq!(roots.select(None).unwrap().path, home);
+        let volume = project.ancestors().last().unwrap();
+        let id = &roots.0.iter().find(|r| r.path == volume).unwrap().id;
+        let data = roots
+            .browse(Some(id), project.to_str().unwrap(), 0, false, "")
+            .unwrap();
+        assert_eq!(data["current"], json!(project));
+        assert!(roots.select(Some("removed")).is_none());
+        assert!(Roots::desktop(&base.join("removed"))
+            .unwrap()
+            .authorizes(volume));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn multiple_workspace_roots() {
         let parent = std::env::temp_dir().join(format!("jmux-{}", uuid::Uuid::new_v4()));

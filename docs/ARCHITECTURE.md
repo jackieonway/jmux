@@ -12,7 +12,7 @@ JMux 是自托管的移动端 PWA，通过浏览器安全查看和控制长时�
 - 单二进制交付：Rust 服务内嵌前端资源、SQLite 和 JMux 管理命令。主机另行安装所需的 Codex 或 Claude CLI 及其运行环境。Linux 发布制品覆盖 x86-64、ARM64、ARMv7 与 RISC-V 64。
 - 前端只有 React/TypeScript/Vite/Tailwind 实现，构建结果由 Rust 服务内嵌。
 
-Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页按授权工作区展示本机 App Server 的项目、活动线程和历史记录，控制服务离线时仍能打开独立终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 只访问本机资源与 CLI，不启动 tmux、systemd 或 Linux PTY 代理。
+Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 的 Codex 页按启动模式和账号展示本机 App Server 的项目、活动线程和历史记录，控制服务离线时仍能打开独立终端。状态页从 `/api/jmux/status` 获取 Windows CPU 短时采样、物理内存、工作区磁盘、开机时长、网络收发速率、当前账号终端容量和程序检测结果。无法采样时显示未知。Windows 只访问本机资源与 CLI，不启动 tmux、systemd 或 Linux PTY 代理。
 
 ### 平台能力与新建意图
 
@@ -20,13 +20,13 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
-Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
+Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。与 windows-parity 一致，优先读取同一 CODEX_HOME 下最新的本地额度事件。没有可用窗口时查询控制端的 `account/rateLimits/read`。采样时间和来源跟随数据返回。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
 
 ### Windows 专用终端
 
-服务进程持有每个会话的 ConPTY 和独立 Job。创建进程时即纳入 Job，关闭最后一个 Job 句柄会回收整棵进程树。会话表按用户与 UUID 隔离，创建中和活跃终端合计每账号最多 16 个。每次连接独占一个会话，断开只释放连接。后台持续排空输出，保留最近 224 KiB 字节，重连从同一缓冲区继续读取。Windows 不在 SQLite 重建活跃终端，服务退出后无法恢复原进程。Linux 仍由原有 PTY 代理管理。
+服务进程持有每个会话的 ConPTY 和独立 Job。创建进程时即纳入 Job，关闭最后一个 Job 句柄会回收整棵进程树。会话表按用户与 UUID 隔离，创建中和活跃终端合计每账号最多 16 个。每次连接独占一个会话，断开只释放连接。后台持续排空输出，保留最近 224 KiB 字节，重连从同一缓冲区继续读取。默认模式不在 SQLite 重建活跃终端，服务退出后无法恢复原进程。Linux 仍由原有 PTY 代理管理。
 
-同一 Windows 程序保留内部 `--pty-agent` 入口。代理使用独立控制台、当前用户专属的本地命名管道和双向握手，每个代理独占一棵进程树。未完成登记、接回与退出确认之前，HTTP 默认仍采用上述进程内策略，`terminalRecovery` 保持关闭。实现边界与测试命令见[独立终端宿主验证](validation/windows-host.md)。
+同一 Windows 程序保留内部 `--pty-agent` 入口。代理使用独立控制台、当前用户专属的本地命名管道和双向握手，每个代理独占一棵进程树。开启实验选项 `JMUX_WINDOWS_PTY_RECOVERY=1` 后核对登记和进程身份才能接回。HTTP 默认仍采用上述进程内策略，`terminalRecovery` 保持关闭。实现边界与测试命令见[独立终端宿主验证](validation/windows-host.md)。
 
 Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程句柄、工作区身份与转录文件身份绑定。列表仅为已核验的会话返回 `claudeSessionId`。授权后点击已绑定的卡片进入聊天，未绑定时使用原始终端。聊天使用 `/shell` 的专用模式和 `purpose=claude`，与终端共用同一个独占名额，建连及派发输入前均校验转录绑定。模型与强度依据同会话原命令及其子事件确认，只有读取到相应的原生目标事件后才能标注暂停或删除状态。归档仅保存当前账号的列表快照，离线时可查看标题和项目。详见[原生历史和归档验证](validation/windows-claude.md)。
 
@@ -34,11 +34,13 @@ Windows 的专用 Claude 通过启动时指定的 `--session-id`、真实进程�
 
 Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。JMux 不代启服务，不接管独立 Desktop 实例。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
-任务浏览要求实例所有者和已配置的工作区。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。服务离线时保留终端入口，不自动启动替代服务。
+任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。服务离线时保留终端入口，不自动启动替代服务。
 
 Windows 的任务创建和轮次写入需显式开启 `JMUX_TASK_WRITE=1`，新建另需 `JMUX_TERMINAL_WRITE=1`。空白任务不分配终端，首轮落盘前仅凭本次创建的线程标识、账号、创建时间、提供方与目录身份核验。模型、思考强度和最多八项技能在服务端复核，模型失效后保留草稿。已保存线程发送前重新确认原目录和末轮。
 
 Windows 的原请求审批与阻塞提问单独受 `JMUX_APPROVAL=1` 控制，服务端核对令牌、原轮次和服务器下发的选项。助手消息内的异步问题、目标和内置命令使用任务写权限。异步答复绑定最近一题，目标变更回读原线程，`/clear` 新建空白任务还需要终端写权限。见[交互验证](validation/windows-interactions.md)。
+
+桌面托管主机的 `POST /api/jmux/codex-remote/{workspace}/{thread}/archived` 只接受归档、恢复及已确认删除。沿用任务写入权限和设备操作标识。写入前复核主机、当前账号、线程、工作目录、空闲状态与归档版本，调用官方线程接口后重新核对两个列表。不会通过文件路径删除会话。外部客户端仍可能在检查与写入之间修改状态，未确认结果时不自动重发。
 
 ### Windows 文件引用与预览
 
@@ -54,7 +56,7 @@ Windows 附件写入私有数据目录下的 uploads，按线程或会话标识�
 
 `web/desktop` 和手机端共享 React、TypeScript 与 Tailwind 工具链，产物分开。桌面静态文件由 Tauri 内嵌，管理命令只对 management 窗口授予，限制本机来源和页面导航。Rust 端接收封闭的操作列表，按现有设备、目录和配置规则再次校验。命令无法访问任意文件或启动任意外部命令。网络配置仅向前端返回非凭据字段，受管隧道仅使用当前用户保存的凭据。登录票据、线程正文和用户输入不进入资源测试报告。
 
-桌面端与 CLI 共用配置文件、工作区解析和远程项目标识。管理页通过「环境变量」维护指定字段，进程启动环境优先。终端控制、任务写入、审批与提问、文件上传和全局只读由「权限设置」单独保存，后续操作按新值校验。监听地址、端口、可信代理及目录变更在重启后加载。
+桌面端与 CLI 共用配置文件，使用受信任的启动方式选择目录范围。只有托盘进程自动识别本机固定盘、当前账号的 Codex 会话和已保存的有效受管主机，手机请求无法改变这一策略。管理页通过「环境变量」维护指定字段，进程启动环境优先。终端控制、任务写入、审批与提问、文件上传和全局只读由「权限设置」单独保存，后续操作按新值校验。监听地址、端口、可信代理及目录变更在重启后加载。
 
 Windows 托盘暂停操作与设备撤销共用连接准入写锁。通过数据库事务更新会话版本、清除未使用的配对和挑战并记录 `windows_phone_paused`。清除任务视图及下载票据后通知 WebSocket 重验。旧令牌在恢复后仍失效。单设备操作只匹配完整凭据标识，保留其他设备。
 
@@ -62,7 +64,7 @@ Windows 托盘暂停操作与设备撤销共用连接准入写锁。通过数据
 
 ### Windows 本地目录契约
 
-`GET /api/providers/fs/dir-suggestions` 的 Windows 实现使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
+`GET /api/providers/fs/dir-suggestions` 的 Windows 托盘模式自动识别当前账号目录及可用固定磁盘。独立 CLI 使用主根 `JMUX_WORKSPACE_HOME` 和显式配置的 `JMUX_WORKSPACE_ROOTS` 附加根，按 rootId 选择并复核目录身份，忽略扩大范围的 `scope=account`。空前缀或 `~` 表示根，其他前缀必须为已有目录的本地完整路径。返回的 data 保留 home、suggestions、exact、hasMore、fullAccessEnabled，并提供 current、parent、directoryId 与 entries。每项含 name、path。根目录 parent 为 null，分页每页 50 项。
 
 ```json
 {"home":"C:\\work","current":"C:\\work","parent":null,"entries":[{"name":"项目","path":"C:\\work\\项目"}],"suggestions":["C:\\work\\项目"],"directoryId":"示例身份摘要","exact":true,"hasMore":false,"fullAccessEnabled":true}

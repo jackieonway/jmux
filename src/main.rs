@@ -166,7 +166,7 @@ async fn run(args: Vec<String>) {
 async fn serve(_args: &[String]) -> Result<(), String> {
     let boot_config = config::require_production_config().map_err(|errors| {
         config::print_config_problems(&errors);
-        "配置缺失或无效，请核对访问地址和工作区。".to_owned()
+        "配置缺失或无效，请核对访问地址和启动配置。".to_owned()
     })?;
     #[cfg(windows)]
     windows_data::prepare(true).map_err(|e| format!("JMux 数据目录校验失败，{e}"))?;
@@ -200,14 +200,23 @@ async fn serve(_args: &[String]) -> Result<(), String> {
     );
 
     #[cfg(windows)]
-    windows_tray::ready(&state, &bind);
+    let recovery = std::env::var_os("JMUX_WINDOWS_PTY_RECOVERY").is_some_and(|v| v == "1");
+    #[cfg(windows)]
+    {
+        windows_sessions::Sessions::restore(&state, recovery)
+            .map_err(|_| "终端恢复登记、进程身份或目录校验失败，请核对原配置和运行实例。")?;
+        windows_tray::ready(&state, &bind);
+        if recovery && !windows_tray::automatic_projects() {
+            println!("独立终端实验模式。按 Ctrl+C 选择保留终端退出或结束全部终端。升级前请先结束全部终端。");
+        }
+    }
     #[cfg(windows)]
     let desktop = codex::desktop::on_start(&state.codex, _args).await;
     let background = tokio::spawn(background_tasks(state.clone()));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     tokio::spawn(push::watch_claude(state.clone()));
     #[cfg(windows)]
-    let shutdown = windows_shutdown(state.terminals.clone());
+    let shutdown = windows_shutdown(state.terminals.clone(), recovery);
     #[cfg(not(windows))]
     let shutdown = shutdown_signal();
     let server = axum::serve(
@@ -225,7 +234,7 @@ async fn serve(_args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-async fn windows_shutdown(terminals: windows_sessions::Sessions) {
+async fn windows_shutdown(terminals: windows_sessions::Sessions, recovery: bool) {
     loop {
         if windows_tray::wait_for_exit().await {
             break;
@@ -235,6 +244,20 @@ async fn windows_shutdown(terminals: windows_sessions::Sessions) {
         }
         let sessions = terminals.clone();
         if tokio::task::spawn_blocking(move || {
+            if recovery && !sessions.empty() {
+                eprintln!(
+                    "输入 KEEP 保留终端并退出服务，输入 STOP 查看全部停止清单，直接回车取消。"
+                );
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).is_err() {
+                    return false;
+                }
+                match line.trim() {
+                    "KEEP" => return sessions.detach(),
+                    "STOP" => {}
+                    _ => return false,
+                }
+            }
             sessions.confirm_exit(|list| {
                 eprintln!("退出会结束下列终端及子进程，重启后无法恢复。");
                 for title in list {
@@ -929,6 +952,7 @@ mod tests {
             ("GET", "/api/jmux/status", 200),
             ("GET", "/api/providers/dedicated", 200),
             ("GET", "/api/jmux/codex-tasks", 403),
+            ("GET", "/api/jmux/downloads/test/file", 403),
             ("GET", "/api/jmux/sessions", 403),
             ("GET", "/api/jmux/status/claude-quota", 200),
             ("GET", "/api/providers/dedicated/test/history", 403),
@@ -947,6 +971,7 @@ mod tests {
             if path.ends_with("capabilities") {
                 assert_eq!(v["platform"], "windows");
                 assert_eq!(v["capabilities"]["quota"], true);
+                assert_eq!(v["capabilities"]["notifications"], true);
                 assert_eq!(v["codexTransport"], "disabled");
                 for flag in [
                     "taskRead",
@@ -955,8 +980,8 @@ mod tests {
                     "taskGoal",
                     "taskArchive",
                     "mirrorRead",
-                    "notifications",
                     "fileRead",
+                    "download",
                     "codexControl",
                     "tmuxDiscovery",
                     "terminalRecovery",

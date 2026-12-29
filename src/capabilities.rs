@@ -170,7 +170,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,"remoteCodex":remote,
         "taskTerminal":linux || (control && Terminal.enabled()),"taskModels":read,"taskGoal":read,"taskArchive":linux || (control && Task.enabled()),
-        "fileRead":files,"download":linux,"notifications":linux,"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
+        "fileRead":files,"download":files,"notifications":cfg!(any(windows,target_os="linux")),"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":read && Approval.enabled(),"terminalWrite":Terminal.enabled(),
@@ -253,7 +253,14 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             } else {
                 false
             };
+            // 下载票据由两类文件接口签发。取件时仍在 download 内核验当前账号、设备及会话版本。
+            #[cfg(windows)]
+            let transfer = path == "/api/jmux/downloads/{ticket}/{name}"
+                && crate::workspace::windows::workspaces().is_some();
+            #[cfg(not(windows))]
+            let transfer = false;
             if !task_allowed
+                && !transfer
                 && (path.starts_with("/api/jmux/")
                     || path.starts_with("/api/providers/")
                     || path.starts_with("/api/settings/"))
@@ -285,6 +292,15 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                         | "/api/providers/dedicated"
                         | "/api/settings/locale"
                         | "/api/settings/access"
+                        | "/api/settings/notification-preferences"
+                        | "/api/settings/completion-notifications/status"
+                        | "/api/settings/completion-notifications"
+                        | "/api/settings/push/vapid-public-key"
+                        | "/api/settings/push/subscribe"
+                        | "/api/settings/push/register"
+                        | "/api/settings/push/unsubscribe"
+                        | "/api/settings/push/test"
+                        | "/api/settings/push/test/{id}"
                 )
             {
                 if let Err(r) = auth::require_auth(&state, req.headers()) {

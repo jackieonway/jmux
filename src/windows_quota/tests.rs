@@ -46,6 +46,24 @@ fn codex_windows_filter_private_fields() {
 }
 
 #[test]
+fn live_quota_reads_the_same_windows_as_parity() {
+    let seconds = now_ms() / 1000 + 7200;
+    let raw = json!({"accountId":"private","rateLimitsByLimitId":{"codex":{}},
+    "rateLimits":{"primary":{"usedPercent":24,"windowDurationMins":300,"resetsAt":seconds},
+        "secondary":{"usedPercent":11,"windowDurationMins":10080,"resetsAt":seconds*1000}
+    }});
+    let q = codex_snapshot(Ok(raw));
+    assert_eq!(q["source"], "appServer");
+    assert_eq!(q["windows"][0]["usedPercent"], 24.0);
+    assert_eq!(q["windows"][0]["windowMinutes"], 300);
+    assert_eq!(q["windows"][1]["windowMinutes"], 10080);
+    for w in q["windows"].as_array().unwrap() {
+        assert_eq!(w["resetsAt"], seconds * 1000);
+    }
+    assert!(!q.to_string().contains("private"));
+}
+
+#[test]
 fn account_diagnosis_is_redacted() {
     for (account, required, state, reason) in [
         (Value::Null, false, "unsupported", "provider_no_account"),
@@ -375,6 +393,16 @@ async fn isolated_account_quota() {
     );
     assert_eq!(client.control_status().await, "ready");
     let value = codex(&client).await;
+    if env::var_os("JMUX_TEST_ROLLOUT").is_some() {
+        assert_eq!(value["state"], "ok");
+        assert_eq!(value["source"], "rollout");
+        assert_eq!(value["windows"][0]["usedPercent"], 23.5);
+        assert_eq!(value["windows"][0]["windowMinutes"], 300.0);
+        assert_eq!(value["windows"][1]["usedPercent"], 57.0);
+        assert_eq!(value["windows"][1]["windowMinutes"], 10080.0);
+        assert_eq!(value["windows"][1]["expired"], false);
+        return;
+    }
     let provider = env::var_os("JMUX_TEST_PROVIDER").is_some();
     let (state, reason) = if provider {
         ("unsupported", "provider_no_account")

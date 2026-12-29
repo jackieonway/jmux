@@ -3,7 +3,6 @@ mod access;
 mod autostart;
 mod desktop;
 mod pairing;
-mod projects;
 mod settings;
 mod tunnel;
 use crate::{config, state::AppState, windows_data};
@@ -41,6 +40,7 @@ const TITLE: usize = 108;
 
 const ON_UI: u32 = WM_APP + 4;
 const SETUP: u32 = WM_APP + 5;
+const SHARE_CODEX: usize = 402;
 const SETTINGS: usize = 109;
 const PAIR: usize = 110;
 const BACK: usize = 111;
@@ -61,6 +61,22 @@ struct Host {
     stop: tokio::sync::Notify,
 }
 static HOST: OnceLock<Host> = OnceLock::new();
+#[cfg(test)]
+static TEST_AUTOMATIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn enable_automatic_projects_for_test() {
+    TEST_AUTOMATIC.store(true, Ordering::Release);
+}
+
+/// 仅由桌面托盘创建 Host，独立命令行仍按其显式配置限定项目范围。
+pub(crate) fn automatic_projects() -> bool {
+    #[cfg(test)]
+    if TEST_AUTOMATIC.load(Ordering::Acquire) {
+        return true;
+    }
+    HOST.get().is_some()
+}
 fn host() -> &'static Host {
     HOST.get().expect("tray initialized")
 }
@@ -448,10 +464,20 @@ fn page(hwnd: HWND, height: i32) {
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
+fn open_codex(hwnd: HWND) {
+    text(hwnd, VERSION, "正在核对共享端点…");
+    host().runtime.spawn(async {
+        let status = match crate::codex::desktop::launch().await {
+            Ok(()) => "已请求打开桌面，请核对原线程与轮次状态。",
+            Err(_) => "无法打开 Codex，请检查官方桌面包。",
+        };
+        post(move |h| text(h, VERSION, status));
+    });
+}
+
 fn home(hwnd: HWND) {
     page(hwnd, 476);
-    button(hwnd, projects::PROJECTS, "管理项目授权", [24, 172, 190, 36]);
-    button(hwnd, projects::DESKTOP, "打开共享桌面", [226, 172, 210, 36]);
+    button(hwnd, SHARE_CODEX, "打开共享桌面", [24, 172, 412, 36]);
     button(hwnd, SETTINGS, "访问设置", [24, 220, 190, 36]);
     button(hwnd, PAIR, "配对新设备", [226, 220, 210, 36]);
     control(
@@ -591,13 +617,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             access::PAUSE => access::toggle(hwnd),
             access::REVOKE => access::revoke(hwnd),
             access::EXPORT => access::export(hwnd),
-            projects::PROJECTS => projects::open(hwnd),
-            projects::DESKTOP => projects::desktop(hwnd),
-            projects::SAVE => projects::save(hwnd),
-            projects::LIST if (wparam >> 16) as u32 == LBN_SELCHANGE => projects::select(hwnd),
-            id if (projects::LEVEL..=projects::LEVEL + 2).contains(&id) => {
-                projects::change(hwnd, id - projects::LEVEL)
-            }
+            SHARE_CODEX => open_codex(hwnd),
             SETTINGS => settings::open(hwnd),
             PAIR => pairing::open(hwnd),
             BACK => home(hwnd),

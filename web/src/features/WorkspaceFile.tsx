@@ -5,6 +5,7 @@ import { taskBase, type View } from "../transport/task";
 import { Panel } from "../design/kit";
 
 export const DownloadEnabled = createContext(false);
+const memoryLimit = 64 * 1024 * 1024;
 
 export type FileContext = Pick<View, "remote"> & {
   id: string;
@@ -66,50 +67,78 @@ export function Download({
   t: Translate;
 }) {
   const [status, set] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), [path, view.id, view.attachment]);
 
   async function save() {
+    if (active.current) return;
+    const c = new AbortController();
+    active.current = c;
     set("busy");
     try {
       const { url, size } = await (
-        await request(view, path, undefined, true)
+        await request(view, path, c.signal, true)
       ).json();
       if (
         typeof url !== "string" ||
-        !url.startsWith("/api/jmux/downloads/") ||
-        !Number.isSafeInteger(size)
+        !/^\/api\/jmux\/downloads\/[0-9a-f-]{36}\/[a-zA-Z0-9._%-]+$/.test(url) ||
+        decodeURIComponent(url.split("/").at(-1)!) !== leaf(path) ||
+        !Number.isSafeInteger(size) || size < 0
       )
         throw Error();
       const link = document.createElement("a");
       link.download = leaf(path);
       if (verify) {
-        if (size > 64 * 1024 * 1024) {
+        if (size > memoryLimit) {
           set("large");
           return;
         }
-        const res = await fetch(url, { cache: "no-store", redirect: "error" });
+        const res = await fetch(url, { signal: c.signal, cache: "no-store", redirect: "error" });
+        if (res.status === 401 && !c.signal.aborted)
+          window.dispatchEvent(new Event("jmux:revoked"));
         if (
-          res.status !== 200 ||
+          !res.body || res.status !== 200 ||
           res.headers.get("content-type") !== "application/octet-stream"
         )
           throw Error();
-        const blob = await res.blob();
-        if (blob.size !== size) throw Error();
+        const parts: BlobPart[] = [];
+        const reader = res.body.getReader();
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > size) throw Error();
+          parts.push(value.slice());
+        }
+        if (total !== size || c.signal.aborted) throw Error();
+        const blob = new Blob(parts, { type: "application/octet-stream" });
         link.href = URL.createObjectURL(blob);
         window.setTimeout(() => URL.revokeObjectURL(link.href), 60000);
       } else link.href = url;
+      if (c.signal.aborted) return;
       document.body.append(link);
       link.click();
       link.remove();
       set("");
     } catch {
-      set("error");
+      if (c.signal.aborted) set("");
+      else {
+        c.abort();
+        set("error");
+      }
+    } finally {
+      active.current = null;
     }
   }
+  if (status === "busy") return (
+    <button type="button" onClick={() => active.current?.abort()}>
+      {t("取消下载", "Cancel download")}
+    </button>
+  );
   return (
-    <button type="button" disabled={status === "busy"} onClick={save}>
-      {status === "busy"
-        ? t("准备中…", "Preparing…")
-        : status === "large"
+    <button type="button" onClick={save}>
+      {status === "large"
           ? t("超过 64 MiB，请用普通下载", "Use regular download above 64 MiB")
           : status === "error"
             ? t("重试下载", "Retry download")
@@ -118,6 +147,14 @@ export function Download({
               : t("下载", "Download")}
     </button>
   );
+}
+
+function canShare(file: File) {
+  try {
+    return typeof navigator.share === "function" && navigator.canShare?.({ files: [file] });
+  } catch {
+    return false;
+  }
 }
 
 // Keep the authenticated transfer inside the page. Some Android browsers
@@ -221,7 +258,7 @@ function ArchiveDownload({
             <a download={file.name} href={href}>
               {t("保存 ZIP", "Save ZIP")}
             </a>
-            {navigator.canShare?.({ files: [file] }) && (
+            {canShare(file) && (
               <button
                 type="button"
                 onClick={async () => {
@@ -287,11 +324,11 @@ export function FileDownloads({
               : `${(size / 1048576).toFixed(2)} MiB`}
         </small>
         <Download view={view} path={path} t={t} />
-        {size <= 64 * 1024 * 1024 && (
+        {size <= memoryLimit && (
           <Download view={view} path={path} t={t} verify />
         )}
       </div>
-      {/\.apk$/i.test(path) && size > 0 && size <= 64 * 1024 * 1024 && (
+      {/\.apk$/i.test(path) && size > 0 && size <= memoryLimit && (
         <ArchiveDownload key={path} view={view} path={path} size={size} t={t} />
       )}
     </>

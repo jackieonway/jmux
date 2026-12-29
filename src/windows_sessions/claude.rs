@@ -3,6 +3,11 @@ use super::*;
 use crate::transcript::{apply_claude_state, dedicated_history, verified_claude_session};
 use std::{os::windows::io::OwnedHandle, time::SystemTime};
 
+struct Observation {
+    identity: String,
+    len: u64,
+    finished: Arc<std::collections::HashSet<String>>,
+}
 pub(super) struct Binding {
     id: Uuid,
     process: OwnedHandle,
@@ -10,8 +15,10 @@ pub(super) struct Binding {
     root: PathBuf,
     cwd: String,
     directory_id: String,
-    observed: Mutex<Option<(String, u64)>>,
+    observed: Mutex<Option<Observation>>,
     goal_control: Mutex<Value>,
+    remote: Option<agent::Remote>,
+    restored: Option<(String, u64)>,
 }
 impl Binding {
     pub(super) fn new(
@@ -32,9 +39,16 @@ impl Binding {
             directory_id: spec.directory_id.clone(),
             observed: Mutex::new(None),
             goal_control: Mutex::new(Value::Null),
+            remote: None,
+            restored: None,
         })
     }
 
+    pub(super) fn restore(&mut self, remote: agent::Remote, observed: Option<(String, u64)>) {
+        self.remote = Some(remote);
+        // 首次探测仍读取转录并重建 P15 的完成集合，不能把旧长度当作完整观察。
+        self.restored = observed;
+    }
     fn verified(
         &self,
         probe: bool,
@@ -53,21 +67,37 @@ impl Binding {
         let info = file.metadata().ok()?;
         // 新进程不能接管已有记录；已观察过的文件换代或截短后也不自动重绑。
         if info.created().ok()? < self.started
-            || observed
+            || self
+                .restored
                 .as_ref()
                 .is_some_and(|(old, len)| old != &identity || info.len() < *len)
+            || observed
+                .as_ref()
+                .is_some_and(|old| old.identity != identity || info.len() < old.len)
         {
             return None;
         }
-        if probe && observed.as_ref().is_some_and(|(_, n)| *n == info.len()) {
+        if probe && observed.as_ref().is_some_and(|old| old.len == info.len()) {
             return Some(None);
         }
         let id = self.id.to_string();
-        let (messages, state) = verified_claude_session(file, &id, &self.cwd)?;
+        let (messages, mut state) = verified_claude_session(file, &id, &self.cwd)?;
         if conpty::exited(&self.process, 0).ok()? {
             return None;
         }
-        *observed = Some((identity, info.len()));
+        if observed.as_ref().is_none_or(|old| old.len != info.len())
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|r| !r.observed(&identity, info.len()))
+        {
+            return None;
+        }
+        *observed = Some(Observation {
+            identity,
+            len: info.len(),
+            finished: Arc::new(std::mem::take(&mut state.finished)),
+        });
         Some(Some((messages, state)))
     }
     fn read(&self, mut meta: Value, before: Option<&str>, probe: bool) -> Option<Value> {
@@ -128,6 +158,19 @@ impl Sessions {
             crate::transcript::read_user_turn_image(images.get(index))
         }
     }
+    // 仅返回已通过同一进程、目录、文件及转录身份检查的完成标识。
+    pub(crate) fn finished_turns(
+        &self,
+        user: i64,
+        id: &str,
+    ) -> Option<Arc<std::collections::HashSet<String>>> {
+        self.read_transcript(user, id, None, true)?;
+        let uuid = id.parse().ok()?;
+        let terminal = self.0.lock().ok()?.get(&(user, uuid))?.clone()?;
+        let guard = terminal.claude.as_ref()?.observed.lock().ok()?;
+        (!terminal.closed.load(Ordering::Acquire)).then_some(guard.as_ref()?.finished.clone())
+    }
+
     pub fn transcript_rows(&self, user: i64) -> Vec<Value> {
         let mut rows = self.list(user);
         for row in &mut rows {
@@ -304,7 +347,9 @@ mod tests {
     }
 
     async fn exercise() {
-        let (state, _dir) = crate::tests::test_state();
+        let (mut state, _dir) = crate::tests::test_state();
+        Arc::get_mut(&mut state).unwrap().boot_config.public_origin =
+            Some("https://jmux.example.org".into());
         let user = state.db.ensure_owner_user();
         let root = crate::config::workspace_home();
         let dir = windows::page(&root, "", 0, false, "").unwrap();
@@ -344,7 +389,7 @@ mod tests {
                 })
                 .uri(url)
                 .header("host", "127.0.0.1")
-                .header("origin", "http://127.0.0.1")
+                .header("origin", "https://jmux.example.org")
                 .header("cookie", format!("jmux_auth={token}"))
                 .header("x-jmux-boot", &state.boot_id)
                 .header("x-jmux-assets", crate::asset_revision())
@@ -451,6 +496,13 @@ mod tests {
             409,
         )
         .await;
+        assert_eq!(caps["capabilities"]["download"], true);
+        let ticket = api(files.clone(), json!({"kind":"file","expectedRoot":root,"path":file_path,"download":true,"ticket":true}),200).await;
+        assert_eq!(ticket["size"], "文件预览".len());
+        assert!(ticket["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/jmux/downloads/"));
         let found = api(
             files,
             json!({"expectedRoot":root,"path":root,"query":"文"}),
@@ -560,6 +612,7 @@ mod tests {
         goal("resume", false);
         assert_eq!(history()["goal"]["status"], "active");
         mark("complete", 409).await;
+        crate::push::windows_test::claude_contract(state.clone(), &a, &append).await;
         let original = file(&a);
         let old = original.with_extension("old");
         fs::rename(&original, &old).unwrap();

@@ -6,6 +6,8 @@ const workspaces = [
   {id:"disk",host:"Windows",path:"F:\\",platform:"windows",writable:true,available:true},
   {id:"limited",host:"Windows",path:"G:\\研发项目",platform:"windows",writable:true,available:true},
   {id:"linux",host:"Linux",path:"/",platform:"linux",writable:true,available:true},
+  {id:"account-win",host:"Windows 账号",path:"F:\\现有项目",platform:"windows",account:true,writable:true,available:true},
+  {id:"account-linux",host:"Linux 账号",path:null,platform:"unknown",account:true,writable:true,available:true},
   {id:"offline",host:"失联",path:"/",platform:"linux",writable:true,available:false},
   {id:"read",host:"只读",path:"/",platform:"linux",writable:false,available:true},
 ];
@@ -130,6 +132,27 @@ await run(async ({browser,base,state}) => {
   assert(!state.requests.slice(since).some(url => url.startsWith("/api/providers/fs/") || url === "/api/providers/models"));
   assert(!state.writes.includes("/api/providers/dedicated"));
   assert.deepEqual(state.writes.filter(url => url.endsWith("/start")),[api+"/disk/start",api+"/disk/start"]);
+  // 从已知项目跨盘，或从没有任何已知项目的主机进入主目录和文件系统根。
+  await picker.click();
+  await host.selectOption("account-win");
+  await button("X:\\").click();
+  await page.getByLabel("目录路径").fill("X:\\外部项目");
+  await use.click();
+  assert.equal(await picker.innerText(), "Windows 账号 · X:\\外部项目");
+  await picker.click();
+  await host.selectOption("account-linux");
+  const input = page.getByLabel("目录路径");
+  await page.getByText("没有匹配的子目录").waitFor();
+  assert.equal(await input.inputValue(), "/home/test");
+  await button("根目录 /").click();
+  await button("srv").click();
+  await page.getByText("没有匹配的子目录").waitFor();
+  assert.equal(await input.inputValue(), "/srv");
+  await button("上一级").click();
+  await button("srv").waitFor();
+  await button("主目录").click();
+  await use.click();
+  assert.equal(await picker.innerText(), "Linux 账号 · /home/test");
   console.log("新建工作区盘符、盘根、跨端授权、模型隔离、拒绝与重试通过");
 }, (path,req,res,state) => {
   if (path === "/api/jmux/capabilities") return {
@@ -151,6 +174,20 @@ await run(async ({browser,base,state}) => {
   const root = workspaces.find(r=>r.id===id);
   if (action === "directories") {
     const params = new URL(req.url,"http://localhost").searchParams;
+    if (root.account) {
+      const windows = id === "account-win";
+      const platform = windows ? "windows" : "linux";
+      const home = windows ? "C:\\Users\\test" : "/home/test";
+      if (params.get("view") === "drives")
+        return {data:{rootId:id,platform,home,drives:windows ? ["C:\\","F:\\","X:\\"] : []}};
+      assert.equal(params.get("rootId"), id);
+      const prefix = params.get("prefix");
+      const current = prefix === "~" ? home : prefix;
+      assert((windows ? ["X:\\", "X:\\外部项目"] : [home, "/", "/srv"]).includes(current));
+      const entries = current === "/" ? [{path:"/srv", name:"srv"}] : [];
+      return {data:{rootId:id,home,current,parent:current === "/srv" ? "/" : null,
+        directoryId:"account-id",platform,entries,suggestions:[],exact:true}};
+    }
     assert.equal(params.get("rootId"),id);
     assert(root.available && root.writable);
     assert(["~",root.path].includes(params.get("prefix")));

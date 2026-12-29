@@ -70,7 +70,7 @@ pub struct Snapshot {
     pub(super) answered_question: Option<String>,
     pub prompts: HashMap<String, Value>,
     active_since: Option<Instant>,
-    last_notification: Option<String>,
+    active_turn: Option<String>,
     views: HashMap<String, (Option<String>, i64, Instant)>,
 }
 struct Call {
@@ -299,7 +299,7 @@ impl Registry {
             }
             let _ = rt.created.set(created);
         }
-        rt.watch_completion(state, session.user.id, false);
+        rt.watch_completion(state, session.user.id, None);
         let _ = rt.subscribed.set(());
         {
             let mut slots = self.0.lock().unwrap();
@@ -385,17 +385,20 @@ impl Registry {
     }
 }
 impl Runtime {
-    pub fn watch_completion(&self, state: &Arc<crate::state::AppState>, user: i64, active: bool) {
+    pub fn watch_completion(
+        &self,
+        state: &Arc<crate::state::AppState>,
+        user: i64,
+        active: Option<&str>,
+    ) {
         if self.owner != Some(user) {
             return;
         }
         let _ = self.recipient.set((Arc::downgrade(state), user));
-        if active {
-            self.snapshot
-                .lock()
-                .unwrap()
-                .active_since
-                .get_or_insert_with(Instant::now);
+        if let Some(turn) = active {
+            let mut snapshot = self.snapshot.lock().unwrap();
+            snapshot.active_turn.get_or_insert_with(|| turn.to_owned());
+            snapshot.active_since.get_or_insert_with(Instant::now);
         }
     }
     pub fn live(&self) -> bool {
@@ -585,7 +588,7 @@ impl Runtime {
             return Err(AppError::new(409, "OUTCOME_UNKNOWN", "Refresh task list."));
         }
         let rt = Self::attach(ws, id, Some(permit.session.user.id));
-        rt.watch_completion(&permit.state, permit.session.user.id, false);
+        rt.watch_completion(&permit.state, permit.session.user.id, None);
         let _ = rt.subscribed.set(());
         slots.insert(key, Arc::new(OnceCell::new_with(Some(rt))));
         Ok(json!({"threadId":id}))
@@ -709,18 +712,20 @@ impl Runtime {
             let turn = p["turn"]["id"].as_str();
             if method == "turn/started" {
                 s.active_since = Some(Instant::now());
-            } else {
+                s.active_turn = turn.map(str::to_owned);
+            } else if s.active_turn.is_none() || s.active_turn.as_deref() == turn {
+                let matched = s.active_turn.is_some();
                 s.active_since = None;
+                s.active_turn = None;
                 if let (Some(turn), Some((state, user))) = (turn, self.recipient.get()) {
-                    if s.last_notification.as_deref() != Some(turn)
-                        && p["turn"]["status"] != "interrupted"
-                    {
-                        s.last_notification = Some(turn.to_owned());
+                    if matched && p["turn"]["status"] == "completed" {
                         if let Some(state) = state.upgrade() {
-                            crate::push::completed(state, *user, "codex-task", &self.thread);
+                            crate::push::codex_completed(state, *user, &self.thread, turn);
                         }
                     }
                 }
+            } else {
+                return true;
             }
             s.prompts.retain(|_, q| {
                 let owner = q["params"]["turnId"].as_str();
@@ -981,7 +986,7 @@ mod isolation {
         let (probe, _) = pair(&id, None).await;
         assert!(probe.bind(&a).is_err());
         assert!(first.bind(&b).is_err());
-        first.watch_completion(&state, b.user.id, true);
+        first.watch_completion(&state, b.user.id, Some("foreign"));
         assert!(first.recipient.get().is_none());
         assert!(first.snapshot.lock().unwrap().active_since.is_none());
         let registry = &state.codex.registry;
@@ -1063,3 +1068,27 @@ mod windows_tasks;
 #[cfg(all(test, windows))]
 #[path = "windows_interactions.rs"]
 mod windows_interactions;
+
+#[cfg(all(test, windows))]
+pub(crate) async fn replay_completions(
+    state: &Arc<crate::state::AppState>,
+    user: i64,
+    id: &str,
+    turn: &str,
+) {
+    let (rt, _peer) = isolation::pair(id, Some(user)).await;
+    rt.watch_completion(state, user, Some(turn));
+    let event = |method: &str, thread: &str, turn: &str, status: &str| {
+        assert!(rt.observe(
+            json!({"method":method,"params":{"threadId":thread,"turn":{"id":turn,"status":status}}})
+        ))
+    };
+    event("turn/completed", "foreign", turn, "completed");
+    event("turn/completed", id, "unrelated", "completed");
+    event("turn/completed", id, turn, "completed");
+    event("turn/completed", id, turn, "completed");
+    for status in ["interrupted", "failed"] {
+        event("turn/started", id, status, "inProgress");
+        event("turn/completed", id, status, status);
+    }
+}

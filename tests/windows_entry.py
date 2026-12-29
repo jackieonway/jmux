@@ -122,8 +122,8 @@ def check(binary, tmp):
         screen.find("本机服务运行中")
         old = screen.proc.pid
         print("系统快捷方式启动管理页", flush=True)
-        screen.click("偏好设置")
-        screen.click("首次配置")
+        screen.click("环境变量")
+        screen.click("编辑")
         screen.click("保存并启动")
         screen.click("确认并重启")
         wait(lambda: not belongs(old, exe), 20)

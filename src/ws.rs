@@ -559,6 +559,8 @@ async fn dedicated_loop(
     let mut buf = [0u8; 16384];
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // 首个 tick 默认立即就绪。避免快速退出时客户端还在回复初始 Ping，漏读退出帧。
+    ping.reset();
     let mut last_seen = tokio::time::Instant::now();
     let mut tick = interval(Duration::from_secs(AUTH_CHECK_SECS));
     loop {

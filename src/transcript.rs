@@ -847,6 +847,8 @@ pub fn read_claude_file(file: fs::File) -> Vec<NormalizedMessage> {
 
 #[derive(Default)]
 pub struct ClaudeState {
+    #[cfg(windows)]
+    pub finished: std::collections::HashSet<String>,
     pub goal: Value,
     pub effort: Option<String>,
     pending_setting: Option<(String, String, String)>,
@@ -1112,6 +1114,21 @@ pub fn verified_claude_session(
         }
         let uuid = row["uuid"].as_str().filter(|s| !s.is_empty())?;
         verified = true;
+        if row["type"] == "assistant"
+            && row["isApiErrorMessage"] != true
+            && matches!(
+                row["message"]["stop_reason"].as_str(),
+                Some("end_turn" | "stop_sequence" | "max_tokens")
+            )
+        {
+            let key = row["message"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(uuid);
+            if key.len() <= 256 {
+                state.finished.insert(key.to_owned());
+            }
+        }
         state.observe(&row, id);
         if let Some(mut turns) = parse_transcript_value(&row, uuid) {
             messages.append(&mut turns);

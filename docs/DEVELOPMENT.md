@@ -53,7 +53,7 @@ Windows 项目列表在前台每 5 秒刷新。桌面端与 JMux 控制端可能
 
 Windows 从 goals_1.sqlite 读取最近 100 条目标状态，详情通过当前线程的 `thread/goal/get` 获取。已保存线程按原权限编辑，外部运行时只读。目标进行中可以没有正在执行的轮次。用 `python -X utf8 tests/windows_interactions.py` 和 `node web/tests/windows-live-status.mjs` 检查目标与任务的独立状态和操作回读。
 
-Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没有可用窗口时再查询控制端，认证异常时只读诊断账号类型。运行 `python -X utf8 tests/windows_quota.py` 及 `node web/tests/windows-quota.mjs`，详见[额度验证](validation/windows-quota.md)。
+Windows 先读取与控制端相同的 `CODEX_HOME/sessions`，按事件时间选取最新的 `token_count.rate_limits`。没有可用窗口时才调用 `account/rateLimits/read` 读取 `rateLimits`，认证失败时只读诊断账号类型。全过程共用 3 秒。运行 `python -X utf8 tests/windows_quota.py` 及 `node web/tests/windows-quota.mjs`，详见[额度验证](validation/windows-quota.md)。
 
 文件读取回归使用 `cargo test --locked --bin jmux -- workspace::windows windows_image_scope windows_contract`。在 Windows 原生控制台单独执行 `cargo test --locked --bin jmux claude_binding_contract`，再运行 `python -X utf8 tests/windows_tasks.py`。该夹具把测试工作区与 CLI 私有目录分开。浏览器用例见 `web/tests/windows-files.mjs` 和 `web/tests/document-preview.mjs`。
 
@@ -64,6 +64,10 @@ Windows 先按 Linux 规则读取同一 Codex 目录的近期额度事件。没�
 Windows 状态页枚举当前登录会话可见的所有盘符。容量尚未返回或不可用时显示未知，状态展示不授予文件访问权限。原生运行 `cargo test --locked --bin jmux -- windows_disks`，手机模拟使用 `node web/tests/windows-disks.mjs`。
 
 ### Windows 桌面远程项目
+
+托盘启动时根据 Codex 当前账号与已保存主机自动列出项目。验证时用 `python -X utf8 tests/windows_remote_control.py --mode automatic`，夹具使用独立控制端点、本机代理与模拟模型，覆盖无固定项目、目录新建、归档、恢复、删除二次确认、重复提交和只读保护。只在隔离环境运行，测试会永久删除夹具创建的临时会话。浏览器回归使用 `windows-remote-archive.mjs`、`windows-remote-new.mjs`、`windows-remote-parity.mjs` 和 `matrix.mjs`。下载、通知和终端恢复分别使用 `windows-downloads.mjs`、`tests/windows_notifications.py`、`tests/windows_recovery.py`。真实跨机访问需单独验收。
+
+以下项目范围配置仅适用于显式 CLI 启动。桌面入口无需手动填写项目标识。
 
 在 Windows 上执行 `jmux codex-remote list`，仅从当前 `CODEX_HOME` 的桌面配置读取项目。每行依次为工作区标识、主机代号、连接配置状态、标签、远程目录。该命令不连接主机。单独确认要给已配对设备开放的项目，在现有启动环境设置 `JMUX_CODEX_REMOTE_WORKSPACES`，值为选中行的第一列，多个值用英文逗号分隔，最多 128 项。保留原有本地工作区设置和 `jmux start` 命令。缺省、空值、通配符和错误格式均关闭远程入口。移除配置并重启即可撤销，主机、端口、身份文件路径或项目目录变更后需重新核对标识。
 

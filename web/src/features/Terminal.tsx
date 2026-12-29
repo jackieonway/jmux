@@ -319,7 +319,7 @@ export function TerminalPane({ mirror, id, server, t, menu, autoConnect }: Props
         </small>
       )}
       <div role="status">
-        <span>{allowed ? connectionLabel() : t("未启用终端控制", "Terminal control disabled")}</span>
+        {allowed ? connectionLabel() : t("未启用终端控制", "Terminal control disabled")}
         {allowed && status !== "gone" && status !== "exited" &&
           (live || status === "connecting" ? (
             <button onClick={() => start(0)}>{t("断开", "Disconnect")}</button>

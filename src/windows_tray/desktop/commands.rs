@@ -13,7 +13,6 @@ use std::collections::HashMap;
 )]
 pub(super) enum Request {
     Status,
-    Projects,
     Firewall,
     Check,
     Pair,
@@ -39,7 +38,6 @@ pub(super) enum Request {
     Origin {
         origin: String,
         rp: String,
-        workspace: String,
         port: u16,
     },
     Permission {
@@ -175,12 +173,6 @@ fn sync_command(request: Request) -> Result<Value, String> {
     let mut changes = settings::Updates::new();
     match request {
         Status => return Ok(status()),
-        Projects => {
-            let remote=crate::codex::remote::choices().map(|rows| rows.into_iter().map(|row| {
-                json!({"id":row.id,"host":row.host,"path":row.path,"level":row.level,"available":row.available})
-            }).collect::<Vec<_>>());
-            return Ok(json!({"remote":remote}));
-        }
         Firewall => {
             settings::sync_firewall(&service()?.boot_config)?;
             return Ok(json!("网络访问规则已更新。"));
@@ -209,12 +201,7 @@ fn sync_command(request: Request) -> Result<Value, String> {
             }))
         }
         Exit => {}
-        Origin {
-            origin,
-            rp,
-            port,
-            workspace,
-        } => {
+        Origin { origin, rp, port } => {
             let url = reqwest::Url::parse(&origin).map_err(|_| "手机入口必须为 HTTPS 地址。")?;
             if url.scheme() != "https"
                 || url.path() != "/"
@@ -230,10 +217,6 @@ fn sync_command(request: Request) -> Result<Value, String> {
             changes.insert(
                 "PUBLIC_ORIGIN".into(),
                 Some(url.origin().ascii_serialization()),
-            );
-            changes.insert(
-                "JMUX_WORKSPACE_HOME".into(),
-                Some(workspace.trim().to_owned()),
             );
             changes.insert("RP_ID".into(), Some(rp));
             changes.insert("SERVER_PORT".into(), Some(port.to_string()));
@@ -356,6 +339,9 @@ mod tests {
     fn desktop_request_is_closed() {
         for bad in [
             json!({"op":"run"}),
+            json!({"op":"projects"}),
+            json!({"op":"env","values":{"JMUX_WORKSPACE_HOME":"C:\\work"}}),
+            json!({"op":"env","values":{"JMUX_CODEX_REMOTE_CONTROL":"*"}}),
             json!({"op":"browse","params":{}}),
             json!({"op":"env","values":{"JMUX_ENV_FILE":"other"}}),
             json!({"op":"env","values":{"HOST":"127.0.0.1","JMUX_DATA_DIR":"other"}}),

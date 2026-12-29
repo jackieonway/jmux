@@ -257,5 +257,5 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if CheckForMutexes('{#Running}') then
-    Result := '请先通过 JMux 托盘菜单退出，或在控制台按 Ctrl+C 查看终端清单。确认退出后重试，或取消本次安装。';
+    Result := '请先通过 JMux 托盘菜单退出，或在控制台按 Ctrl+C 查看终端清单。独立终端模式下请先启动原服务并选择 STOP。确认退出后重试。';
 end;

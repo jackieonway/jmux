@@ -123,7 +123,7 @@ pub async fn put_locale(
 }
 
 fn delivery(state: &AppState, session: &crate::auth::Session) -> Value {
-    json!({"enabled":crate::capabilities::Capability::Preferences.enabled(),
+    json!({"enabled":crate::capabilities::Capability::Preferences.enabled() && state.boot_config.public_origin.is_some(),
         "registered":state.db.has_push_device(session.user.id,session.credential_id.as_deref(),session.version)})
 }
 
@@ -677,12 +677,15 @@ pub async fn push_unsubscribe(
     if endpoint.is_empty() {
         return AppError::bare(400, "Missing endpoint").into_response();
     }
-    state
-        .db
-        .delete_push_subscription_for_user(session.user.id, endpoint);
+    state.db.unsubscribe_device(
+        session.user.id,
+        session.credential_id.as_deref(),
+        session.version,
+        endpoint,
+    );
     json_response(
         StatusCode::OK,
-        &json!({ "success": true, "device": device_state(&state, session.user.id, Some(endpoint)) }),
+        &json!({ "success": true, "device": device_state(&state, session.user.id, None) }),
     )
 }
 
@@ -695,6 +698,20 @@ pub async fn push_test(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let Ok(parsed) = parse_json_body(&body) else {
+        return invalid_subscription();
+    };
+    let Some(endpoint) = parsed["endpoint"].as_str() else {
+        return invalid_subscription();
+    };
+    if !state.db.owns_push_endpoint(
+        session.user.id,
+        session.credential_id.as_deref(),
+        session.version,
+        endpoint,
+    ) {
+        return invalid_subscription();
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -713,12 +730,6 @@ pub async fn push_test(
         }
         guard.insert(session.user.id, now);
     }
-    let Ok(parsed) = parse_json_body(&body) else {
-        return invalid_subscription();
-    };
-    let Some(endpoint) = parsed["endpoint"].as_str() else {
-        return invalid_subscription();
-    };
     let ok = crate::push::deliver(&state, session.user.id, endpoint, &json!({"kind":"test"})).await;
     json_response(
         if ok {

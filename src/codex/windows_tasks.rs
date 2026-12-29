@@ -415,6 +415,15 @@ async fn write_contract() {
         api(&endpoint, preview(&fresh["attachment"]), 200).await["content"],
         "任务预览"
     );
+    assert_eq!(caps["capabilities"]["download"], true);
+    let download = |view: &Value| json!({"kind":"file","path":file,"expectedRoot":root,"attachment":view["attachment"],"download":true,"ticket":true});
+    api(&endpoint, download(&first), 409).await;
+    let ticket = api(&endpoint, download(&fresh), 200).await;
+    assert_eq!(ticket["size"], "任务预览".len());
+    assert!(ticket["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("/api/jmux/downloads/"));
     let path = format!("{empty_path}/messages");
     api(&path, write(&first, "old"), 409).await;
     let mut wrong = write(&fresh, "wrong");

@@ -170,11 +170,12 @@ async fn trees(root: &Path) {
             io::ErrorKind::PermissionDenied
         );
         sleep(Duration::from_millis(100)).await;
-        for i in 0..3 {
+        for i in 0..4 {
             let mut ticket = agent.ticket.clone();
             match i {
                 0 => ticket.owner += 1,
                 1 => ticket.instance = Uuid::new_v4().to_string(),
+                2 => ticket.target = rand::random(),
                 _ => ticket.key = rand::random(),
             }
             let wrong = Agent {

@@ -48,7 +48,11 @@ fn parse_codex_rate_limit_line(line: &str) -> Option<Value> {
                         .and_then(|v| v.as_f64())
                         .filter(|v| *v > 0.0)
                     {
-                        Some((r * 1000.0) as i64)
+                        Some(if r < 100_000_000_000.0 {
+                            (r * 1000.0) as i64
+                        } else {
+                            r as i64
+                        })
                     } else {
                         raw_obj
                             .get("resets_in_seconds")
@@ -170,6 +174,24 @@ pub(crate) fn snapshot(mut events: Vec<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollout_uses_latest_event_and_keeps_millisecond_timestamps() {
+        let event = |bucket, reset| {
+            json!({"timestamp":"2026-01-01T00:00:00Z","payload":{
+            "type":"token_count","rate_limits":{"limit_id":bucket,
+            "primary":{"used_percent":23.5,"window_minutes":300,"resets_at":reset}}}})
+        };
+        let previous = event("codex", 1767225820_i64);
+        let latest = event("custom", 1767225720000_i64);
+        let parsed = latest_codex_event(&format!("{previous}\n{latest}")).unwrap();
+        assert_eq!(
+            parsed["rateLimits"]["windows"][0]["resetsAt"],
+            1767225720000_i64
+        );
+        assert_eq!(parsed["rateLimits"]["windows"][0]["windowMinutes"], 300.0);
+        assert_eq!(parsed["rateLimits"]["windows"][0]["usedPercent"], 23.5);
+    }
+
     #[test]
     fn rollout_windows_only_and_latest_record() {
         let sample = json!({"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"token_count",

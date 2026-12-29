@@ -1,10 +1,13 @@
 """Windows 11 离线配额契约。仅使用新建的临时 CLI 目录和本地套接字。"""
 import csv
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
+import uuid
 
 from windows_control import candidate
 
@@ -52,9 +55,24 @@ def run(binary, provider):
                     break
                 time.sleep(.1)
             assert socket.exists() and server.poll() is None
-            subprocess.run([binary, "--ignored", "--exact",
-                            "windows_quota::tests::isolated_account_quota", "--nocapture"],
-                           cwd=folder, env=env, check=True, timeout=30)
+            command = [binary, "--ignored", "--exact",
+                       "windows_quota::tests::isolated_account_quota", "--nocapture"]
+            subprocess.run(command, env=env, cwd=folder, check=True, timeout=30)
+            # 同一官方控制端无法提供额度时，依然应先显示当前目录中的窗口。
+            now = datetime.now(timezone.utc)
+            day = home / "sessions" / now.strftime("%Y/%m/%d")
+            day.mkdir(parents=True, exist_ok=True)
+            rollout = day / f"rollout-{now:%Y-%m-%dT%H-%M-%S}-{uuid.uuid4()}.jsonl"
+            reset = int(now.timestamp()) + 3600
+            limits = {
+                "primary": {"used_percent": 23.5, "window_minutes": 300, "resets_at": reset},
+                "secondary": {"used_percent": 57, "window_minutes": 10080, "resets_at": reset + 86400},
+            }
+            event = {"timestamp": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                     "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}}
+            rollout.write_text(json.dumps(event) + "\n", encoding="utf-8")
+            subprocess.run(command, env=dict(env, JMUX_TEST_ROLLOUT="1"), cwd=folder,
+                           check=True, timeout=30)
         finally:
             server.terminate()
             server.wait(timeout=10)

@@ -1,6 +1,7 @@
 //! 只按已核验的账号和线程复用。相同目录、名称或 PID 均不能代替线程身份。
 use super::*;
 use crate::codex::{runtime::stale, CodexTasks};
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Binding {
     pub(super) id: String,
     cwd: String,
@@ -8,6 +9,34 @@ pub(super) struct Binding {
     endpoint: [u32; 5],
 }
 impl Binding {
+    pub(super) fn launch(
+        self,
+        sessions: &Sessions,
+        slot: Reservation,
+        spec: Launch,
+    ) -> Result<Value, AppError> {
+        let dir = windows::open_thread(&spec.cwd).ok_or_else(stale)?;
+        let (_held, endpoint) = CodexTasks::new().resume_endpoint()?;
+        if self.cwd != spec.cwd
+            || spec.cli != "codex"
+            || dir.id != self.directory
+            || spec.directory_id != self.directory
+            || self.endpoint != endpoint
+        {
+            return Err(stale());
+        }
+        let program = provider_cli::resolve("codex")
+            .filter(|p| p.script.is_none())
+            .ok_or_else(failed)?;
+        let id = Uuid::parse_str(&self.id).map_err(|_| stale())?;
+        let args = vec![
+            "resume".into(),
+            "--remote".into(),
+            "unix://".into(),
+            id.to_string(),
+        ];
+        sessions.start(slot, spec, program, args, Some((self, dir)))
+    }
     pub(super) fn valid(&self) -> bool {
         windows::open_thread(&self.cwd).is_some_and(|d| d.id == self.directory)
             && CodexTasks::new()

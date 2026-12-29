@@ -287,11 +287,7 @@ pub async fn task_detail(
     if let Err(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    rt.watch_completion(
-        &state,
-        session.user.id,
-        snapshot["activeTurnId"].is_string(),
-    );
+    rt.watch_completion(&state, session.user.id, snapshot["activeTurnId"].as_str());
     json_response(StatusCode::OK, &snapshot)
 }
 

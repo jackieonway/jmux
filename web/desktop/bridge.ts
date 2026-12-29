@@ -2,13 +2,6 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Device = { id: string; name: string; added: string };
 export type Session = { title: string; provider: string; cwd: string };
-export type Project = {
-  id: string;
-  host: string;
-  path: string;
-  level: number;
-  available: boolean;
-};
 export type Snapshot = {
   ready: boolean;
   problem: string;
@@ -41,7 +34,6 @@ export type Request =
   | {
       op:
         | "status"
-        | "projects"
         | "firewall"
         | "pair"
         | "cancel"
@@ -57,7 +49,7 @@ export type Request =
   | { op: "window"; action: "minimize" | "maximize" | "close" | "drag" }
   | { op: "pause"; paused: boolean }
   | { op: "revoke"; id: string }
-  | { op: "origin"; origin: string; rp: string; port: number; workspace: string }
+  | { op: "origin"; origin: string; rp: string; port: number }
   | { op: "permission"; index: number; value: boolean }
   | { op: "env"; values: Record<string, string> }
   | { op: "tunnel"; enabled: boolean; values: string[]; token: string };

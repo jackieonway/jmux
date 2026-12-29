@@ -264,6 +264,20 @@ impl CodexTasks {
     }
 }
 
+#[cfg(windows)]
+const THREAD_SOURCES: [&str; 10] = [
+    "cli",
+    "vscode",
+    "exec",
+    "appServer",
+    "subAgent",
+    "subAgentReview",
+    "subAgentCompact",
+    "subAgentThreadSpawn",
+    "subAgentOther",
+    "unknown",
+];
+
 fn validate_thread_id(id: &str) -> Result<(), AppError> {
     if uuid::Uuid::parse_str(id).is_err() {
         return Err(AppError::new(404, "TASK_NOT_FOUND", "Unknown task."));

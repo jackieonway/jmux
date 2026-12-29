@@ -14,9 +14,13 @@ const workspace = {
   available: true,
   conversation: true,
   writable: true,
+  account: true,
+  archiveRead: true,
 };
 const first = "a".repeat(64);
 const fresh = "b".repeat(64);
+const archivedThread = "d".repeat(64);
+let retryOlder = true;
 const baseOf = id => api + "/" + workspace.id + "/" + id;
 const route = id => "#/codex-remote/" + workspace.id + "/" + id;
 const cwd = "/work/atlas-web";
@@ -76,11 +80,32 @@ await run(async ({ browser, base, state }) => {
     await p.screenshot({ path: join(preview, "remote-parity-" + name + ".png"), animations: "disabled" });
   };
   await p.goto(base + "/#/codex");
+  const earlier = button("更早会话 · " + workspace.host);
+  await earlier.waitFor();
+  await button("已归档").click();
+  // 即使首个批次没有可展示的记录，也能继续加载归档。
+  await p.locator(".archive-summary").waitFor();
+  await earlier.click();
   await p.locator(".remote-project .project-toggle").click();
-  await p.locator(".remote-project .task-card").click();
+  await p.getByText("其他目录的归档会话").click();
+  await p.getByText("远程归档正文").waitFor();
+  assert.equal(await editor.count(), 0);
+  assert.equal(posts.length, 0);
+  await button("返回会话列表").click();
+  await button("未归档").click();
+  await p.locator(".remote-project .project-toggle").click();
+  await earlier.click();
+  await button("读取失败 · 重试 · " + workspace.host).click();
+  const other = p.locator(".remote-project").filter({hasText:"older-project"});
+  await other.locator(".project-toggle").click();
+  await other.getByText("/work/older-project", {exact:true}).waitFor();
+  assert.equal(await p.locator(".remote-project").count(), 2);
+  assert.equal(await p.locator(".remote-project .task-card").count(), 2);
+  await p.locator(".remote-project .task-card").filter({hasText:title}).click();
   await live();
   assert.equal(new URL(p.url()).hash, route(first));
   await chat.locator(".project-host").filter({ hasText: workspace.host }).waitFor();
+  await chat.locator(".project-name").filter({hasText:cwd}).waitFor();
   await chat.locator(".goal-bar").filter({ hasText: objective }).waitFor();
   await chat.locator(".model-summary").filter({ hasText: "gpt-5-mini" }).waitFor();
   await timeline.locator(".markdown strong").filter({ hasText: "搜索结果" }).waitFor();
@@ -296,8 +321,27 @@ await run(async ({ browser, base, state }) => {
     },
   };
   if (url === api) return { workspaces: [workspace] };
-  if (url === api + "/summary/" + workspace.id)
-    return { projects: [{ id: workspace.id, threads: [{ id: first, title, status: "idle", updatedAt: 100 }], hasMore: false }] };
+  const params = new URL(req.url, "http://localhost").searchParams;
+  const archived = params.get("archived") === "true";
+  const recent = { id:first, title, cwd, status:"idle", updatedAt:100 };
+  if (url === api + "/summary/" + workspace.id) {
+    return {archived,projects:[{id:workspace.id,threads:archived ? [] : [recent],
+      hasMore:true,nextCursor:archived ? "archived/+page" : "older/+page"}]};
+  }
+  if (url === api + "/" + workspace.id) {
+    assert.equal(params.get("cursor"), archived ? "archived/+page" : "older/+page");
+    if (archived) return {archived,threads:[{...recent,id:archivedThread,cwd:"/srv/reports",title:"其他目录的归档会话"}],hasMore:false};
+    if (retryOlder) {
+      retryOlder = false;
+      res.writeHead(503).end("{}");
+      return false;
+    }
+    return {archived,threads:[recent,{...recent,id:"c".repeat(64),cwd:"/work/older-project",title:"另一项目的旧会话"}],hasMore:false};
+  }
+  if (url === baseOf(archivedThread)) {
+    assert(archived);
+    return {archived,hasMore:false,messages:[{role:"user",text:"远程归档正文"}]};
+  }
   if (!url.startsWith(api + "/")) return;
   const current = url.startsWith(baseOf(first) + "/") ? view : next;
   const { id, attachment } = current;

@@ -34,7 +34,7 @@ export function Conversation({
   go,
   remote,
 }: {
-  remote?: { workspace: string; platform?: string; host: string; label: string; scope: ReactNode; fromAgent?: boolean };
+  remote?: { workspace: string; platform?: string; host: string; label: string; scope: (cwd?: string) => ReactNode; fromAgent?: boolean };
   id: string;
   t: Translate;
   server: Server;
@@ -44,7 +44,6 @@ export function Conversation({
   drafts: Map<string, Draft>;
 }) {
   const { codexControl, fileRead, notifications } = server.capabilities;
-  const windows = (remote ? remote.platform : server.platform) === "windows";
   const draftKey = remote ? JSON.stringify([remote.workspace,id]) : id;
   const [view, show] = useState<View>(),
     [phase, set] = useState<Phase>("sync"),
@@ -52,6 +51,7 @@ export function Conversation({
       () => drafts.get(draftKey) ?? { text: "", target: "", unknown: false },
     );
   // 外部进程的运行证据仅供展示。详情仍可阅读及起草，不能据此接管或派发。
+  const windows = remote?.platform === "unknown" ? /^[a-z]:[\\/]/i.test(view?.cwd ?? "") : (remote ? remote.platform : server.platform) === "windows";
   const externalRunning = view?.externalRunning === true;
   const taskWrite = !externalRunning && server.capabilities.taskWrite === true;
   const taskModels = !externalRunning && server.capabilities.taskModels;
@@ -170,9 +170,9 @@ export function Conversation({
     if (previous && previous.attachment === view.attachment && !view.activeTurnId && view.lastStoredTurnId === previous.turn) {
       let enabled = false;
       try { enabled = localStorage.getItem("jmux.ui.local-notifications") === "1"; } catch {}
-      if (notifications && enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
+      if (!view.interruption && notifications && enabled && typeof Notification !== "undefined" && Notification.permission === "granted" && "serviceWorker" in navigator) {
         void fetch("/api/settings/notification-preferences", {cache:"no-store"}).then(r => r.ok ? r.json() : null).then(async data => {
-          if (data?.preferences?.events?.stop) await (await navigator.serviceWorker.ready).showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`});
+          if (data?.preferences?.events?.stop) await (await navigator.serviceWorker.ready).showNotification("JMux", {body:t("当前会话的这一轮已结束", "The current conversation turn has ended"), tag:`jmux-turn-${id}`,data:{path:`/#/codex-task/${encodeURIComponent(id)}`}});
         }).catch(() => {});
       }
       previousTurn.current = null;
@@ -352,7 +352,7 @@ export function Conversation({
         </span>
         {remote ? <div className="min-w-0 flex-1">
           <h1 className="truncate">{view?.title || remote.label}</h1>
-          <div className="scope-label">{remote.scope}</div>
+          <div className="scope-label">{remote.scope(view?.cwd)}</div>
         </div> : <h1 className="truncate flex-1">{view?.title || id}</h1>}
         {taskTerminal && <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>}
       </header>

@@ -277,6 +277,10 @@ function localPath(href: string, base: string, cwd = base): string | undefined {
     if (!href || /^[?#]/.test(href)) return;
     try {
       const decoded=decodeURIComponent(href.split(/[?#]/,1)[0]).replace(/:\d+(?::\d+)?$/, "");
+      // 仅允许提交显式 APK 绝对路径，由服务端核对所配置产物根的身份。
+      if (windowsPath(decoded) && /\.apk$/i.test(decoded) &&
+          !decoded.split(/[\\/]/).some(part => part === ".." || part === "."))
+        return windowsTarget(decoded.slice(0,3), decoded, undefined, true);
       return windowsTarget(cwd, decoded, base,true);
     } catch { return; }
   }

@@ -105,7 +105,7 @@ def run(binary, cli, trusted, case="codex::windows_control::isolated_control", r
     base = Path(tempfile.mkdtemp(prefix="jp"))
     home = base / "h"
     home.mkdir()
-    workspace = base / "work" if case.endswith(("::write_contract", "::terminal_contract")) else home
+    workspace = base / "work" if case.endswith(("::write_contract", "::terminal_contract", "::recovery_contract", "::automatic_contract")) else home
     workspace.mkdir(exist_ok=True)
     sock = home / "app-server-control" / "app-server-control.sock"
     server = terminal = None
@@ -210,10 +210,13 @@ stream_max_retries = 0
         env["JMUX_WORKSPACE_HOME"] = str(workspace)
         if extra_env:
             env.update(extra_env)
+        if case.endswith("::recovery_contract"):
+            env["CLAUDE_CONFIG_DIR"] = str(home / "cc")
+            env["JMUX_CLI_PATH"] = os.pathsep.join([str(home), str(cli.parent)])
         env["TMP"] = env["TEMP"] = str(base)
         subprocess.run([binary, "--ignored", "--exact",
                         case, "--nocapture", "--test-threads=1"],
-                       env=env, cwd=workspace, check=True, timeout=timeout)
+                       env=env, cwd=workspace, check=True, timeout=180 if case.endswith("::recovery_contract") else timeout)
         if live:
             assert terminal.poll() is None, "接续时电脑端不应退出"
             if live == "questions":

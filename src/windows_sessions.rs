@@ -26,9 +26,13 @@ const REPLAY: usize = 224 * 1024;
 type Key = (i64, Uuid);
 type Entries = Mutex<HashMap<Key, Option<Arc<Terminal>>>>;
 #[derive(Default, Clone)]
-pub struct Sessions(Arc<Entries>, Arc<AtomicBool>);
+pub struct Sessions(
+    Arc<Entries>,
+    Arc<AtomicBool>,
+    Arc<std::sync::OnceLock<agent::Recovery>>,
+);
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Launch {
     pub user: i64,
     pub name: String,
@@ -85,6 +89,8 @@ mod claude;
 mod codex;
 
 struct Terminal {
+    pid: u32,
+    remote: Option<agent::Remote>,
     claude: Option<claude::Binding>,
     codex: Option<codex::Binding>,
     info: Mutex<Value>,
@@ -99,6 +105,9 @@ impl Terminal {
     fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         self.job.lock().unwrap().take();
+        if let Some(remote) = &self.remote {
+            remote.wake();
+        }
         self.updated.send_replace(());
     }
 }
@@ -143,14 +152,21 @@ impl Connection {
             self.terminal.stop();
             return true;
         }
-        self.terminal
+        let sent = self
+            .terminal
             .input
             .try_send(Pending {
                 active: Arc::downgrade(self.lease.as_ref().unwrap()),
                 permitted,
                 data,
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            if let Some(remote) = &self.terminal.remote {
+                remote.wake();
+            }
+        }
+        sent
     }
     pub fn rename(&self, title: &str) -> bool {
         let title = title.trim();
@@ -158,6 +174,14 @@ impl Connection {
             || title.chars().count() > 64
             || title.chars().any(char::is_control)
             || self.terminal.closed.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self
+            .terminal
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.rename(title))
         {
             return false;
         }
@@ -375,6 +399,9 @@ impl Sessions {
                 })?,
             ),
         };
+        if let Some(registry) = self.2.get() {
+            return registry.open(self, slot, spec, binding);
+        }
         let replay = Arc::new(Mutex::new(Replay::default()));
         let updated = watch::channel(()).0;
         let ring = replay.clone();
@@ -390,6 +417,8 @@ impl Sessions {
             "dedicated":true,"codexThreadId":binding.as_ref().map(|b|&b.id),"cwd":spec.cwd,"permission":spec.permission,"model":spec.model,"effort":spec.effort});
         let (tx, rx) = mpsc::sync_channel::<Pending>(32);
         let term = Arc::new(Terminal {
+            pid: child.pid,
+            remote: None,
             codex: binding,
             claude: claude::Binding::new(&spec, key.1, &child.process, started),
             info: Mutex::new(info.clone()),

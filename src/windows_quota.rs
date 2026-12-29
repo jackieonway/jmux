@@ -97,14 +97,15 @@ fn codex_snapshot(result: Result<Value, AppError>) -> Value {
             }
         }
     }
-    json!({"provider":"codex","state":"ok","capturedAt":now,"windows":windows})
+    json!({"provider":"codex","state":"ok","source":"appServer","capturedAt":now,"windows":windows})
 }
 
 pub async fn codex(client: &CodexTasks) -> Value {
     // 与 Linux 一致，优先展示当前用户最近的本地额度事件。未记录窗口时再查询控制端。
     // 两类来源都不能提供额度时才诊断账号，整个查询共享三秒预算。
     tokio::time::timeout(Duration::from_secs(3), async {
-        if let Some(local) = rollout::read(client).await {
+        if let Some(mut local) = rollout::read(client).await {
+            local["source"] = json!("rollout");
             return local;
         }
         let limits = client

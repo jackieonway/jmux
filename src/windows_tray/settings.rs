@@ -12,19 +12,12 @@ pub(super) const ORIGIN: usize = 202;
 const RP: usize = 203;
 const PORT: usize = 204;
 const TOOLS: usize = 205;
-const WORKSPACE: usize = 206;
 pub(super) const EDITABLE: &[&str] = &[
     "HOST",
     "SERVER_PORT",
     "TRUSTED_PROXIES",
     "CLIENT_IP_HEADER",
     "TRUSTED_PROXY_HOPS",
-    "JMUX_WORKSPACE_HOME",
-    "JMUX_WORKSPACE_ROOTS",
-    "JMUX_WORKSPACE_DRIVES",
-    "JMUX_CODEX_REMOTE_WORKSPACES",
-    "JMUX_CODEX_REMOTE_CONTROL",
-    "JMUX_CODEX_REMOTE_ROOTS",
     "JMUX_CLI_PATH",
 ];
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -155,7 +148,7 @@ pub(super) fn flag_enabled(key: &str) -> bool {
 }
 
 pub(super) fn open(hwnd: HWND) {
-    page(hwnd, 588);
+    page(hwnd, 528);
     label(hwnd, TITLE, "手机访问与权限", [22, 14, 420, 33]);
     label(hwnd, TOOLS, "正在检查本机工具…", [22, 52, 420, 43]);
     label(hwnd, 0, "手机 HTTPS 地址", [22, 101, 250, 20]);
@@ -170,14 +163,6 @@ pub(super) fn open(hwnd: HWND) {
     );
     label(hwnd, 0, "通行密钥域名（RP ID）", [22, 164, 260, 22]);
     edit(hwnd, RP, &field("RP_ID"), [22, 188, 416, 28], 0);
-    label(hwnd, 0, "主工作区（已有的本地目录）", [22, 224, 416, 22]);
-    edit(
-        hwnd,
-        WORKSPACE,
-        &field("JMUX_WORKSPACE_HOME"),
-        [22, 248, 416, 28],
-        0,
-    );
     for (i, (key, title)) in FLAGS.iter().enumerate() {
         let on = flag_enabled(key);
         check(
@@ -186,7 +171,7 @@ pub(super) fn open(hwnd: HWND) {
             title,
             [
                 22 + (i % 2) as i32 * 216,
-                288 + (i / 2) as i32 * 32,
+                228 + (i / 2) as i32 * 32,
                 202,
                 28,
             ],
@@ -201,9 +186,9 @@ pub(super) fn open(hwnd: HWND) {
     };
     let overrides = overrides();
     let info = if state().is_some() {
-        "权限立即生效。地址、端口或目录变更需重启。"
+        "权限立即生效。地址或端口变更需重启。"
     } else {
-        "首次使用请填写 HTTPS 地址和主工作区。"
+        "首次使用请填写 HTTPS 地址。"
     };
     let source = if overrides.is_empty() {
         String::new()
@@ -214,10 +199,10 @@ pub(super) fn open(hwnd: HWND) {
         hwnd,
         NOTE,
         &format!("{info}\n数据目录  {display}{source}"),
-        [22, 390, 416, 80],
+        [22, 330, 416, 80],
     );
-    button(hwnd, BACK, "返回", [22, 478, 110, 36]);
-    button(hwnd, SAVE, "保存并启动", [252, 478, 186, 36]);
+    button(hwnd, BACK, "返回", [22, 418, 110, 36]);
+    button(hwnd, SAVE, "保存并启动", [252, 418, 186, 36]);
     host().runtime.spawn(async {
         let tools = tokio::task::spawn_blocking(|| {
             let detect = |cli| {
@@ -358,35 +343,6 @@ fn save_config(changes: &Updates) -> Result<(), String> {
     }
     let cfg = &parsed.config;
     let value = |key: &str| env.get(key).map(String::as_str);
-    let local = [
-        "JMUX_WORKSPACE_HOME",
-        "JMUX_WORKSPACE_ROOTS",
-        "JMUX_WORKSPACE_DRIVES",
-    ];
-    if local.iter().any(|&key| changes.contains_key(key))
-        && crate::workspace::windows::Roots::parse(value(local[0]), value(local[1])).is_none()
-    {
-        return Err("请指定已有的本地工作区，附加目录须为不重复的 JSON 数组。".into());
-    }
-    if let Some(Some(drives)) = changes.get("JMUX_WORKSPACE_DRIVES") {
-        if drives != "*" && !drives.split(',').all(|item| {
-            matches!(item.trim().as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
-        }) {
-            return Err("请使用逗号分隔的盘符（如 C:,D:）或 *。".into());
-        }
-    }
-    for key in ["JMUX_CODEX_REMOTE_WORKSPACES", "JMUX_CODEX_REMOTE_CONTROL"] {
-        if let Some(Some(raw)) = changes.get(key) {
-            if !crate::codex::remote::valid_allowlist(raw) {
-                return Err(format!("{key} 请填写逗号分隔的远程项目指纹。"));
-            }
-        }
-    }
-    if let Some(Some(raw)) = changes.get("JMUX_CODEX_REMOTE_ROOTS") {
-        if !crate::codex::remote::valid_extra_roots(raw) {
-            return Err("请核对附加远程目录 JSON 和主机标识。".into());
-        }
-    }
     let lan = !config::is_loopback_bind_host(&cfg.bind_host);
     if lan && value("JMUX_FRPC_ENABLED") == Some("1") {
         return Err("使用局域网代理时，请先停用本机托管的 frpc。".into());
@@ -474,7 +430,6 @@ pub(super) fn save(hwnd: HWND) {
         (ORIGIN, "PUBLIC_ORIGIN"),
         (RP, "RP_ID"),
         (PORT, "SERVER_PORT"),
-        (WORKSPACE, "JMUX_WORKSPACE_HOME"),
     ] {
         let text = input(hwnd, id);
         let old = if id == PORT {

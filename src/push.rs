@@ -98,21 +98,43 @@ fn request(
     )
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Stub {
+    pub status: Option<reqwest::StatusCode>,
+    pub requests: Vec<reqwest::Request>,
+}
+
 pub async fn deliver(state: &AppState, user: i64, raw: &str, event: &Value) -> bool {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let Ok(_slot) = SLOTS.acquire().await else {
         return false;
     };
+    if event["kind"] != "test" && !enabled(state, user) {
+        return false;
+    }
     let Some(request) = request(state, user, raw, event) else {
         return false;
     };
-    let Ok(result) = request.send().await else {
-        return false;
+    #[cfg(not(test))]
+    let status = match request.send().await {
+        Ok(result) => result.status(),
+        Err(_) => return false,
     };
-    if matches!(result.status().as_u16(), 404 | 410) {
+    // 单元与路由测试只构造加密请求，禁止触达真实推送网关。
+    #[cfg(test)]
+    let status = {
+        let mut stub = state.push_stub.lock().unwrap();
+        let Some(status) = stub.status else {
+            return false;
+        };
+        stub.requests.push(request.build().unwrap());
+        status
+    };
+    if matches!(status.as_u16(), 404 | 410) {
         state.db.delete_push_subscription_for_user(user, raw);
     }
-    result.status().is_success()
+    status.is_success()
 }
 
 fn enabled(state: &AppState, user: i64) -> bool {
@@ -123,6 +145,25 @@ fn enabled(state: &AppState, user: i64) -> bool {
     }
     let prefs = state.db.get_preferences(user);
     prefs["channels"]["webPush"] == true && prefs["events"]["stop"] == true
+}
+
+/// 缓存随服务实例存活，避免控制连接重建后重复提醒。
+pub fn codex_completed(state: Arc<AppState>, user: i64, id: &str, turn: &str) {
+    if turn.is_empty() || turn.len() > 256 || id.len() > 160 {
+        return;
+    }
+    {
+        let mut recent = state.recent_codex_turns.lock().unwrap();
+        let key = (user, id.to_string(), turn.to_string());
+        if recent.contains(&key) {
+            return;
+        }
+        if recent.len() >= 4096 {
+            recent.pop_front();
+        }
+        recent.push_back(key);
+    }
+    completed(state, user, "codex-task", id);
 }
 
 pub fn completed(state: Arc<AppState>, user: i64, kind: &str, id: &str) {
@@ -232,6 +273,69 @@ pub async fn watch_claude(state: Arc<AppState>) {
     }
 }
 
+#[cfg(windows)]
+type ClaudeOffsets =
+    std::collections::HashMap<(i64, String), Arc<std::collections::HashSet<String>>>;
+
+#[cfg(windows)]
+fn claude_changes(state: &AppState, previous: &mut ClaudeOffsets) -> Vec<(i64, String)> {
+    let mut next = ClaudeOffsets::new();
+    let mut changed = Vec::new();
+    if crate::capabilities::Capability::Terminal.enabled() {
+        for user in state
+            .db
+            .push_users()
+            .into_iter()
+            .filter(|u| enabled(state, *u))
+        {
+            for row in state.terminals.list(user) {
+                if row["provider"] != "claude" {
+                    continue;
+                }
+                let Some(id) = row["id"].as_str() else {
+                    continue;
+                };
+                let Some(current) = state.terminals.finished_turns(user, id) else {
+                    continue;
+                };
+                let key = (user, id.to_owned());
+                // 首次观察或恢复偏好时建立基线，不重放暂停期间的记录。
+                if let Some(last) = previous.get(&key) {
+                    if !Arc::ptr_eq(last, &current) && current.difference(last).next().is_some() {
+                        changed.push(key.clone());
+                    }
+                }
+                next.insert(key, current);
+            }
+        }
+    }
+    *previous = next;
+    changed
+}
+
+#[cfg(windows)]
+pub async fn watch_claude(state: Arc<AppState>) {
+    let mut previous = ClaudeOffsets::new();
+    let mut timer = tokio::time::interval(Duration::from_secs(4));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let server = state.clone();
+        let Ok((next, changes)) = tokio::task::spawn_blocking(move || {
+            let changes = claude_changes(&server, &mut previous);
+            (previous, changes)
+        })
+        .await
+        else {
+            return;
+        };
+        previous = next;
+        for (user, id) in changes {
+            completed(state.clone(), user, "dedicated", &id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,3 +429,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[cfg(all(windows, test))]
+#[path = "push/windows_test.rs"]
+pub(crate) mod windows_test;
