@@ -81,6 +81,11 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
   const [revealed, reveal] = useState("");
   const [archiving, setArchiving] = useState("");
   const [archiveError, setArchiveError] = useState("");
+  useEffect(() => {
+    if (!archiveError) return;
+    const timer = window.setTimeout(() => setArchiveError(""), 10000);
+    return () => clearTimeout(timer);
+  }, [archiveError]);
   const [archived, setArchived] = useState<Set<string>>(() => new Set());
   const touch = useRef<{x:number; y:number; id:string} | null>(null);
   const suppressClick = useRef(false);
@@ -105,6 +110,8 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
         setArchiveError(t("远程会话已变化或正在运行，请核对列表后重试。", "Remote session changed or is running. Check the list and retry."));
       } else if (result === "denied") {
         setArchiveError(t("远程会话不可用，请检查连接和写入权限。", "Remote session unavailable. Check connectivity and write access."));
+      } else if (result === "offline") {
+        setArchiveError(t("远程连接不可用，操作未发送。连接恢复后请重试。", "Remote host offline. No change sent. Retry after reconnecting."));
       } else if (result === "unsupported") {
         setArchiveError(t("此远程 Codex 版本不支持该操作。", "This version of remote Codex does not support this operation."));
       }
@@ -273,6 +280,7 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
           </button>}
         <button
           onClick={() => {
+            setArchiveError("");
             if (remoteEnabled) remote.refresh();
             if (!online) { if (!remoteEnabled) window.location.reload(); return; }
             if (archiveMode) void library.load();
@@ -293,13 +301,16 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
         select={value => { setOpened(new Map()); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
-      {archiveError && <p role="alert">{archiveError}</p>}
+      {archiveError && <div className="notice" role="alert">
+        <span>{archiveError}</span>
+        <button type="button" onClick={() => setArchiveError("")}>{t("关闭", "Dismiss")}</button>
+      </div>}
       {remote.failed && <button className="notice" onClick={remote.refresh}>
         {t("远程项目加载失败 · 重试", "Remote projects unavailable · Retry")}
       </button>}
-      {remote.disconnected && <p className="notice" role="status">{t("此主机未连接，请在连接恢复后刷新。", "Host disconnected. Refresh after reconnecting.")}</p>}
+      {remote.disconnected && <p className="notice" role="status"><bdi>{remote.disconnected}</bdi> · {t("此主机未连接，正在自动重连。", "Host disconnected. Reconnecting automatically.")}</p>}
       {remote.incomplete && <div className="notice" role="alert">
-        {t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}
+        <bdi>{remote.incomplete}</bdi> · {t("远程内容加载失败，正在自动重试。", "Could not load remote data. Retrying automatically.")}
         <button type="button" onClick={remote.refresh}>{t("重试", "Retry")}</button>
       </div>}
       {!busy && !remote.loading && !groups.length && !failed && !remote.failed && !remote.incomplete && !remote.disconnected && (

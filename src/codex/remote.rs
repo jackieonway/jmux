@@ -14,6 +14,7 @@ pub(super) mod labels;
 mod live_test;
 mod transport;
 mod wsl;
+mod wsl_quota;
 use crate::{auth::require_auth, capabilities::can_read_tasks, errors::AppError, state::AppState};
 use axum::{
     extract::{Path, State},
@@ -25,6 +26,7 @@ pub(crate) use catalog::{enabled, list_local};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Duration};
+pub(crate) use wsl_quota::wsl_quotas;
 
 fn denied() -> AppError {
     AppError::new(404, "CODEX_REMOTE_NOT_FOUND", "远程工作区或会话不可用。")

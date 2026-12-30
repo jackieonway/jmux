@@ -52,7 +52,7 @@ const posts = [];
 const historyPages = [];
 const update = { type: "agentMessage", turnId: "previous", id: "update", text: "竖屏布局已验证。" };
 const middle = { type: "agentMessage", turnId: "previous", id: "middle", text: "正在准备横屏布局检查。" };
-let lastVersion;
+let lastVersion, restart = false;
 const ids = new Set();
 const calls = suffix => posts.filter(p => p.suffix === suffix);
 let authenticated = true;
@@ -80,7 +80,7 @@ await run(async ({ browser, base, state }) => {
     await p.screenshot({ path: join(preview, "remote-parity-" + name + ".png"), animations: "disabled" });
   };
   await p.goto(base + "/#/codex");
-  await p.getByText("远程内容加载失败，请检查连接。").waitFor();
+  await p.getByText("远程内容加载失败，正在自动重试。").waitFor();
   assert.equal(await button("更早会话 · " + workspace.host).count(), 0);
   await button("重试").click();
   await p.locator(".remote-project").filter({hasText:"older-project"}).waitFor();
@@ -121,6 +121,13 @@ await run(async ({ browser, base, state }) => {
     response.request().postDataJSON().action === "refresh",
   );
   assert.equal((await ping.json()).unchanged, true);
+  await editor.fill("重连前草稿");
+  restart = true;
+  await p.locator('.conversation[data-phase="lost"]').waitFor();
+  await live();
+  assert.equal(await editor.inputValue(),"重连前草稿");
+  assert.equal(calls("messages").length,0);
+  await editor.fill("");
   assert.deepEqual(historyPages, []);
   assert.equal(await prior.count(), 0);
   await timeline.evaluate(el => { el.scrollTop = 0; });
@@ -439,6 +446,10 @@ await run(async ({ browser, base, state }) => {
       if (id === fresh) {
         assert(body.historyVersion == null);
         return json({ view: current });
+      }
+      if (restart && body.action === "refresh") {
+        restart = false;
+        return res.writeHead(409).end(JSON.stringify({code:"CODEX_STALE"}));
       }
       if (body.action === "attach") lastVersion = undefined;
       assert.equal(body.historyVersion, lastVersion);

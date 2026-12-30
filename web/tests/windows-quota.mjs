@@ -6,6 +6,7 @@ let preferences = true,
   capture = "off",
   source = "ok",
   codexSample,
+  wsl,
   reason,
   conflict = false;
 const edits = [];
@@ -55,6 +56,13 @@ await run(
     assert.match(await page.locator("#codex0").innerText(), /已用 23\.5%[\s\S]*剩余 76\.5%/);
     assert.match(await page.locator("#codex1").innerText(), /已用 57\.0%[\s\S]*剩余 43\.0%/);
     assert.match(await page.locator("#codex1").innerText(), /重置时间 · .*27.*10:00:00/);
+    wsl = [{ ...codexSample, distribution: "Ubuntu-24.04-New", windows: [codexSample.windows[1]] }];
+    await btn("刷新").click();
+    await text("Codex · WSL · Ubuntu-24.04-New · 7天").waitFor();
+    assert.match(await page.locator("#wsl-0-0").innerText(), /剩余 43\.0%/);
+    assert.equal(await page.locator("#codex0 h2").innerText(), "Codex · Windows · 5小时");
+    assert(await page.locator(".metrics").evaluate(el => el.scrollWidth <= el.clientWidth));
+    wsl = undefined;
     codexSample = {
       state: "ok", source: "rollout", capturedAt: now - 901000, reason: "offline",
       windows: [
@@ -113,7 +121,7 @@ await run(
     ]) {
       source=status;
       reason=code;
-      const response=page.waitForResponse(r=>r.url().endsWith("/api/jmux/status"));
+      const response=page.waitForResponse(r=>r.url().endsWith("/api/jmux/status?refreshQuota=1"));
       await btn("刷新").click();
       await response;
       await text("Codex · "+label).waitFor();
@@ -213,7 +221,7 @@ await run(
       return {
         generatedAt: now,
         system: { environment: "Windows x64" },
-        quotas: { claude: quota(93), codex: codexSample ?? {...quota(100),source:"appServer",reason} },
+        quotas: { wsl, claude: quota(93), codex: codexSample ?? {...quota(100),source:"appServer",reason} },
       };
     }
     if (path.endsWith("/claude-quota")) {

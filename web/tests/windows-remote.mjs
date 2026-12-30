@@ -112,8 +112,8 @@ await run(
     const alpha = project(p, "alpha");
     const beta = project(p, "beta");
     const offline = project(p, "beta", "离线");
-    const disconnected = p.getByText(/此主机未连接，请在连接恢复后刷新。/).first();
-    const failure = p.getByText(/远程内容加载失败，请检查连接。/).first();
+    const disconnected = p.getByText(/此主机未连接，正在自动重连。/).first();
+    const failure = p.getByText(/远程内容加载失败，正在自动重试。/).first();
     const retry = p.getByRole("button", { name: /重试/ }).first();
     const localRows = p.locator(".project:not(.remote-project)");
     const localApp = localRows.filter({
@@ -306,7 +306,7 @@ await run(
     await p.locator(".archive-summary").waitFor();
     assert.equal(await p.locator(".remote-project,.project-host").count(), 0);
     await p.clock.fastForward(9000);
-    assert(!state.requests.slice(start).some((url) => url.startsWith(remote)));
+    assert(!state.requests.slice(start).some((url) => url.startsWith(remote + "/")));
 
     // 正在读取的旧服务项目不能显示空行，已读完的其他主机可以先展开。
     mode = "hold";

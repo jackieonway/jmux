@@ -161,29 +161,64 @@ pub(super) async fn manage(
             Ok(())
         })
         .await;
-    let reply = result.map_err(|e| match e.code.as_deref() {
-        Some("CODEX_UNSUPPORTED") => {
-            AppError::new(502, "CODEX_UNSUPPORTED", "此远程 Codex 版本不支持该操作。")
+    let acknowledged = match result {
+        Ok(reply) => {
+            reply.is_object() && (action != Action::Restore || reply["thread"]["id"] == id)
         }
-        Some("CODEX_OFFLINE" | "CODEX_REMOTE_OFFLINE") => unknown(),
-        _ => e,
-    })?;
-    if !reply.is_object() || (action == Action::Restore && reply["thread"]["id"] != id) {
+        Err(e) => match e.code.as_deref() {
+            Some("CODEX_UNSUPPORTED") => {
+                return Err(AppError::new(
+                    502,
+                    "CODEX_UNSUPPORTED",
+                    "此远程 Codex 版本不支持该操作。",
+                ))
+            }
+            Some("CODEX_OFFLINE" | "CODEX_REMOTE_OFFLINE") => false,
+            _ => return Err(e),
+        },
+    };
+    // 两个列表都没有记录也可能是账号切换。删除必须收到明确回执。
+    if !acknowledged && action == Action::Delete {
         return Err(unknown());
     }
-    let active = lookup(&mut client, project, &id, cwd, false)
-        .await
-        .map_err(|_| unknown())?;
-    let saved = lookup(&mut client, project, &id, cwd, true)
-        .await
-        .map_err(|_| unknown())?;
-    if active.is_some() != (action == Action::Restore)
-        || saved.is_some() != (action == Action::Archive)
-        || scope.verify().is_err()
-    {
-        return Err(unknown());
+    // 归档索引可能稍晚才可见。只重试读取，连接中断时仍绑定同一授权主机、目录和线程。
+    let mut reconnect = !acknowledged;
+    for delay in [0, 250, 750, 1500] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        scope.verify().map_err(|_| unknown())?;
+        if reconnect {
+            client = project.connect().await.map_err(|_| unknown())?;
+            reconnect = false;
+        }
+        let check = async {
+            let active = lookup(&mut client, project, &id, cwd, false).await?;
+            let saved = lookup(&mut client, project, &id, cwd, true).await?;
+            Ok::<_, AppError>(
+                active.is_some() == (action == Action::Restore)
+                    && saved.is_some() == (action == Action::Archive),
+            )
+        }
+        .await;
+        match check {
+            Ok(true) => {
+                scope.verify().map_err(|_| unknown())?;
+                return Ok(json!({"ok":true}));
+            }
+            Ok(false) => {}
+            Err(e)
+                if matches!(
+                    e.code.as_deref(),
+                    Some("CODEX_OFFLINE" | "CODEX_REMOTE_OFFLINE")
+                ) =>
+            {
+                reconnect = true
+            }
+            Err(_) => return Err(unknown()),
+        }
     }
-    Ok(json!({"ok":true}))
+    Err(unknown())
 }
 
 #[cfg(test)]

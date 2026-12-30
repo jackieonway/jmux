@@ -88,8 +88,9 @@ function useRemote<T, U>(
   path: string | undefined,
   version: number,
   parse: (value: T) => U,
-  keepCurrent = false,
+  mode: "directory" | "timeline",
 ) {
+  const keepCurrent = mode === "timeline";
   const key = JSON.stringify([path, version]);
   const [result, set] = useState<{ key: string; path: string; data?: U; failed?: boolean }>();
   useEffect(() => {
@@ -97,16 +98,27 @@ function useRemote<T, U>(
     set(previous => keepCurrent && previous?.path === path ? previous : undefined);
     if (!path) return;
     const c = new AbortController();
-    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(25000)]);
-    read<T>(path, signal)
-      .then(parse)
-      .then((data) => {
-        if (!c.signal.aborted) set({ key, path, data });
-      })
-      .catch(() => {
-        if (!c.signal.aborted) set({ key, path, failed: true });
-      });
-    return () => c.abort();
+    let timer: number | undefined;
+    async function load(url: string) {
+      if (document.hidden) {
+        timer = window.setTimeout(() => load(url), 4000);
+        return;
+      }
+      try {
+        const data = parse(await read<T>(url, AbortSignal.any([c.signal, AbortSignal.timeout(25000)])));
+        if (c.signal.aborted) return;
+        // 同一批授权主机不重建分页队列，避免较慢的 SSH 请求被周期刷新中断。
+        set(previous => !keepCurrent && previous?.key === key && JSON.stringify(previous.data) === JSON.stringify(data)
+          ? previous : {key, path:url, data});
+        if (!keepCurrent) timer = window.setTimeout(() => load(url), 6000);
+      } catch {
+        if (c.signal.aborted) return;
+        set({key, path:url, failed:true});
+        timer = window.setTimeout(() => load(url), 4000);
+      }
+    }
+    void load(path);
+    return () => { c.abort(); clearTimeout(timer); };
   }, [path, version, parse, keepCurrent]);
   return result?.key === key || (keepCurrent && result?.path === path && result?.data) ? result : undefined;
 }
@@ -128,9 +140,11 @@ export async function updateRemoteArchive(server: Server, workspace: Workspace, 
     }),
   });
   if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
-  if (response.status === 409) return "changed";
   if ([401, 403, 404].includes(response.status)) return "denied";
-  const data = await response.json();
+  const data = await response.json().catch(() => null);
+  if (data?.code === "OUTCOME_UNKNOWN") throw Error();
+  if (response.status === 409) return "changed";
+  if (["CODEX_REMOTE_OFFLINE", "CODEX_REMOTE_CONFIG", "CODEX_OFFLINE"].includes(data?.code)) return "offline";
   if (!response.ok && data?.code === "CODEX_UNSUPPORTED") return "unsupported";
   if (!response.ok || data?.ok !== true) throw Error();
   return "ok";
@@ -141,7 +155,7 @@ type Summary = { archived?: boolean; projects: (Parameters<typeof threads>[0] & 
 export function useRemoteProjects(enabled: boolean, polling = true, archived = false) {
   const [version, reload] = useState(0);
   const [visible, setVisible] = useState(!document.hidden);
-  const directory = useRemote(enabled && visible ? base : undefined, version, workspaces);
+  const directory = useRemote(enabled && visible && polling ? base : undefined, version, workspaces, "directory");
   // 锁屏时浏览器可能冻结请求和超时计时器。恢复时从授权目录开始，废弃旧队列。
   useEffect(() => {
     if (!enabled) return;
@@ -162,12 +176,6 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
       window.removeEventListener("online", resume);
     };
   }, [enabled]);
-  // 解锁初期网络和桌面目录可能尚未就绪。空目录也要能发现后来连接的主机。
-  useEffect(() => {
-    if (!polling || !directory || directory.data?.length) return;
-    const timer = window.setTimeout(() => reload(n => n + 1), directory.failed ? 4000 : 12000);
-    return () => clearTimeout(timer);
-  }, [directory, polling]);
   // 按标签隔离结果。切换当次渲染就丢弃旧行，不能等待 effect 清空。
   const [snapshot, save] = useState({archived, pages: new Map<string, Page>()});
   const pages = snapshot.archived === archived ? snapshot.pages : new Map<string, Page>();
@@ -177,11 +185,13 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   }
 
   useEffect(() => {
-    if (!enabled || snapshot.archived !== archived) save({archived, pages:new Map()});
+    if (!enabled || !directory?.data || snapshot.archived !== archived) save({archived, pages:new Map()});
     if (!polling || !directory?.data) return;
 
     // 只按服务端标识分组。同名主机、目录和线程都可能属于不同的授权范围。
     const groups = new Map<string, Workspace[]>();
+    const available = new Set(projects.filter(p => p.available).map(p => p.id));
+    setPages(old => new Map([...old].filter(([id]) => available.has(id))));
     const key = (p: Workspace) => p.hostKey ? "host:" + p.hostKey : "project:" + p.id;
     for (const p of projects) {
       if (!p.available) continue;
@@ -191,6 +201,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     }
     const queue = new Set<string>();
     const active = new Map<string, AbortController>();
+    const retries = new Map<string, number>();
     // 首批标识和游标未变化时，轮询只更新近期状态，不反复下载旧会话。
     const history = new Map<string, { head: string; older: ReturnType<typeof threads>["threads"] }>();
     async function fetchGroup(group: Workspace[], signal: AbortSignal, cursor?: string) {
@@ -217,12 +228,16 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     async function run(name: string, group: Workspace[]) {
       const controller = new AbortController();
       active.set(name, controller);
+      clearTimeout(retries.get(name));
+      retries.delete(name);
+      let failed = false;
       const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
       const result = await fetchGroup(group, signal()).catch(() => undefined);
       if (controller.signal.aborted) return;
       for (const p of group) {
         const data = result?.get(p.id);
         function publish(page: Page) {
+          if (page.failed) failed = true;
           if (!controller.signal.aborted) setPages(old => new Map(old).set(p.id, page));
         }
         if (!data || !p.account || !data.hasMore) {
@@ -260,7 +275,12 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
           publish({data:{...page, threads:[...rows.values()]}, failed:true});
         }
       }
+      if (controller.signal.aborted) return;
       active.delete(name);
+      if (failed) retries.set(name, window.setTimeout(() => {
+        queue.add(name);
+        drain();
+      }, 4000));
       drain();
     }
     function drain() {
@@ -282,6 +302,7 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
     const timer = archived ? undefined : window.setInterval(poll, 12000);
     return () => {
       clearInterval(timer);
+      for (const retry of retries.values()) clearTimeout(retry);
       for (const controller of active.values()) controller.abort();
     };
   }, [enabled, polling, directory?.data, archived]);
@@ -299,8 +320,8 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   return {
     projects, tasks, pages,
     supportsArchive: directory?.data?.some(p=>p.archiveRead === true),
-    disconnected: projects.some(p=>!p.available),
-    incomplete: projects.some(p=>pages.get(p.id)?.failed),
+    disconnected: [...new Set(projects.filter(p => !p.available).map(p => p.host))].join("、"),
+    incomplete: [...new Set(projects.filter(p => p.available && pages.get(p.id)?.failed).map(p => p.host))].join("、"),
     failed: directory?.failed,
     loading: enabled && (!directory || projects.some(p=>p.available && !pages.get(p.id)?.data && !pages.get(p.id)?.failed)),
     refresh: () => {
@@ -351,7 +372,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
     workspace.available === true && workspace.writable === true;
   const controlling = allowed && !released;
   // 可控会话直接取接入快照；只读加载不申请控制凭据。
-  const timeline = useRemote(controlling ? undefined : detail, version, messages, true);
+  const timeline = useRemote(controlling ? undefined : detail, version, messages, "timeline");
   const heading = <>
     <button type="button" aria-label={t("返回会话列表", "Back to sessions")} onClick={back}>
       <Icon name="back" size={18} />
@@ -388,7 +409,7 @@ export function RemoteDetail({ selection, server, t, back, controls }: {
       {timeline?.data ? <RemoteMessages key={detail} detail={detail} data={timeline.data} id={thread.id} t={t} /> : (
         <main className="remote-empty">
           {timeline?.failed ? <div role="alert">
-            <p>{t("远程内容加载失败，请检查连接。", "Could not load remote data. Check the connection.")}</p>
+            <p>{t("远程内容加载失败，正在自动重试。", "Could not load remote data. Retrying automatically.")}</p>
             <button type="button" onClick={retry}>{t("重试", "Retry")}</button>
           </div> : <p role="status">{t("正在读取…", "Loading…")}</p>}
         </main>
@@ -406,7 +427,7 @@ export function CreatedRemote({ server, t, ws, id, back, ...controls }: Conversa
   server: Server; t: Translate; ws: string; id: string; back: () => void;
 }) {
   const [version, retry] = useState(0);
-  const directory = useRemote(base, version, workspaces);
+  const directory = useRemote(base, version, workspaces, "directory");
   const workspace = directory?.data?.find(p => p.id === ws && p.available);
   if (!workspace) return <section className="detail">
     <header className="top compact"><button type="button" onClick={back}><Icon name="back" /></button>Codex</header>

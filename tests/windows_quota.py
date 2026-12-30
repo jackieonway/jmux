@@ -15,6 +15,7 @@ from windows_control import candidate
 def run(binary, provider):
     assert os.name == "nt"
     cli = Path(os.environ["LOCALAPPDATA"]) / "Programs/OpenAI/Codex/bin/codex.exe"
+    cli = Path(os.environ.get("JMUX_TEST_CODEX_CLI", cli))
     assert cli.is_file()
     with tempfile.TemporaryDirectory(prefix="jq") as folder:
         home = Path(folder)
