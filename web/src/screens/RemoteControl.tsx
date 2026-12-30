@@ -338,6 +338,7 @@ export function RemoteControl({
     if (result.status === 403 || result.status === 404) throw "denied";
     const data = await result.json();
     if (result.status === 409 && data.code === "CLIENT_STALE") throw "version";
+    if (result.status === 409 && data.code === "CODEX_STALE" && body.action === "refresh") throw "expired";
     if (!result.ok) throw Error();
     return data;
   }
@@ -352,8 +353,9 @@ export function RemoteControl({
     } else warn(fallback);
   }
 
+  const [attempt, reconnect] = useState(0);
   useEffect(() => {
-    // 仅服务端明确授权的工作区会挂载。切换时也要释放迟到的视图。
+    // 仅重新取得原会话视图，写入结果未知时仍需手动核对。
     alive.current = true;
     if (allowed && !document.hidden)
       void post({ action: "attach" })
@@ -364,14 +366,26 @@ export function RemoteControl({
           }
           if (nonempty(data?.attachment)) attachment.current = data.attachment;
           show(snapshot(data));
+          warn(undefined);
         })
         .catch((err) => fail(err, "attach"));
     else warn("attach");
     return () => {
       alive.current = false;
       if (attachment.current) release(attachment.current);
+      attachment.current = "";
     };
-  }, []);
+  }, [attempt]);
+  useEffect(() => {
+    if (issue !== "attach" || !allowed) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        warn(undefined);
+        reconnect(n => n+1);
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [issue, allowed]);
 
   async function update(write?: Write) {
     if (
@@ -430,14 +444,17 @@ export function RemoteControl({
         warn(undefined);
       } else warn("refresh");
     } catch (error) {
-      fail(error, unknown || issue === "unknown" ? "unknown" : "refresh");
+      if (error === "expired" && !unknown && issue !== "unknown" && alive.current) {
+        show(undefined);
+        warn("attach");
+      } else fail(error, unknown || issue === "unknown" ? "unknown" : "refresh");
     } finally {
       locked.current = false;
       if (alive.current) busy("");
     }
   }
   useEffect(() => {
-    if (!view || issue || pending) return;
+    if (!view || (issue && issue !== "refresh") || pending) return;
     const refresh = () => {
       if (!document.hidden) void update();
     };
@@ -466,14 +483,14 @@ export function RemoteControl({
       "Control unavailable. Leave control mode.",
     ),
     attach: t(
-      "接入未确认，请退出后检查原会话。",
-      "Attach not confirmed. Leave control mode and check the original session.",
+      "接入未确认，正在自动重连。",
+      "Attach not confirmed. Reconnecting automatically.",
     ),
     unknown: t(
       "操作结果未知，不会自动重发。请手动刷新并核对原会话。",
       "Outcome unknown. Refresh and verify the original session. Nothing will be resent.",
     ),
-    refresh: t("状态未同步，请手动刷新。", "Out of sync. Refresh to continue."),
+    refresh: t("状态未同步，正在自动重试。", "Out of sync. Retrying automatically."),
   };
   // 失联时在弹层内核对状态，保留用户尚未提交的回答。
   const status = issue && (

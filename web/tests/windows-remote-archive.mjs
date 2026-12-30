@@ -21,6 +21,7 @@ const submitted = new Promise(resolve => { acknowledge = resolve; });
 await run(async ({ browser, base, state }) => {
   const page = await browser.newPage({locale:"zh-CN", viewport:{width:360,height:800}, hasTouch:true});
   page.setDefaultTimeout(8000);
+  await page.clock.install();
   const button = name => page.getByRole("button", {name, exact:true});
   const project = host => page.locator(".remote-project").filter({
     has:page.locator(".project-host").filter({hasText:host}),
@@ -55,6 +56,8 @@ await run(async ({ browser, base, state }) => {
   await button("归档").click();
   await page.getByText(/远程会话已变化/).waitFor();
   assert.equal(posts.length, 1);
+  await button("刷新").click();
+  await page.getByText(/远程会话已变化/).waitFor({state:"hidden"});
   await menu();
   await button("归档").evaluate(el => { el.click(); el.click(); });
   await page.locator(".session-progress").waitFor();
@@ -81,6 +84,8 @@ await run(async ({ browser, base, state }) => {
   await button("删除").click();
   await button("确认删除").click();
   await page.getByText(/删除结果未确认/).waitFor();
+  await page.clock.fastForward(10500);
+  await page.getByText(/删除结果未确认/).waitFor({state:"hidden"});
   await menu();
   assert.equal(posts.length, 5);
   await button("删除").click();

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { run } from "./server.mjs";
 
 const remote = "/api/jmux/codex-remote";
+let wsl, wslOnline = false;
 let directories = 0,
   summaries = 0,
   pending;
@@ -70,6 +71,23 @@ await run(
     await page.getByText("online", { exact: true }).waitFor();
     assert.equal(await page.getByText("stale", { exact: true }).count(), 0);
     assert.equal(summaries, 5);
+    // 仍有其他主机时，WSL 先出现，代理稍晚才启动。无需手动刷新。
+    await page.clock.install();
+    wsl = {...host,id:"wsl",host:"WSL · Ubuntu",hostKey:"wsl",archiveRead:true};
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.getByText(/远程内容加载失败/).waitFor();
+    await page.getByRole("button",{name:"已归档",exact:true}).click();
+    await page.getByText(/远程内容加载失败/).waitFor();
+    wslOnline = true;
+    await page.clock.fastForward(4100);
+    await page.getByText("WSL · Ubuntu",{exact:true}).waitFor();
+    await page.getByText(/远程内容加载失败/).waitFor({state:"hidden"});
+    wsl = undefined;
+    await page.clock.fastForward(6100);
+    await page.getByText("WSL · Ubuntu",{exact:true}).waitFor({state:"hidden"});
+    wsl = {...host,id:"wsl",host:"WSL · Ubuntu",hostKey:"wsl",archiveRead:true};
+    await page.clock.fastForward(6100);
+    await page.getByText("WSL · Ubuntu",{exact:true}).waitFor();
     console.log(
       "锁屏中断、解锁目录失败重试、手动刷新、网络恢复和过期响应隔离通过",
     );
@@ -95,7 +113,14 @@ await run(
         res.end();
         return false;
       }
-      return { workspaces: [host] };
+      return { workspaces: wsl ? [host,wsl] : [host] };
+    }
+    if (path === remote + "/summary/wsl") {
+      if (!wslOnline) { res.writeHead(503).end(); return false; }
+      const data = result("wsl-recovered");
+      data.archived = req.url.includes("archived=true");
+      data.projects[0].id = "wsl";
+      return data;
     }
     if (path === remote + "/summary/dev") {
       summaries++;

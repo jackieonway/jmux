@@ -58,11 +58,24 @@ function useQuery<T>(url: string, retry = 0) {
     setReply(undefined);
     if (!url) return;
     const c = new AbortController();
-    const timer = setTimeout(() => {
-      read<T>(url, AbortSignal.any([c.signal, AbortSignal.timeout(url.startsWith(remoteBase) ? 25000 : 8000)]))
-        .then(data => { if (!c.signal.aborted) setReply({ key, data }); })
-        .catch(() => { if (!c.signal.aborted) setReply({ key }); });
-    }, 150);
+    const remote = url.startsWith(remoteBase);
+    let timer = setTimeout(load, 150);
+    async function load() {
+      if (remote && document.hidden) {
+        timer = setTimeout(load, 4000);
+        return;
+      }
+      try {
+        const data = await read<T>(url, AbortSignal.any([c.signal, AbortSignal.timeout(remote ? 25000 : 8000)]));
+        if (c.signal.aborted) return;
+        setReply({key, data});
+        if (url === remoteBase) timer = setTimeout(load, 6000);
+      } catch {
+        if (c.signal.aborted) return;
+        setReply({key});
+        if (remote) timer = setTimeout(load, 4000);
+      }
+    }
     return () => { clearTimeout(timer); c.abort(); };
   }, [url, key]);
   return reply?.key === key ? reply : undefined;

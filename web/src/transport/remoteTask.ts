@@ -90,6 +90,14 @@ export function followRemote(
     const target = attachment;
     try {
       const res = await control(target ? "refresh" : "attach", target);
+      // App Server 重启会清除旧接入。仅在刷新失效时重新接入原工作区、原线程。
+      if (target && res.status === 409 && (await res.json().catch(() => null))?.code === "CODEX_STALE") {
+        if (!active(epoch)) return;
+        close();
+        publish("lost", null);
+        timer = window.setTimeout(poll, 1500);
+        return;
+      }
       if ([400,401,403,404,409,410].includes(res.status)) {
         if (active(epoch)) invalidate(res.status);
         return;
@@ -174,10 +182,17 @@ export function followRemote(
     invalidate(0);
     return () => {};
   }
+  function online() {
+    if (!active(generation)) return;
+    clearTimeout(timer);
+    poll();
+  }
+  window.addEventListener("online", online);
   document.addEventListener("visibilitychange", visibility);
   visibility();
   return () => {
     disposed = true;
+    window.removeEventListener("online", online);
     document.removeEventListener("visibilitychange", visibility);
     close();
   };
