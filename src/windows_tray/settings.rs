@@ -22,13 +22,15 @@ pub(super) const EDITABLE: &[&str] = &[
     "JMUX_CLI_PATH",
 ];
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
-pub(super) const FLAGS: [(&str, &str); 6] = [
+pub(super) const CLOSE_DESKTOP: &str = "JMUX_CLOSE_CODEX_DESKTOP";
+pub(super) const FLAGS: [(&str, &str); 7] = [
     ("JMUX_TERMINAL_WRITE", "允许终端控制"),
     ("JMUX_TASK_WRITE", "允许任务写入"),
     ("JMUX_APPROVAL", "允许审批与提问"),
     ("JMUX_UPLOAD", "允许上传附件"),
     ("JMUX_READ_ONLY", "全局只读（优先）"),
     ("JMUX_CODEX_DESKTOP", "自动打开共享桌面"),
+    (CLOSE_DESKTOP, "退出时关闭共享桌面"),
 ];
 pub(super) type Updates = HashMap<String, Option<String>>;
 pub(super) static INHERITED: OnceLock<HashSet<String>> = OnceLock::new();
@@ -156,7 +158,7 @@ pub(super) fn flag_enabled(key: &str) -> bool {
 }
 
 pub(super) fn open(hwnd: HWND) {
-    page(hwnd, 528);
+    page(hwnd, 560);
     label(hwnd, TITLE, "手机访问与权限", [22, 14, 420, 33]);
     label(hwnd, TOOLS, "正在检查本机工具…", [22, 52, 420, 43]);
     label(hwnd, 0, "手机 HTTPS 地址", [22, 101, 250, 20]);
@@ -207,10 +209,10 @@ pub(super) fn open(hwnd: HWND) {
         hwnd,
         NOTE,
         &format!("{info}\n数据目录  {display}{source}"),
-        [22, 330, 416, 80],
+        [22, 362, 416, 80],
     );
-    button(hwnd, BACK, "返回", [22, 418, 110, 36]);
-    button(hwnd, SAVE, "保存并启动", [252, 418, 186, 36]);
+    button(hwnd, BACK, "返回", [22, 450, 110, 36]);
+    button(hwnd, SAVE, "保存并启动", [252, 450, 186, 36]);
     host().runtime.spawn(async {
         let tools = tokio::task::spawn_blocking(|| {
             let detect = |cli| {

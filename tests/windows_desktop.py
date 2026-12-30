@@ -106,7 +106,7 @@ def start_auto(root, launcher, env, work, sock, tray=False, stale=None):
     raise AssertionError("jmux start 未同时确认本机监听、隔离控制端点及桌面启动进程")
 
 
-def check_tray_exit(app, pid, win, job, sock):
+def check_tray_exit(app, pid, win, job, sock, close_desktop):
     import windows_tray as tray
     win.OpenProcess.restype = ctypes.c_void_p
     desktop = ctypes.c_void_p(win.OpenProcess(0x101000, 0, pid))
@@ -118,6 +118,12 @@ def check_tray_exit(app, pid, win, job, sock):
         tray.invoke(hwnd, 109)
         toggle = tray.wait(lambda: tray.user.GetDlgItem(hwnd, 215))
         assert tray.user.SendMessageW(toggle, 0xf0, 0, 0) == 1
+        close = tray.user.GetDlgItem(hwnd, 216)
+        assert close and tray.user.SendMessageW(close, 0xf0, 0, 0) == 0
+        if close_desktop:
+            tray.user.SendMessageW(close, 0xf5, 0, 0)
+            tray.invoke(hwnd, 201)
+            tray.wait(lambda: "设置已生效" in tray.text(hwnd, 112))
         tray.invoke(hwnd, 111)
         tray.wait(lambda: tray.user.GetDlgItem(hwnd, 402))
         # 等本次控制端点真正收到首个共享响应，首次启动可能仍在加载桌面。
@@ -139,8 +145,8 @@ def check_tray_exit(app, pid, win, job, sock):
         assert app.poll() is None and win.WaitForSingleObject(desktop, 0) == 258
         tray.invoke(hwnd, 102)
         assert app.wait(45) == 0
-        assert win.WaitForSingleObject(desktop, 5000) == 0
-        print("托盘默认共享、重复打开、收起和退出联动通过", flush=True)
+        assert win.WaitForSingleObject(desktop, 5000) == (0 if close_desktop else 258)
+        print("托盘默认共享、重复打开、收起和退出后" + ("关闭" if close_desktop else "保留") + "共享桌面通过", flush=True)
     finally:
         win.CloseHandle(desktop)
 
@@ -194,6 +200,11 @@ wire_api = "responses"
             result = subprocess.run([launcher, "codex-desktop", "serve"], env=env, cwd=work,
                                     capture_output=True, timeout=10)
             assert result.returncode != 0
+        # 非桌面程序无权通过缺少输入管道的配置查询入口转发启动参数。
+        probe = subprocess.run([launcher, "app-server", "--print-startup-config"],
+                               env=dict(env, JMUX_DESKTOP_LINK="[0,0,0,0,0]"), cwd=work,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert probe.returncode != 0 and not probe.stdout and b"pipe verification failed" in probe.stderr
         sock.parent.mkdir()
         sock.write_bytes(b"keep")
         reject_duplicate()
@@ -224,10 +235,10 @@ wire_api = "responses"
         assert app.poll() is None and sock.stat().st_ino == current
         print("普通文件、活跃端点、不可信权限保护和异常退出后的共享服务恢复通过", flush=True)
         return
-    if mode in ("auto", "auto-gui", "tray-exit"):
-        app, pid = start_auto(root, launcher, env, work, sock, mode == "tray-exit")
-        if mode == "tray-exit":
-            check_tray_exit(app, pid, win, job, sock)
+    if mode in ("auto", "auto-gui", "tray-exit", "tray-keep"):
+        app, pid = start_auto(root, launcher, env, work, sock, mode.startswith("tray-"))
+        if mode.startswith("tray-"):
+            check_tray_exit(app, pid, win, job, sock, mode == "tray-exit")
             return
         print("jmux start 已监听回环端口并创建隔离控制端点和桌面启动进程", flush=True)
         if mode == "auto":
@@ -280,19 +291,23 @@ wire_api = "responses"
 
 if __name__ == "__main__":
     assert os.name=="nt" and ctypes.sizeof(ctypes.c_void_p)==8
-    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit", "recovery"):
+    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit", "tray-keep", "recovery"):
         run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         import argparse
         parser = argparse.ArgumentParser()
         parser.add_argument("--auto", action="store_true", help="使用原命令 jmux start 在隔离环境启动服务和桌面，可配合 --gui 验证同轮接续")
         parser.add_argument("--gui", action="store_true", help="在独立测试账号打开英文桌面窗口，提交一条合成请求")
-        parser.add_argument("--tray-exit", action="store_true", help="验证默认共享、收起和退出联动")
+        tray_mode = parser.add_mutually_exclusive_group()
+        tray_mode.add_argument("--tray-exit", dest="tray", action="store_const", const="tray-exit", help="验证打开退出联动后关闭共享桌面")
+        tray_mode.add_argument("--tray-keep", dest="tray", action="store_const", const="tray-keep", help="验证默认退出时保留共享桌面")
         parser.add_argument("--launcher", type=Path, help="测试指定候选 jmux.exe")
         parser.add_argument("--recovery", type=Path, metavar="CODEX_EXE", help="用指定的 Codex 模拟共享服务异常退出，需指定 --launcher")
         args = parser.parse_args()
-        if args.recovery:
-            if not args.launcher or args.gui or args.auto or args.tray_exit:
+        if args.tray and args.launcher and not args.recovery:
+            binary = args.launcher.resolve(strict=True)
+        elif args.recovery:
+            if not args.launcher or args.gui or args.auto or args.tray:
                 parser.error("--recovery 仅与 --launcher 配合使用")
             os.environ["JMUX_TEST_RECOVERY_CLI"] = str(args.recovery.resolve(strict=True))
             binary = args.launcher.resolve(strict=True)
@@ -307,8 +322,8 @@ if __name__ == "__main__":
             mode = "recovery" if args.recovery else "gui" if args.gui else "server"
             if args.auto:
                 mode = "auto-gui" if args.gui else "auto"
-            if args.tray_exit:
-                mode = "tray-exit"
+            if args.tray:
+                mode = args.tray
             subprocess.run([sys.executable,"-X","utf8",__file__,root,binary,launcher,mode],
                            timeout=240,check=True)
         finally:

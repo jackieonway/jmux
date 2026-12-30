@@ -64,6 +64,7 @@ const permissions = [
   ["文件上传", "允许向已授权的会话上传附件。", "JMUX_UPLOAD"],
   ["全局只读", "开启后优先于所有写入权限。", "JMUX_READ_ONLY"],
   ["自动打开共享桌面", "启动 JMux 时打开 Codex 共享桌面，登录自启时也生效。", "JMUX_CODEX_DESKTOP"],
+  ["退出时关闭 ChatGPT", "仅关闭由 JMux 打开并接入共享的 ChatGPT，收起到托盘时保持运行。", "JMUX_CLOSE_CODEX_DESKTOP"],
 ] as const;
 type Popup = {
   title: string;
@@ -73,7 +74,7 @@ type Popup = {
 };
 const exitPopup = (): Popup => ({
   title: "退出 JMux",
-  body: "手机连接将断开，并请求退出由 JMux 打开的 Codex 共享桌面。请先保存工作，结束的专用终端无法恢复。",
+  body: "手机连接将断开。请先保存工作，结束的专用终端无法恢复。",
   request: { op: "exit" },
 });
 function needsReview(request?: Request) {
@@ -794,6 +795,7 @@ function App() {
           />
         </Row>
         {setting(5)}
+        {setting(6)}
       </div>
       <Title>关于 JMux</Title>
       <div className="panel">
@@ -1022,6 +1024,11 @@ function App() {
         {(popup || editing) && (
           <Dialog title={popup?.title ?? "编辑入口"} close={close}>
             {popup?.body ?? form}
+            {popup?.request?.op === "exit" && (
+              <p className="mt-3">
+                {data.flags[6] ? "将请求退出由 JMux 打开的 Codex 共享桌面。" : "ChatGPT 将保持运行。"}
+              </p>
+            )}
             {review && !popup?.reviewed && !error && (
               <p role="status">正在核对终端…</p>
             )}

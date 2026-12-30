@@ -56,7 +56,7 @@ try {
         { title: "JMux", provider: "codex", cwd: "D:\\Projects\\JMux" },
         { title: "Studio", provider: "claude", cwd: "C:\\Studio" },
       ],
-      flags: [false, false, false, false, false, false],
+      flags: [false, false, false, false, false, false, false],
       startup: false,
       tools: "Codex",
       codexExe: "C:\\Programs\\Codex\\bin\\codex.exe",
@@ -240,9 +240,10 @@ try {
   await click("确认");
   await page.getByText("Xiaomi 15").waitFor({ state: "detached" });
   await click("权限设置");
-  const flags = ["终端控制", "任务写入", "审批与提问", "文件上传", "全局只读", "自动打开共享桌面"];
+  const flags = ["终端控制", "任务写入", "审批与提问", "文件上传", "全局只读", "自动打开共享桌面", "退出时关闭 ChatGPT"];
   for (const [index, name] of flags.entries()) {
     if (index === 5) await click("偏好设置");
+    if (index === 6) await snap("desktop-preferences");
     await page.getByRole("switch", { name, checked: false }).click();
     await click("确认");
     await page.getByRole("switch", { name, checked: true }).waitFor();
@@ -311,9 +312,16 @@ try {
     ),
     0,
   );
+  await page.getByRole("switch", { name: "退出时关闭 ChatGPT", checked: true }).click();
+  await click("确认");
+  await page.getByRole("switch", { name: "退出时关闭 ChatGPT", checked: false }).waitFor();
+  await page.getByRole("switch", { name: "自动打开共享桌面", checked: true }).waitFor();
   await page.evaluate(() => {
     window.trayExit();
   });
+  await see("ChatGPT 将保持运行");
+  assert.equal(await page.getByText(/请求退出由 JMux/).count(), 0);
+  await snap("exit-keep-desktop");
   await see("将结束 2 个专用终端");
   await page.evaluate(() => {
     window.trayExit();

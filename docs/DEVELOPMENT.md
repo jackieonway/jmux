@@ -148,7 +148,7 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate U -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-U-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 U 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
+先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate V -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-V-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 V 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
 
 O 版起使用原生 x64 安装向导，避免 32 位进程访问系统目录时重定向到缺少 conhost.exe 的目录。安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
 
@@ -156,7 +156,7 @@ P 版起使用 Windows 自带的 .NET Framework 4.x 编译器构建卸载入口�
 
 Q 版在卸载器检查互斥量前以及删除程序前检查占用。交互卸载通过已登记摘要的卸载入口查询同用户、同会话、指定程序路径的进程。托盘请求复用菜单退出命令，Codex 共享连接还需核对父进程、启动时间和官方 MSIX 安装路径。确认后才请求正常关闭，随后再次检查占用。静默卸载遇到占用直接中止。验证时覆盖用户取消、关闭被拒、仅后台运行、同名但不同路径的程序、旧镜像仍在使用，以及数据文件短暂和持续锁定。清理程序只向卸载向导返回失败步骤和错误信息，不输出配置内容。
 
-R 版运行 `python -X utf8 tests/windows_desktop.py --tray-exit`，使用独立用户目录、CODEX_HOME 和 Electron 配置验证托盘启动。省略 `JMUX_CODEX_DESKTOP` 应默认打开共享桌面，显式设为 `0` 时不打开。验证收起、取消退出、配置重启、确认退出和普通窗口共存。仅允许向本次测试启动的进程发出退出请求。
+V 版在隔离的测试账号分别运行 `python -X utf8 tests/windows_desktop.py --tray-keep --launcher target/release/jmux.exe` 和 `python -X utf8 tests/windows_desktop.py --tray-exit --launcher target/release/jmux.exe`，使用独立用户目录、CODEX_HOME 和 Electron 配置验证托盘启动。省略 `JMUX_CODEX_DESKTOP` 应默认打开共享桌面，显式设为 `0` 时不打开。前者确认默认退出保留共享桌面，后者在运行中打开联动开关并确认退出会关闭共享桌面。另验证收起、取消退出、配置重启和普通窗口共存。仅允许向本次测试启动的进程发出退出请求。
 
 本次安装包需分别在 Windows 10 和 11 的隔离环境验证。验证两个卸载入口、取消卸载、默认保留、主动清空、静默保留和换目录升级，检查外部自定义路径和目录链接的目标未被删除。检查自选目录、原地升级、换目录时确认或取消旧版卸载，跳过、同意、拒绝及取消防火墙授权均可保留程序。静默安装不弹窗，升级清理旧版防火墙快捷方式。按[同机与跨机配置](DEPLOYMENT.md#windows-防火墙与-frp)验证回环访问、受信代理访问、其他来源被拒和改回同机后撤销局域网规则。卸载前后核对规则的程序路径、地址、端口和归属，同时保留其他应用的规则。
 

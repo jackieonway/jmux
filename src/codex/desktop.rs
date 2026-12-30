@@ -80,13 +80,23 @@ fn program(path: PathBuf) -> std::process::Command {
 }
 
 // 两条标准流都必须来自同一个登录用户的官方桌面宿主。不会在回环接口上开放原始 RPC。
-fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
+fn desktop_pipes(app: &Path, args: &[String]) -> io::Result<(OwnedHandle, bool)> {
     use windows_sys::Win32::{
         Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
         System::Pipes::GetNamedPipeServerProcessId,
     };
+    let input = io::stdin().as_raw_handle();
+    // 非交互式配置查询可能不带输入管道。此时只接受同一官方宿主的两条输出管道，
+    // 并在下方把内置 CLI 的输入固定为 NUL。OAuth、退出登录及会话仍要求双向管道。
+    // SAFETY: 只读取标准输入句柄的类型。
+    let no_input = print_startup_config(args) && unsafe { GetFileType(input) } != FILE_TYPE_PIPE;
+    let second = if no_input {
+        io::stderr().as_raw_handle()
+    } else {
+        input
+    };
     let mut peer = 0;
-    for pipe in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()] {
+    for pipe in [second, io::stdout().as_raw_handle()] {
         let mut pid = 0;
         // SAFETY: 只查询进程启动时已继承的管道句柄，不移交所有权。
         if unsafe { GetFileType(pipe) } != FILE_TYPE_PIPE
@@ -98,7 +108,7 @@ fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
         }
         peer = pid;
     }
-    official_process(peer, app)
+    Ok((official_process(peer, app)?, no_input))
 }
 
 fn official_process(peer: u32, app: &Path) -> io::Result<OwnedHandle> {
@@ -149,13 +159,37 @@ fn session(args: &[String]) -> bool {
         })
 }
 
+fn print_startup_config(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    if args.next() != Some("app-server") {
+        return false;
+    }
+    let mut print = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--print-startup-config" => print = true,
+            "--startup-client-info" if args.next().is_some_and(|v| !v.starts_with('-')) => {}
+            _ => return false,
+        }
+    }
+    print
+}
+
 fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
     let app = package_dir()?;
-    let _peer = desktop_pipes(&app)?;
+    let (_peer, no_input) = desktop_pipes(&app, args).inspect_err(|_| {
+        eprintln!("JMux: desktop pipe verification failed");
+    })?;
     let exe = app.join("resources/codex.exe");
     if !session(args) {
         // 专用启动协商和认证走桌面包自己的 CLI，不经过通用 RPC 转换。
-        let status = program(exe).args(args).status()?;
+        let mut helper = program(exe);
+        if no_input {
+            helper.stdin(std::process::Stdio::null());
+        }
+        let status = helper.args(args).status().inspect_err(|_| {
+            eprintln!("JMux: bundled Codex helper failed to start");
+        })?;
         return Ok(status.code().unwrap_or(1));
     }
     if args
@@ -518,6 +552,30 @@ mod tests {
         client.socket_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         assert!(preferred(&client).await.is_none());
     }
+    #[test]
+    fn desktop_config_probe_only() {
+        let probe = |args: &[&str]| {
+            print_startup_config(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(probe(&["app-server", "--print-startup-config"]));
+        assert!(probe(&[
+            "app-server",
+            "--startup-client-info",
+            "{}",
+            "--print-startup-config"
+        ]));
+        for arg in [
+            "--startup-oauth",
+            "--startup-sign-out",
+            "proxy",
+            "--listen",
+            "--startup-client-info",
+        ] {
+            assert!(!probe(&["app-server", "--print-startup-config", arg]));
+        }
+        assert!(!probe(&["app-server"]));
+    }
+
     #[test]
     fn desktop_startup_helpers() {
         let main = [

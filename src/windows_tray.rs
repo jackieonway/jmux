@@ -267,7 +267,7 @@ pub async fn unavailable(message: String) {
 pub async fn wait_for_exit() -> bool {
     if let Some(ui) = HOST.get() {
         ui.stop.notified().await;
-        if !settings::restarting() {
+        if !settings::restarting() && settings::flag_enabled(settings::CLOSE_DESKTOP) {
             let _ = tokio::task::spawn_blocking(crate::codex::desktop::lifetime::close).await;
         }
         let tunnel = ui.tunnel.lock().unwrap().take();
