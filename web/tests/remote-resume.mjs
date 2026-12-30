@@ -23,7 +23,7 @@ const result = (name) => ({
         {
           id: name,
           title: name,
-          cwd: "/work/" + name,
+          cwd: "/work/demo",
           status: "idle",
           updatedAt: 123,
         },
@@ -51,13 +51,15 @@ await run(
       }, hidden);
     const waitSummary = () =>
       page.waitForRequest("**/codex-remote/summary/dev");
+    const title = (name) => page.locator(".remote-project strong").filter({ hasText: name });
     const start = waitSummary();
     await page.goto(base + "/#/codex");
     await start;
     await visible(true);
     await visible(false);
     // 首次解锁目录请求失败，即使没有网络事件，也要再次发现远程主机。
-    await page.getByText("recovered", { exact: true }).waitFor();
+    await page.locator(".remote-project .project-toggle").click();
+    await title("recovered").waitFor();
     assert.equal(directories, 3);
     pending();
     const refresh = page.getByRole("button", { name: "刷新", exact: true });
@@ -65,11 +67,11 @@ await run(
     await refresh.tap();
     await hung;
     await refresh.tap();
-    await page.getByText("manual", { exact: true }).waitFor();
+    await title("manual").waitFor();
     pending();
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
-    await page.getByText("online", { exact: true }).waitFor();
-    assert.equal(await page.getByText("stale", { exact: true }).count(), 0);
+    await title("online").waitFor();
+    assert.equal(await title("stale").count(), 0);
     assert.equal(summaries, 5);
     // 仍有其他主机时，WSL 先出现，代理稍晚才启动。无需手动刷新。
     await page.clock.install();
