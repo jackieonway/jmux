@@ -148,7 +148,7 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 ### Windows 当前用户候选包
 
-先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate V -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-V-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 V 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
+先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate W -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-W-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 W 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
 
 O 版起使用原生 x64 安装向导，避免 32 位进程访问系统目录时重定向到缺少 conhost.exe 的目录。安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
 
