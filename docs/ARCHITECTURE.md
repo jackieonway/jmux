@@ -34,7 +34,7 @@ Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/c
 
 ### Windows Codex 控制端点
 
-Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。已授权工作区且端点不存在时，使用选中的兼容 CLI 启动普通 App Server。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。已授权工作区且端点缺失时，使用选中的兼容 CLI 启动普通 App Server。对未就绪的已有端点，启动和手动接入期间固定同一可信套接字，间隔 250 毫秒进行两次非阻塞连接。仅两次均明确拒绝连接时才允许 CLI 通过自身启动锁恢复端点。JMux 不删除套接字。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
 任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。运行中断线保留终端入口，已绑定任务不自动切换端点。
 

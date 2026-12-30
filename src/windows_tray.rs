@@ -498,6 +498,12 @@ fn page(hwnd: HWND, height: i32) {
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
+pub(crate) fn notify_capabilities_changed() {
+    if let Some(app) = state() {
+        app.broadcast_event(serde_json::json!({"type":"capabilities_changed"}));
+    }
+}
+
 fn open_codex(hwnd: HWND) {
     text(hwnd, VERSION, "正在核对共享端点…");
     host().runtime.spawn(async {

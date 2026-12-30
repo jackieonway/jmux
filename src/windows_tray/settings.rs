@@ -322,9 +322,7 @@ pub(super) fn save_flags(changes: &Updates) -> Result<(), String> {
             std::env::set_var(key, value);
         }
     }
-    if let Some(app) = state() {
-        app.broadcast_event(serde_json::json!({"type":"capabilities_changed"}));
-    }
+    notify_capabilities_changed();
     Ok(())
 }
 

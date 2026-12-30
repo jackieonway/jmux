@@ -71,7 +71,7 @@ class Model(windows_control.Responses):
         super().do_POST()
 
 
-def start_auto(root, launcher, env, work, sock, tray=False):
+def start_auto(root, launcher, env, work, sock, tray=False, stale=None):
     # 与普通启动相同，只在临时私有目录初始化配置。端口由系统分配，不使用现有配对设备。
     with socket.socket() as local:
         local.bind(("127.0.0.1", 0))
@@ -85,7 +85,7 @@ def start_auto(root, launcher, env, work, sock, tray=False):
     args = ["tray", "--native", "--autostart"] if tray else ["start"]
     launch_env = dict(env, JMUX_TASK_WRITE="1", JMUX_TERMINAL_WRITE="0")
     if not tray:
-        launch_env["JMUX_CODEX_DESKTOP"] = "1"
+        launch_env["JMUX_CODEX_DESKTOP"] = "1" if stale is None else "0"
     with log_path.open("wb") as log:
         app = subprocess.Popen([launcher, *args], cwd=work, env=launch_env,
                                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
@@ -94,10 +94,15 @@ def start_auto(root, launcher, env, work, sock, tray=False):
     while time.monotonic() < deadline:
         assert app.poll() is None, "jmux start 提前退出"
         output = log_path.read_text(encoding="utf-8", errors="replace")
+        if stale is not None and "已启动 Codex 本地共享服务。" in output:
+            assert sock.stat().st_ino != stale
+            return app, None
         pid = re.search(r"桌面启动进程 PID=([1-9][0-9]*)\n", output)
         if pid and sock.exists() and f"listening on http://127.0.0.1:{port}\n" in output:
             return app, int(pid.group(1))
         time.sleep(.1)
+    if stale is not None:
+        raise AssertionError("jmux start 未恢复异常退出留下的控制端点")
     raise AssertionError("jmux start 未同时确认本机监听、隔离控制端点及桌面启动进程")
 
 
@@ -182,6 +187,43 @@ wire_api = "responses"
                CODEX_ELECTRON_USER_DATA_PATH=str(data), CODEX_HOME=str(home), HTTP_PROXY="http://127.0.0.1:1",
                HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost",
                JMUX_DATA_DIR=str(root/"private"), JMUX_WORKSPACE_HOME=str(work), JMUX_TEST_DESKTOP_PROFILE=str(data))
+    if mode == "recovery":
+        cli = Path(os.environ["JMUX_TEST_RECOVERY_CLI"])
+        env["JMUX_CLI_PATH"] = str(cli.parent)
+        def reject_duplicate():
+            result = subprocess.run([launcher, "codex-desktop", "serve"], env=env, cwd=work,
+                                    capture_output=True, timeout=10)
+            assert result.returncode != 0
+        sock.parent.mkdir()
+        sock.write_bytes(b"keep")
+        reject_duplicate()
+        assert sock.read_bytes() == b"keep"
+        sock.unlink()
+        sock.parent.rmdir()
+        with subprocess.Popen([cli, "app-server", "--listen", "unix://"], env=env, cwd=work,
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as old:
+            try:
+                for _ in range(120):
+                    if sock.exists() or old.poll() is not None:
+                        break
+                    time.sleep(.1)
+                stale = sock.stat().st_ino
+                reject_duplicate()
+                assert old.poll() is None and sock.stat().st_ino == stale
+            finally:
+                old.kill()
+        assert sock.stat().st_ino == stale
+        # 仅对临时目录添加 OWNER RIGHTS，验证拒绝连接仍不足以跳过归属校验。
+        subprocess.run(["icacls", sock.parent, "/grant", "*S-1-3-4:R"], check=True, stdout=subprocess.DEVNULL)
+        reject_duplicate()
+        assert sock.stat().st_ino == stale
+        subprocess.run(["icacls", sock.parent, "/remove:g", "*S-1-3-4"], check=True, stdout=subprocess.DEVNULL)
+        app, _ = start_auto(root, launcher, env, work, sock, stale=stale)
+        current = sock.stat().st_ino
+        reject_duplicate()
+        assert app.poll() is None and sock.stat().st_ino == current
+        print("普通文件、活跃端点、不可信权限保护和异常退出后的共享服务恢复通过", flush=True)
+        return
     if mode in ("auto", "auto-gui", "tray-exit"):
         app, pid = start_auto(root, launcher, env, work, sock, mode == "tray-exit")
         if mode == "tray-exit":
@@ -238,7 +280,7 @@ wire_api = "responses"
 
 if __name__ == "__main__":
     assert os.name=="nt" and ctypes.sizeof(ctypes.c_void_p)==8
-    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit"):
+    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit", "recovery"):
         run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         import argparse
@@ -247,15 +289,22 @@ if __name__ == "__main__":
         parser.add_argument("--gui", action="store_true", help="在独立测试账号打开英文桌面窗口，提交一条合成请求")
         parser.add_argument("--tray-exit", action="store_true", help="验证默认共享、收起和退出联动")
         parser.add_argument("--launcher", type=Path, help="测试指定候选 jmux.exe")
+        parser.add_argument("--recovery", type=Path, metavar="CODEX_EXE", help="用指定的 Codex 模拟共享服务异常退出，需指定 --launcher")
         args = parser.parse_args()
-        subprocess.run(["cargo","build","--locked","--offline","--bin","jmux"],check=True)
-        binary = windows_control.candidate()
+        if args.recovery:
+            if not args.launcher or args.gui or args.auto or args.tray_exit:
+                parser.error("--recovery 仅与 --launcher 配合使用")
+            os.environ["JMUX_TEST_RECOVERY_CLI"] = str(args.recovery.resolve(strict=True))
+            binary = args.launcher.resolve(strict=True)
+        else:
+            subprocess.run(["cargo","build","--locked","--offline","--bin","jmux"],check=True)
+            binary = windows_control.candidate()
         launcher = args.launcher.resolve(strict=True) if args.launcher else Path(binary).parent.parent / "jmux.exe"
         root = Path(tempfile.mkdtemp(prefix="jx"))
         try:
             sid = next(csv.reader(subprocess.check_output(["whoami","/user","/fo","csv","/nh"],text=True).splitlines()))[-1]
             subprocess.run(["icacls",root,"/inheritance:r","/grant:r",f"*{sid}:(OI)(CI)F"],check=True,stdout=subprocess.DEVNULL)
-            mode = "gui" if args.gui else "server"
+            mode = "recovery" if args.recovery else "gui" if args.gui else "server"
             if args.auto:
                 mode = "auto-gui" if args.gui else "auto"
             if args.tray_exit:

@@ -251,10 +251,19 @@ pub(crate) async fn launch_shared() -> Result<(), &'static str> {
         None => {
             start_local(&client)
                 .await
-                .map_err(|_| "共享服务未就绪，请检查 Codex 服务和 CLI 搜索路径。")?
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::PermissionDenied => {
+                        "无法验证共享端点，请检查 CODEX_HOME 和当前用户权限。"
+                    }
+                    io::ErrorKind::AlreadyExists => "已有控制端点，但服务未就绪。请稍后重试。",
+                    io::ErrorKind::NotFound => "未找到兼容的 Codex 程序，请检查 CLI 搜索路径。",
+                    _ => "共享服务启动失败，请检查 Codex 服务后重试。",
+                })?
                 .generation
         }
     };
+    // 即使独立桌面阻止窗口切换，手机也已可以重新使用本机服务。
+    crate::windows_tray::notify_capabilities_changed();
     let mut child = open(app, Some(generation))
         .await
         .map_err(|_| "无法打开 Codex 共享桌面。")?;
@@ -273,12 +282,7 @@ pub(crate) async fn launch_shared() -> Result<(), &'static str> {
 /// 用户显式请求的前台服务。只调用桌面包内置程序，既不安装托管包，也不接管已有服务。
 pub(crate) async fn serve() -> io::Result<()> {
     let client = CodexTasks::new();
-    if client.socket_path.try_exists()? || client.resume_endpoint().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "已有控制端点，请直接运行 jmux codex-desktop。",
-        ));
-    }
+    check_start(&client).await?;
     let cli = package_dir()?.join("resources/codex.exe");
     let mut child = tokio::process::Command::from(program(cli))
         .args(["app-server", "--listen", "unix://"])
@@ -380,16 +384,44 @@ impl OwnedServer {
     }
 }
 
+// 只允许官方 App Server 在自己的启动锁下回收失效的套接字。JMux 不删除文件。
+// 控制 RPC 失败也可能只是服务繁忙，须在固定同一可信端点期间两次确认拒绝连接。
+async fn check_start(client: &CodexTasks) -> io::Result<()> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    if !client.socket_path.try_exists()? {
+        return Ok(());
+    }
+    let (_pins, _) = client
+        .resume_endpoint()
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let address = SockAddr::unix(&client.socket_path)?;
+    for attempt in 0..2 {
+        if attempt != 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        match socket.connect(&address) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "已有控制端点，无法确认服务已停止。",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn start_local(client: &CodexTasks) -> io::Result<OwnedServer> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    // 已有或无法检查的端点一律禁止替换。上游自己持有启动锁。
-    if client.socket_path.try_exists()? {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
     let cli = crate::provider_cli::codex_control()
         .await
         .ok_or_else(unavailable)?;
+    check_start(client).await?;
     let mut cmd = program(cli.exe.clone());
     cmd.args(["app-server", "--listen", "unix://"])
         .current_dir(cli.exe.parent().ok_or_else(unavailable)?)
