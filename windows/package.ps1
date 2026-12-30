@@ -1,6 +1,6 @@
 ﻿param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet("A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T")]
+  [ValidatePattern("^[A-Z]$")]
   [string]$Candidate,
   [string]$Compiler = "ISCC.exe",
   [ValidatePattern("^[a-fA-F0-9]{64}$")]
@@ -19,7 +19,7 @@ try {
   $build = "$version-$Candidate"
   if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $before) { throw "校验期间 exe 发生变化" }
   $options = @("/DAppVersion=$build")
-  if ($Candidate -in @("P","Q","R","S","T")) {
+  if ($Candidate -ge "P") {
     $launcher = "target\release\uninstall.exe"
     if (Test-Path $launcher) { Remove-Item -LiteralPath $launcher }
     & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:windows\jmux.ico "/out:$launcher" /reference:System.Management.dll windows\uninstall.cs windows\uninstall-lock.cs

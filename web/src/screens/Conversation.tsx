@@ -1,3 +1,4 @@
+import { ComposerExpand } from "../design/sessionControls";
 import { codexCliMissing, terminalLimitMessage } from "../features/terminalSources";
 import { GoalBar, type Goal } from "../features/GoalBar";
 import { ModelPicker } from "../features/ModelPicker";
@@ -9,6 +10,8 @@ import { Suggestions } from "../features/Suggestions";
 import { blockedTaskCommand, prepare, Rejected, type Extras } from "../features/input";
 import { AttachmentPicker, Selection, Tools, resource, type ModelOptions, type Overlay } from "../features/Tools";
 import { TaskHistory } from "../features/Timeline";
+import { TaskWorkspace } from "../features/TaskWorkspace";
+import { canStartTask, hasTerminal } from "../transport/read";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { followRemote } from "../transport/remoteTask";
 import type { Server } from "../transport/read";
@@ -311,6 +314,12 @@ export function Conversation({
   }
   const [opening, setOpening] = useState(false);
   const [terminalError, setTerminalError] = useState("");
+  const workspaceReference = useRef(false);
+  useEffect(() => {
+    if (menu.panel || !workspaceReference.current) return;
+    workspaceReference.current = false;
+    editor.current?.focus();
+  }, [menu.panel]);
   const terminalRequest = useRef<AbortController | null>(null);
   useEffect(() => () => terminalRequest.current?.abort(), [id]);
   async function openTerminal() {
@@ -340,6 +349,17 @@ export function Conversation({
     lost: t("断线重取", "Reconnecting"),
     changed: t("请刷新页面", "Refresh required"),
   }[phase];
+  function insertWorkspaceReference(value: string, directory: boolean, close: () => void) {
+    const el = editor.current;
+    if (!el) return;
+    const next = insertReference(draft.text, el.selectionStart, el.selectionEnd, value, draft.refs, directory);
+    change(next);
+    setCursor(next.cursor);
+    workspaceReference.current = true;
+    close();
+  }
+  const canChooseProject = !!server.capabilities.remoteCodex ||
+    (!!server.capabilities.terminalWrite && (canStartTask(server) || hasTerminal(server, "codex")));
   return (
     <section className={"detail conversation" + (remote ? " remote-detail" : "")} data-phase={phase}>
       <header className="top compact">
@@ -352,10 +372,20 @@ export function Conversation({
         </span>
         {remote ? <div className="min-w-0 flex-1">
           <h1 className="truncate">{view?.title || remote.label}</h1>
-          <div className="scope-label">{remote.scope(view?.cwd)}</div>
+          {!view?.cwd && <div className="scope-label">{remote.scope()}</div>}
         </div> : <h1 className="truncate flex-1">{view?.title || id}</h1>}
         {taskTerminal && <button type="button" aria-label={t("打开终端", "Open terminal")} disabled={opening || phase !== "live" || !view} onClick={() => void openTerminal()}><Icon name="terminal" size={18} /></button>}
       </header>
+      {view?.cwd && <TaskWorkspace key={JSON.stringify([view.attachment, view.cwd])}
+        t={t} view={{...view, cwd:view.cwd}} menu={menu} live={live}
+        project={remote?.scope(view.cwd)} host={remote ? undefined : t("本机", "Local")}
+        git={!!server.capabilities.gitChanges} fileRead={!!fileRead}
+        terminal={!!taskTerminal} terminalDisabled={opening || !live || !server.capabilities.terminalWrite}
+        terminalError={terminalError} terminalOpening={opening}
+        openTerminal={() => void openTerminal()}
+        newProject={canChooseProject ? () => go("new") : undefined}
+        insert={taskWrite && !frozen ? insertWorkspaceReference : undefined}
+        draftFiles={draft.files} />}
       {opening && <small role="status">{t("正在连接当前会话的终端…", "Connecting to this thread…")}</small>}
       {terminalError && <small role="alert">{terminalError}</small>}
       {phase === "changed" && <div className="task-reload">
@@ -486,34 +516,37 @@ export function Conversation({
             select={change} close={menu.back} />}
         <div className="composer">
           <ReferenceTags refs={draft.refs} text={draft.text} disabled={frozen} label={t("移除引用","Remove reference")} remove={next=>{change(next);setCursor(next.cursor);restoreCursor(editor.current,next);}} />
-          <textarea
-            id="msg"
-            rows={1}
-            maxLength={12000}
-            inputMode="text"
-            placeholder={taskWrite ? t("发消息给 Codex…", "Message Codex…") : t("只读 · 可在此起草", "Read only · Draft here")}
-            value={draft.text}
-            readOnly={result === "pending" || draft.unknown}
-            onCompositionStart={() => (composing.current = true)}
-            onCompositionEnd={() => (composing.current = false)}
-            ref={editor}
-            aria-label={t("消息", "Message")}
-            onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
-            onChange={(e) => { setCursor(e.target.selectionStart); change({ text: e.target.value }); }}
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing &&
-                !composing.current &&
-                !matchMedia("(pointer:coarse)").matches
-              ) {
-                e.preventDefault();
-                void act(false);
-              }
-            }}
-          />
-          <div>
+          <div className="composer-input">
+            <textarea
+              id="msg"
+              rows={1}
+              maxLength={12000}
+              inputMode="text"
+              placeholder={taskWrite ? t("发消息给 Codex…", "Message Codex…") : t("只读 · 可在此起草", "Read only · Draft here")}
+              value={draft.text}
+              readOnly={result === "pending" || draft.unknown}
+              onCompositionStart={() => (composing.current = true)}
+              onCompositionEnd={() => (composing.current = false)}
+              ref={editor}
+              aria-label={t("消息", "Message")}
+              onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
+              onChange={(e) => { setCursor(e.target.selectionStart); change({ text: e.target.value }); }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  !composing.current &&
+                  !matchMedia("(pointer:coarse)").matches
+                ) {
+                  e.preventDefault();
+                  void act(false);
+                }
+              }}
+            />
+            <ComposerExpand t={t} expanded={expanded} toggle={() => expand(!expanded)} />
+          </div>
+          <div className="composer-actions">
             <div className="toolrow">
               {view && taskWrite && server.capabilities.upload && (
                 <AttachmentPicker t={t} extra={draft} change={change} disabled={frozen} />
@@ -528,6 +561,7 @@ export function Conversation({
                   change={change}
                   disabled={frozen || !live}
                   server={server}
+                  fileShortcut={!server.capabilities.gitChanges}
                   insert={(value,directory) => {
                     const el = editor.current!;
                     const next = insertReference(draft.text, el.selectionStart, el.selectionEnd, value, draft.refs, directory);
@@ -537,14 +571,6 @@ export function Conversation({
                   }}
                 />
               )}
-              <button
-                onPointerDown={e => { if (e.pointerType === "touch") e.preventDefault(); }}
-                aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")}
-                aria-pressed={expanded}
-                onClick={() => expand(!expanded)}
-              >
-                {expanded ? t("收起", "Collapse") : t("展开", "Expand")}
-              </button>
             </div>
             <small role="status">
               {connection} ·{" "}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { run } from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 const remote = "/api/jmux/codex-remote",
   local = "/api/jmux/codex-tasks";
@@ -115,7 +115,7 @@ await run(
     const disconnected = p.getByText(/此主机未连接，正在自动重连。/).first();
     const failure = p.getByText(/远程内容加载失败，正在自动重试。/).first();
     const retry = p.getByRole("button", { name: /重试/ }).first();
-    const localRows = p.locator(".project:not(.remote-project)");
+    const localRows = p.locator(".project:visible:not(.remote-project)");
     const localApp = localRows.filter({
       has: p.locator(".project-name").filter({ hasText: "应用" }),
     });
@@ -169,7 +169,7 @@ await run(
     assert(!state.requests.some(url => url.startsWith(summary)));
     assert.equal(await localApp.locator('.project-activity[data-state="run"]').count(), 1);
     await search.fill("alpha");
-    assert.equal(await p.locator(".project").count(), 1);
+    assert.equal(await p.locator(".project:visible").count(), 1);
     await alpha.waitFor();
     await search.fill("");
     assert.equal(
@@ -302,9 +302,9 @@ await run(
     await button(p, "全部 4").waitFor();
     assert(!state.requests.some((url) => url.includes("/offline")));
     const start = state.requests.length;
-    await button(p, "已归档").click();
+    await openArchive(p);
     await p.locator(".archive-summary").waitFor();
-    assert.equal(await p.locator(".remote-project,.project-host").count(), 0);
+    assert.equal(await p.locator(".remote-project:visible,.project-host:visible").count(), 0);
     await p.clock.fastForward(9000);
     assert(!state.requests.slice(start).some((url) => url.startsWith(remote + "/")));
 
@@ -343,7 +343,7 @@ await run(
     await go();
     await noSessions;
     await button(p, "全部 2").waitFor();
-    assert.equal(await p.locator(".remote-project").count(), 0);
+    assert.equal(await p.locator(".remote-project:visible").count(), 0);
     assert.equal(await localRows.count(), 2);
     directory = workspaces;
     mode = "malformed";
@@ -355,7 +355,7 @@ await run(
     directory = [];
     await go();
     await localApp.waitFor();
-    assert.equal(await p.locator(".remote-project").count(), 0);
+    assert.equal(await p.locator(".remote-project:visible").count(), 0);
     await toggle(localApp);
     await text(p, "本地甲").waitFor();
     directory = [{ ...workspaces[0], label: "部署服务".repeat(22), host: "dev-team-".repeat(4) }];
@@ -400,7 +400,7 @@ await run(
     await tiny(p);
     await shot("05-projects");
     await button(p, "等待输入 1").click();
-    assert.equal(await p.locator(".project").count(), 1);
+    assert.equal(await p.locator(".project:visible").count(), 1);
     await beta.waitFor();
     await button(p, "全部 6").click();
     await toggle(alpha);
@@ -454,12 +454,12 @@ await run(
     await failure.waitFor();
     assert.equal(await alpha.count(), 0);
     await count(beta, /^1[+]$/);
-    await button(p, "已归档").click();
+    await openArchive(p);
     await p.locator(".archive-summary").waitFor();
     const archived = summaries().length;
     await p.clock.fastForward(25000);
     assert.equal(summaries().length, archived);
-    assert.equal(await p.locator(".remote-project").count(), 0);
+    assert.equal(await p.locator(".remote-project:visible").count(), 0);
     assert(!summaries().some(url => url.includes("archived=true")));
 
     // 普通桌面项目和额外浏览根的零会话行均隐藏。非空根目录仍可访问。
@@ -476,7 +476,7 @@ await run(
     await count(rootC, /^1$/);
     await count(old, /^1$/);
     assert.equal(await emptyAlpha.count() + await emptyBeta.count(), 0);
-    assert.equal(await p.locator(".remote-project").count(), 4);
+    assert.equal(await p.locator(".remote-project:visible").count(), 4);
     await toggle(rootC);
     await text(rootC, "根目录会话").waitFor();
     await tiny(p);
@@ -484,10 +484,10 @@ await run(
 
     // 切回普通列表后，迟到的归档回执不能替换同主机、同工作区、同 ID 的活动记录。
     mode = "hold-archive";
-    await button(p, "已归档").click();
+    await openArchive(p);
     await wait(() => !!finishArchive);
     mode = "";
-    await button(p, "未归档").click();
+    await leaveArchive(p);
     await button(p, "全部 6").waitFor();
     await toggle(alpha);
     await text(alpha, "活动甲").waitFor();
@@ -501,11 +501,11 @@ await run(
     assert.equal(await text(p, "远程归档甲").count(), 0);
 
     const begin = archiveGroups.length;
-    await button(p, "已归档").click();
+    await openArchive(p);
     await archiveCount(3);
     await wait(() => archiveGroups.length >= begin + 3);
     assert.deepEqual(archiveGroups.slice(begin).sort(), ["one", "three", "two"]);
-    assert.equal(await p.locator(".remote-project").count(), 2);
+    assert.equal(await p.locator(".remote-project:visible").count(), 2);
     assert.equal(await docs.count() + await rootC.count() + await old.count(), 0);
     await count(alpha, /^1$/);
     await count(beta, /^1$/);
@@ -522,7 +522,7 @@ await run(
     await shot("07-archive");
     await search.fill("alpha");
     await archiveCount(1);
-    assert.equal(await p.locator(".project").count(), 1);
+    assert.equal(await p.locator(".project:visible").count(), 1);
     await alpha.waitFor();
     await search.fill("归档乙");
     await archiveCount(1);
@@ -570,7 +570,7 @@ await run(
       await back.click();
       await archiveCount(3);
     }
-    await button(p, "未归档").click();
+    await leaveArchive(p);
     await button(p, "全部 6").waitFor();
     await toggle(beta);
     await text(beta, "活动乙").waitFor();

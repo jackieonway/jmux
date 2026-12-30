@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { run } from "./server.mjs";
+import { run, openArchive } from "./server.mjs";
 
 const remote = "/api/jmux/codex-remote";
 let wsl, wslOnline = false;
@@ -78,7 +78,7 @@ await run(
     wsl = {...host,id:"wsl",host:"WSL · Ubuntu",hostKey:"wsl",archiveRead:true};
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await page.getByText(/远程内容加载失败/).waitFor();
-    await page.getByRole("button",{name:"已归档",exact:true}).click();
+    await openArchive(page);
     await page.getByText(/远程内容加载失败/).waitFor();
     wslOnline = true;
     await page.clock.fastForward(4100);

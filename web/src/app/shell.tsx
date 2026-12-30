@@ -1,4 +1,5 @@
 import { DownloadEnabled } from "../features/WorkspaceFile";
+import { InstallEntry, InstallPanel } from "../features/Install";
 import { Settings } from "../screens/Settings";
 import { Status } from "../screens/Status";
 import { NewSession } from "../screens/New";
@@ -12,14 +13,16 @@ import { TerminalChoices } from "../features/TerminalChoices";
 import { hasTerminal, type Server } from "../transport/read";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon, Panel } from "../design/kit";
+import { Segments } from "../design/sessionControls";
 import { appearance, type Theme } from "../design/theme";
 import { tabs, isTab, useNavigation } from "./navigation";
-const icons = ["terminal", "code", "pulse", "settings"] as const;
+const icons = ["terminal", "code", "pulse", "profile"] as const;
 export type Translate = (zh: string, en: string) => string;
-export function Shell({ server }: { server: Server }) {
+export function Shell({ server, refreshCapabilities }: { server: Server; refreshCapabilities: () => void }) {
   const [drafts] = useState(() => new Map<string, Draft>());
   const [remoteDrafts] = useState(() => new Map<string, Draft>());
   const [claudeDrafts] = useState(() => new Map<string, ClaudeDraft>());
+  const [archiveRevision, setArchiveRevision] = useState(0);
   const { route, go, back, panel, openProject } = useNavigation();
   const [zh, setZh] = useState(() => {
     try {
@@ -42,6 +45,8 @@ export function Shell({ server }: { server: Server }) {
     codex: "Codex",
     status: t("状态", "Status"),
     settings: t("设置", "Settings"),
+    profile: t("个人", "Profile"),
+    archive: t("已归档", "Archived"),
     new: t("新建", "New"),
     terminal: t("镜像", "Mirror"),
     session: t("会话", "Session"),
@@ -75,6 +80,18 @@ export function Shell({ server }: { server: Server }) {
   const [theme, setTheme] = useState(
     document.documentElement.dataset.theme || "system",
   );
+  const archiveCodex = taskRead && route.id !== "claude";
+  const watchCodex = taskRead && (route.name === "codex" || (route.name === "archive" && archiveCodex));
+  useEffect(() => {
+    if (!watchCodex) return;
+    const poll = () => { if (!document.hidden) refreshCapabilities(); };
+    const timer = window.setInterval(poll, 12000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [watchCodex, refreshCapabilities]);
   if (!supported(route.name)) return null;
   return (
     <DownloadEnabled.Provider value={!!server.capabilities.download}>
@@ -90,41 +107,17 @@ export function Shell({ server }: { server: Server }) {
               {tab !== "codex" && tab !== "list" && (
                 <header className="top">
                   <span className="logo">
-                    <Icon name={tab === "status" ? "pulse" : "settings"} />
+                    <Icon name={tab === "status" ? "pulse" : "profile"} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <h1 className="truncate">{labels[tab]}</h1>
-                    <div className="scope-label">{tab === "status" ? !quota ? t("主机资源与终端容量","Host and terminal capacity") : t("主机资源与服务配额", "Host and service quotas") : t("偏好、设备与安全", "Preferences, devices and security")}</div>
+                    {tab === "status" && <div className="scope-label">{quota ? t("主机资源与服务配额", "Host and service quotas") : t("主机资源与终端容量","Host and terminal capacity")}</div>}
                   </div>
                 </header>
               )}
-              {tab === "settings" ? (
-                <Settings
-                  t={t}
-                  server={server}
-                  active={route.name === tab}
-                  menu={{ open: panel, back, panel: route.panel }}
-                >
-                  <label className="settings-choice"><span>{t("主题", "Theme")}</span><select
-                    aria-label={t("主题", "Theme")}
-                    value={theme}
-                    onChange={(e) => {
-                      setTheme(e.target.value);
-                      appearance(e.target.value as Theme);
-                    }}
-                  >
-                    {["system", "light", "dark"].map((x, i) => (
-                      <option key={x} value={x}>
-                        {t(["系统", "浅色", "深色"][i], x)}
-                      </option>
-                    ))}
-                  </select></label>
-                  <label className="settings-choice"><span>{t("语言", "Language")}</span>
-                    <select aria-label={t("语言", "Language")} value={zh ? "zh" : "en"} onChange={e => setZh(e.target.value === "zh")}>
-                      <option value="zh">简体中文</option><option value="en">English</option>
-                    </select>
-                  </label>
-                </Settings>
+              {tab === "profile" ? (
+                <Settings t={t} server={server} active={route.name === tab} open={go}
+                  menu={{ open: panel, back, panel: route.panel }} />
               ) : tab === "status" ? (
                 <Status t={t} active={route.name === tab} />
               ) : tab === "list" || (!taskRead && tab === "codex") ? (
@@ -138,8 +131,11 @@ export function Shell({ server }: { server: Server }) {
                 />
               ) : (
                 <Projects
+                  refreshCapabilities={refreshCapabilities}
+                  archiveRevision={archiveRevision}
                   openProject={openProject}
                   openTerminals={() => panel("terminal-choice")}
+                  install={<InstallEntry t={t} open={() => panel("install")} />}
                   isActive={route.name === "codex"}
                   catalog={route.name === "codex" && route.id === "catalog"}
                   go={go}
@@ -163,6 +159,49 @@ export function Shell({ server }: { server: Server }) {
             </button>
           ))}
         </nav>
+      ) : route.name === "settings" || route.name === "archive" ? (
+        <section className={"screen account-page " + route.name} key={route.name}>
+          <header className="top compact">
+            <button aria-label={t("返回", "Back")} onClick={back}><Icon name="back" /></button>
+            <h1 className="truncate flex-1">{labels[route.name]}</h1>
+          </header>
+          {route.name === "settings" ? (
+            <Settings t={t} server={server} active menu={{ open: panel, back, panel: route.panel }}>
+              <label className="settings-choice"><span>{t("主题", "Theme")}</span><select
+                aria-label={t("主题", "Theme")}
+                value={theme}
+                onChange={(e) => {
+                  setTheme(e.target.value);
+                  appearance(e.target.value as Theme);
+                }}
+              >
+                {["system", "light", "dark"].map((x, i) => (
+                  <option key={x} value={x}>
+                    {t(["系统", "浅色", "深色"][i], x)}
+                  </option>
+                ))}
+              </select></label>
+              <label className="settings-choice"><span>{t("语言", "Language")}</span>
+                <select aria-label={t("语言", "Language")} value={zh ? "zh" : "en"} onChange={e => setZh(e.target.value === "zh")}>
+                  <option value="zh">简体中文</option><option value="en">English</option>
+                </select>
+              </label>
+            </Settings>
+          ) : <>
+            <div className="archive-scope"><Segments label={t("归档提供方", "Archive provider")}
+              options={taskRead ? ["Codex", "Claude"] : ["Claude"]}
+              selected={taskRead && !archiveCodex ? 1 : 0}
+              select={index => go(taskRead && index === 0 ? "archive" : "archive/claude", true)} /></div>
+            {archiveCodex ? (
+              <Projects archiveMode isActive catalog={false} server={server} t={t} go={go}
+                openProject={openProject} openTerminals={() => go("codex")}
+                onArchiveChange={() => setArchiveRevision(value => value + 1)}
+                refreshCapabilities={refreshCapabilities} />
+            ) : (
+              <Terminals archiveMode active server={server} t={t} go={go} owned={!!server.capabilities.terminalWrite} />
+            )}
+          </>}
+        </section>
       ) : route.name === "session" || route.name === "terminal" ? (
         <Session
           server={server}
@@ -242,6 +281,7 @@ export function Shell({ server }: { server: Server }) {
           <button onClick={back}>{t("关闭", "Close")}</button>
         </Panel>
       )}
+      {route.name === "codex" && route.panel === "install" && <InstallPanel t={t} close={back} />}
     </div>
     </DownloadEnabled.Provider>
   );

@@ -79,14 +79,22 @@ fn program(path: PathBuf) -> std::process::Command {
     cmd
 }
 
-// 两条标准流都必须来自同一个登录用户的官方桌面宿主。不会在回环接口上开放原始 RPC。
-fn desktop_pipes(app: &Path) -> io::Result<OwnedHandle> {
+// 两条管道都必须来自同一个登录用户的官方桌面宿主。
+fn desktop_pipes(app: &Path, read_startup_config: bool) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::{
-        Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
+        Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE},
         System::Pipes::GetNamedPipeServerProcessId,
     };
+    let input = io::stdin().as_raw_handle();
+    // Codex 读启动配置时会把 stdin 换成 NUL。此时改用 stderr 核对第二条管道。
+    // SAFETY: 只查询进程启动时已继承的句柄，不移交所有权。
+    let first = if read_startup_config && unsafe { GetFileType(input) } == FILE_TYPE_CHAR {
+        io::stderr().as_raw_handle()
+    } else {
+        input
+    };
     let mut peer = 0;
-    for pipe in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()] {
+    for pipe in [first, io::stdout().as_raw_handle()] {
         let mut pid = 0;
         // SAFETY: 只查询进程启动时已继承的管道句柄，不移交所有权。
         if unsafe { GetFileType(pipe) } != FILE_TYPE_PIPE
@@ -125,8 +133,17 @@ fn official_process(peer: u32, app: &Path) -> io::Result<OwnedHandle> {
         return Err(unavailable());
     }
     let image = String::from_utf16(&path[..len as usize]).map_err(|_| unavailable())?;
-    if !image.eq_ignore_ascii_case(&app.join("ChatGPT.exe").to_string_lossy()) {
-        return Err(unavailable());
+    let expected = app.join("ChatGPT.exe");
+    if !image.eq_ignore_ascii_case(&expected.to_string_lossy()) {
+        // MSIX 注册路径可能经由系统重定向，进程映像路径则在实际安装卷上。
+        let actual = std::fs::canonicalize(&image).map_err(|_| unavailable())?;
+        let expected = std::fs::canonicalize(expected).map_err(|_| unavailable())?;
+        if !actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+        {
+            return Err(unavailable());
+        }
     }
     Ok(process)
 }
@@ -151,7 +168,9 @@ fn session(args: &[String]) -> bool {
 
 fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
     let app = package_dir()?;
-    let _peer = desktop_pipes(&app)?;
+    let read_startup_config = args.iter().any(|arg| arg == "app-server")
+        && args.iter().any(|arg| arg == "--print-startup-config");
+    let _peer = desktop_pipes(&app, read_startup_config)?;
     let exe = app.join("resources/codex.exe");
     if !session(args) {
         // 专用启动协商和认证走桌面包自己的 CLI，不经过通用 RPC 转换。
@@ -476,6 +495,40 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
     owned
 }
 
+pub(crate) async fn watch_local(state: &crate::state::AppState, owned: &mut Option<OwnedServer>) {
+    let mut previous = None;
+    let mut delay = Duration::from_secs(12);
+    loop {
+        tokio::time::sleep(delay).await;
+        if crate::workspace::windows::workspaces().is_none() {
+            continue;
+        }
+        let client = &state.codex;
+        let mut status = client.control_status().await;
+        if status == "offline" && client.check_local_startup().is_ok() {
+            match ensure_local(client).await {
+                Ok((_, replacement)) => {
+                    if let Some(replacement) = replacement {
+                        *owned = Some(replacement);
+                    }
+                    status = "ready";
+                    println!("Codex 本机控制服务已恢复。");
+                }
+                Err(err) => eprintln!("Codex 本机控制服务恢复失败：{err}"),
+            }
+        }
+        if previous != Some(status) {
+            state.broadcast_event(serde_json::json!({"type":"capabilities_changed"}));
+            previous = Some(status);
+        }
+        delay = if status == "ready" {
+            Duration::from_secs(12)
+        } else {
+            (delay * 2).min(Duration::from_secs(60))
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,13 +583,26 @@ mod tests {
         client
             .check_local_startup()
             .expect("本机所有者的残留 socket 拒绝连接");
-        let second = on_start(&client, &args)
-            .await
-            .expect("恢复拒绝连接的共享服务");
+        let (mut state, db_dir) = crate::tests::test_state();
+        std::sync::Arc::get_mut(&mut state)
+            .unwrap()
+            .codex
+            .socket_path = socket;
+        let mut events = state.events.subscribe();
+        let mut recovered = None;
+        tokio::select! {
+            () = watch_local(&state, &mut recovered) => unreachable!(),
+            value = tokio::time::timeout(Duration::from_secs(30), events.recv()) => {
+                assert_eq!(value.unwrap().unwrap(), r#"{"type":"capabilities_changed"}"#);
+            }
+        }
+        let second = recovered.expect("运行中的 JMux 应恢复拒绝连接的共享服务");
         assert!(second.desktop.is_none());
         assert_ne!(second.generation, first.generation);
         assert_eq!(preferred(&client).await, Some(second.generation));
         second.on_exit(&client).await;
+        drop(state);
+        std::fs::remove_dir_all(db_dir).unwrap();
     }
 
     #[test]

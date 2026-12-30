@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { run } from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 // 不连接真实主机。故意让多台主机共用线程标识，并关闭本机控制服务。
 const api = "/api/jmux/codex-remote";
@@ -23,7 +23,7 @@ await run(async ({ browser, base, state }) => {
   page.setDefaultTimeout(8000);
   await page.clock.install();
   const button = name => page.getByRole("button", {name, exact:true});
-  const project = host => page.locator(".remote-project").filter({
+  const project = host => page.locator(".remote-project:visible").filter({
     has:page.locator(".project-host").filter({hasText:host}),
   });
   const expand = async host => {
@@ -37,7 +37,7 @@ await run(async ({ browser, base, state }) => {
     await page.getByRole("dialog").getByText("primary · " + cwd, {exact:true}).waitFor();
   };
   const archived = async () => {
-    await button("已归档").click();
+    await openArchive(page);
     await expand("primary");
     await menu();
   };
@@ -62,7 +62,6 @@ await run(async ({ browser, base, state }) => {
   await button("归档").evaluate(el => { el.click(); el.click(); });
   await page.locator(".session-progress").waitFor();
   await submitted;
-  assert(await button("已归档").isDisabled());
   assert(await row("other", "测试会话").locator(".session-more").isDisabled());
   assert.equal(posts.length, 2);
   release();
@@ -72,7 +71,7 @@ await run(async ({ browser, base, state }) => {
   await archived();
   await button("恢复").click();
   await page.locator(".archive-summary").filter({hasText:"归档会话 · 0 条"}).waitFor();
-  await button("未归档").click();
+  await leaveArchive(page);
   await expand("primary");
   await menu();
   await button("归档").click();
@@ -98,6 +97,7 @@ await run(async ({ browser, base, state }) => {
 
   taskWrite = false;
   location = "active";
+  await leaveArchive(page);
   await page.reload();
   await expand("primary");
   await current.waitFor();

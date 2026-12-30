@@ -186,7 +186,7 @@ export function taskRows(rows: Message[], base: string): Entry[] {
       };
     });
 }
-function Picture({
+export function Picture({
   url,
   attachment,
   t,

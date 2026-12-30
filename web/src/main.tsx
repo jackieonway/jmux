@@ -33,41 +33,62 @@ async function check(revoked = false) {
     if (current !== generation) return;
     if (!data?.assetRevision || !Number.isInteger(data.protocolVersion)) throw Error();
     if (!compatible(data)) return root.render(<StartupNotice />);
-    root.render(<Shell key={current} server={data} />);
-    if (location.protocol === "https:") {
-      const sameViewer = async (active: WebSocket) => {
-        const response = await fetch("/api/auth/status", { cache: "no-store" });
+    let fingerprint = JSON.stringify(data);
+    const sameViewer = async (valid: () => boolean, signal?: AbortSignal) => {
+        const response = await fetch("/api/auth/status", { cache: "no-store", signal });
         if (!response.ok) throw Error();
         const viewer: Auth = await response.json();
-        if (current !== generation || active !== socket) return false;
+        if (!valid()) return false;
         if (viewer.isAuthenticated && viewer.user?.id === auth.user?.id) return true;
         void check(true);
         return false;
-      };
-      let revision = 0;
+    };
+    let request: AbortController | undefined;
+    const refresh = async (active?: WebSocket, boot?: string) => {
+      if (!active && request) return;
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+      const valid = () => current === generation && request === controller && (!active || active === socket);
+      try {
+        if (!(await sameViewer(valid, signal))) return;
+        const response = await fetch("/api/jmux/capabilities", { cache: "no-store", signal });
+        if (response.status === 401 && valid()) return void check(true);
+        if (!response.ok) throw Error();
+        const next = await response.json();
+        if (!valid()) return;
+        if (boot && next.bootId !== boot) throw Error();
+        if (!compatible(next)) return root.render(<StartupNotice />);
+        const normalized = normalizeServer(next);
+        const revision = JSON.stringify(normalized);
+        if (revision === fingerprint) return;
+        data = normalized;
+        fingerprint = revision;
+        render();
+      } catch {
+        if (!controller.signal.aborted) active?.close();
+      } finally {
+        if (request === controller) request = undefined;
+      }
+    };
+    const refreshCapabilities = () => { void refresh(); };
+    const render = () => root.render(<Shell key={current} server={data} refreshCapabilities={refreshCapabilities} />);
+    render();
+    if (location.protocol === "https:") {
       const monitor = () => {
         if (generation !== current) return;
         const active = new WebSocket("/ws");
         socket = active;
         // A restarted server has a new boot ID. Keep the route and drafts, but
         // revalidate the viewer and capabilities before reconnecting a terminal.
-        active.onmessage = async (event) => {
+        active.onmessage = (event) => {
           if (current !== generation || active !== socket) return;
           try {
             const hello = JSON.parse(event.data);
             const changed = hello.type === "jmux_event" && hello.event?.type === "capabilities_changed";
             if (!changed && hello.type !== "server_hello") return;
-            const request = ++revision;
-            if (!(await sameViewer(active))) return;
-            const response = await fetch("/api/jmux/capabilities", { cache: "no-store" });
-            if (!response.ok) throw Error();
-            const next = await response.json();
-            if (current !== generation || active !== socket) return;
-            if (request !== revision) return;
-            if (!changed && next.bootId !== hello.bootId) throw Error();
-            if (!compatible(next)) return root.render(<StartupNotice />);
-            data = normalizeServer(next);
-            root.render(<Shell key={current} server={data} />);
+            void refresh(active, changed ? undefined : hello.bootId);
           } catch {
             active.close();
           }
@@ -75,7 +96,7 @@ async function check(revoked = false) {
         active.onclose = async () => {
           if (current !== generation) return;
           try {
-            if (!(await sameViewer(active))) return;
+            if (!(await sameViewer(() => current === generation && active === socket, AbortSignal.timeout(10000)))) return;
           } catch {
             /* 断网期间等待恢复 */
           }

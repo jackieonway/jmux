@@ -11,5 +11,5 @@
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
     }
   },
-  "bundle": { "active": false }
+  "bundle": { "active": false, "icon": ["windows/jmux.ico", "web/public/icon-192.png"] }
 }

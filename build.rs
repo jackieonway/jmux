@@ -1,7 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
-#[cfg(windows)]
 fn desktop() {
     // 使用现有图标的 PNG 数据生成单尺寸 Windows 图标，保留原 MSVC 清单。
     let png = include_bytes!("web/public/icon-192.png");
@@ -22,8 +21,9 @@ fn desktop() {
 }
 
 fn main() {
-    #[cfg(windows)]
-    desktop();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        desktop();
+    }
     if env::var("TARGET").is_ok_and(|target| target.ends_with("windows-msvc")) {
         println!("cargo:rustc-link-arg-bin=jmux=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=jmux=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");

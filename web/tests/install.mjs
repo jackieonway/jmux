@@ -4,14 +4,14 @@ await run(async ({ browser, base, state }) => {
   const p = await browser.newPage({ locale: "zh-CN" });
   p.setDefaultTimeout(3500);
   await p.goto(base + "/#/settings");
-  await p.getByText(/浏览器模式/).waitFor();
+  await p.getByText(/在 Chrome 或支持安装的浏览器打开/).waitFor();
   await p.evaluate(() => {
     const e = new Event("beforeinstallprompt", { cancelable: true });
     e.prompt = () => window.promptCount++;
     window.promptCount = 0;
     window.dispatchEvent(e);
   });
-  const install = p.getByText("安装应用");
+  const install = p.getByRole("button", { name: "安装应用", exact: true });
   await install.waitFor();
   assert.equal(await p.evaluate(() => window.promptCount), 0);
   await p.context().setOffline(true);

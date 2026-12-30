@@ -1,3 +1,4 @@
+import { ComposerExpand } from "../design/sessionControls";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Translate } from "../app/shell";
 import { read, type Server } from "../transport/read";
@@ -549,28 +550,28 @@ export function RemoteControl({
               onClick={()=>void update({action:"interrupt"})}>{t("停止","Stop")}</button>}
           </div>}
           <div className="composer">
-            <textarea aria-label={t("消息","Message")} rows={1} inputMode="text" maxLength={16000}
-              ref={editor} readOnly={frozen} value={draft}
-              onChange={event=>{
-                if(!draft.trim())bind(turn);
-                edit(event.target.value);
-              }}
-              onCompositionStart={()=>{composing.current=true;}}
-              onCompositionEnd={()=>{composing.current=false;}}
-              onKeyDown={event=>{
-                if(event.key==="Enter" && !event.shiftKey && !event.nativeEvent.isComposing &&
-                    !composing.current && !matchMedia("(pointer:coarse)").matches) {
-                  event.preventDefault();
-                  void update({action:"send",text:draft});
-                }
-              }}
-              placeholder={t("发消息给 Codex…","Message Codex…")}/>
-            <div>
+            <div className="composer-input">
+              <textarea aria-label={t("消息","Message")} rows={1} inputMode="text" maxLength={16000}
+                ref={editor} readOnly={frozen} value={draft}
+                onChange={event=>{
+                  if(!draft.trim())bind(turn);
+                  edit(event.target.value);
+                }}
+                onCompositionStart={()=>{composing.current=true;}}
+                onCompositionEnd={()=>{composing.current=false;}}
+                onKeyDown={event=>{
+                  if(event.key==="Enter" && !event.shiftKey && !event.nativeEvent.isComposing &&
+                      !composing.current && !matchMedia("(pointer:coarse)").matches) {
+                    event.preventDefault();
+                    void update({action:"send",text:draft});
+                  }
+                }}
+                placeholder={t("发消息给 Codex…","Message Codex…")}/>
+              <ComposerExpand t={t} expanded={expanded} toggle={() => expand(!expanded)} />
+            </div>
+            <div className="composer-actions">
               <div className="toolrow">
                 <button type="button" onClick={exit}>{t("退出控制","Leave control")}</button>
-                <button type="button" aria-label={expanded?t("收起输入框","Collapse input"):t("展开输入框","Expand input")}
-                  aria-pressed={expanded} onPointerDown={event=>{if(event.pointerType==="touch")event.preventDefault();}}
-                  onClick={()=>expand(!expanded)}>{expanded?t("收起","Collapse"):t("展开","Expand")}</button>
               </div>
               <small role="status">{issue?t("待核对","Check status"):operation==="write"
                 ? t("提交中","Submitting"):t("已同步 · 文本","Live · Text")}</small>

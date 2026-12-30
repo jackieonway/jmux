@@ -32,6 +32,7 @@ await run(async ({ browser, base, state }) => {
   }
   await nav.nth(2).click();
   await nav.nth(3).click();
+  await p.getByRole("button", {name:"设置", exact:true}).click();
   await p.setViewportSize({width:320,height:780});
   for (const row of await p.locator(".settings-choice").all()) {
     const [label, control, line] = await row.evaluate(el => [el.firstElementChild.getBoundingClientRect().toJSON(),el.lastElementChild.getBoundingClientRect().toJSON(),el.getBoundingClientRect().toJSON()]);
@@ -41,6 +42,7 @@ await run(async ({ browser, base, state }) => {
   const count = state.requests.length;
   await p.getByLabel("主题", {exact:true}).selectOption("dark");
   assert.equal(state.requests.length, count);
+  await p.getByRole("button", {name:"返回", exact:true}).click();
   await p.setViewportSize({ width: 844, height: 390 });
   for (const [i, q] of ["alpha", "beta"].entries()) {
     await nav.nth(i).click();
@@ -73,6 +75,7 @@ await run(async ({ browser, base, state }) => {
     "dedicated/one",
     "new",
     "status",
+    "profile",
     "settings",
   ]) {
     const tab = path.split("/")[0];
@@ -80,7 +83,7 @@ await run(async ({ browser, base, state }) => {
     page.setDefaultTimeout(3500);
     await page.goto(base + "/#/" + path);
     await page.locator(`[data-route="${tab}"]`).waitFor();
-    const primary = ["list", "codex", "settings", "status"].includes(tab);
+    const primary = ["list", "codex", "profile", "status"].includes(tab);
     assert.equal(await page.locator("nav button").count(), primary ? 4 : 0);
     assert.equal(
       await page.locator("header:visible").evaluate((el) => el.offsetHeight),
@@ -89,12 +92,12 @@ await run(async ({ browser, base, state }) => {
     if (!primary) {
       await page.locator(".compact button").first().click();
       await page
-        .locator(`[data-route=${tab === "codex-task" ? "codex" : "list"}]`)
+        .locator(`[data-route=${tab === "codex-task" ? "codex" : tab === "settings" ? "profile" : "list"}]`)
         .waitFor();
     }
     await page.close();
   }
-  console.log("十条深链、旋转、返回、筛选与滚动通过");
+  console.log("页面深链、旋转、返回、筛选与滚动通过");
 });
 await run(
   async ({ browser, base }) => {

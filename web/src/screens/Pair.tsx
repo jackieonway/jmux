@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { authenticate, supported, type Auth } from "../transport/passkey";
 import { Icon } from "../design/kit";
+import { InstallEntry, InstallPanel } from "../features/Install";
 export function Pair({
   auth,
   initial,
@@ -25,6 +26,7 @@ export function Pair({
   const [name, setName] = useState("JMux Mobile");
   const [error, setError] = useState(revoked ? "revoked" : "");
   const [busy, setBusy] = useState(false);
+  const [installing, showInstall] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const errors: Record<string, string> = {
@@ -59,6 +61,7 @@ export function Pair({
           <Icon name="terminal" />
         </span>
         <h1 className="flex-1">JMux</h1>
+        <InstallEntry t={t} open={() => showInstall(true)} />
         <button
           onClick={() => {
             try {
@@ -70,6 +73,7 @@ export function Pair({
           {zh ? "中文 / EN" : "EN / 中文"}
         </button>
       </header>
+      {installing && <InstallPanel t={t} close={() => showInstall(false)} />}
       <div className="intro">
         <b>{t("自托管终端", "PRIVATE WORKSPACE")}</b>
         <h2>

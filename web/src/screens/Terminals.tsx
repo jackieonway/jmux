@@ -2,7 +2,7 @@ import { terminalLimitMessage } from "../features/terminalSources";
 import { headers } from "../transport/task";
 import { canStartTask, hasTerminal, type Server } from "../transport/read";
 import { useRef, useState, useEffect } from "react";
-import { ArchiveScope, SessionActions } from "../design/sessionControls";
+import { SessionActions } from "../design/sessionControls";
 import { Icon, Badge } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { terminalPath, terminalSource, type TerminalRow } from "../features/terminalSources";
@@ -15,6 +15,7 @@ export function Terminals({
   server,
   active,
   codexOnly = false,
+  archiveMode = false,
 }: {
   t: Translate;
   go: (path: string) => void;
@@ -22,6 +23,7 @@ export function Terminals({
   owned: boolean;
   active: boolean;
   codexOnly?: boolean;
+  archiveMode?: boolean;
 }) {
   const mirrors = !!server.capabilities.mirrorRead;
   const chat = !!server.capabilities.claudeChat;
@@ -76,13 +78,13 @@ export function Terminals({
       clearInterval(timer);
     };
   }, [refresh, active, owned,mirrors]);
-  const [archiveMode, setArchiveMode] = useState(false);
   const [saving, setSaving] = useState(false);
   const [archiveError, setArchiveError] = useState(false);
   const all = codexOnly ? dedicated.filter(row => row.provider === "codex") : [...shared,...dedicated];
   const [provider, chooseProvider] = useState("all");
   const [kind, chooseKind] = useState("all");
-  const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (provider === "all" || row.provider === provider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
+  const selectedProvider = archiveMode ? "claude" : provider;
+  const { controls, visible } = useFilter(all.filter(row => !!row.archived === archiveMode && (selectedProvider === "all" || row.provider === selectedProvider) && (kind === "all" || row.kind === kind)), t, false, archiveMode);
   const selected = visible.find(row => rowKey(row) === open);
   const canArchive = (row: TerminalRow) => (row.kind === "session" ? mirrors : history) && row.provider === "claude" && !!server.capabilities.preferences;
   async function archive(row:TerminalRow, deleting = false) {
@@ -103,7 +105,7 @@ export function Terminals({
   };
   return (
     <>
-      <header className="top">
+      {!archiveMode && <header className="top">
         <span className="logo">
           <Icon name={codexOnly ? "code" : "terminal"} />
         </span>
@@ -122,8 +124,8 @@ export function Terminals({
           <Icon name="plus" size={16} />
           {t("新建", "New")}
         </button>
-      </header>
-      {capacity && capacity.active>=capacity.limit && <p role="alert" className="px-4">{terminalLimitMessage(t,capacity)}</p>}
+      </header>}
+      {!archiveMode && capacity && capacity.active>=capacity.limit && <p role="alert" className="px-4">{terminalLimitMessage(t,capacity)}</p>}
       <div
         className="terminal-list"
         onTouchStart={(e) => {
@@ -171,9 +173,8 @@ export function Terminals({
         {unavailable && (
           <p className="sub px-5">{t("主机未提供 tmux", "tmux unavailable")}</p>
         )}
-        {(history || mirrors) && <ArchiveScope t={t} archived={archiveMode} disabled={saving} select={mode => { setArchiveMode(mode); expand(""); setArchiveError(false); }} />}
         {controls}
-        {codexOnly ? (
+        {!archiveMode && (codexOnly ? (
           <p className="sub px-5">{server.providers?.codex?.available
             ? t("仅显示本机 Codex 专用终端","Local Codex terminals")
             : t("主机未找到 Codex CLI，请检查安装目录。","Codex CLI not found on this host.")}</p>
@@ -185,7 +186,7 @@ export function Terminals({
             <option value="dedicated">{t("专用终端", "Dedicated")}</option>
             <option value="session">{t("只读镜像", "Read-only mirror")}</option>
           </select>}
-        </div>}
+        </div>)}
         {saving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
         {archiveError && <p role="alert">{t("归档状态更新失败，请刷新重试。", "Archive failed. Refresh and retry.")}</p>}
         <div className="scope terminal-scope">

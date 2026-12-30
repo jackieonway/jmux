@@ -498,6 +498,34 @@ fn parse_body(body: &Bytes) -> Result<Value, AppError> {
     parse_json_body(body)
 }
 
+pub async fn task_changes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if !crate::capabilities::can_read_tasks(&state, session.user.id) {
+        return AppError::new(403, "CONTROL_DISABLED", "Task reading is disabled.").into_response();
+    }
+    let result = async {
+        require_thread_id(&id)?;
+        let body = parse_body(&body)?;
+        state.codex.git_changes(&session, &id, &body).await
+    }
+    .await;
+    if let Err(response) = require_auth(&state, &headers) {
+        return response;
+    }
+    match result {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(error) => error.into_response(),
+    }
+}
+
 pub async fn task_file(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

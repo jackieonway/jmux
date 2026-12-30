@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { run } from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 const api = "/api/jmux/codex-remote";
 const distro = {
@@ -22,7 +22,9 @@ await run(async ({ browser, base, state }) => {
   });
   page.setDefaultTimeout(6000);
   await page.goto(base + "/#/codex");
-  const toggle = name => page.locator(".project-toggle").filter({ hasText: name });
+  const toggle = name => page.locator(".project-toggle:visible").filter({
+    has: page.getByText(name, { exact: true }),
+  });
   for (const project of [distro, windows, empty]) {
     await toggle(project.label).waitFor();
   }
@@ -51,14 +53,14 @@ await run(async ({ browser, base, state }) => {
   assert.equal(await page.getByRole("textbox").count(), 0);
   await page.getByRole("button", { name: "返回会话列表", exact: true }).tap();
 
-  await page.getByRole("button", { name: "已归档", exact: true }).tap();
+  await openArchive(page);
   await toggle(windows.label).waitFor();
   assert.equal(await toggle(empty.label).count(), 0);
   assert(state.requests.includes(api + "/summary/" + distro.id + "?archived=true"));
   assert(state.requests.includes(api + "/summary/" + windows.id + "?archived=true"));
   assert.deepEqual(state.writes, []);
   assert.equal(await page.getByRole("button", { name:"新建会话 · UNC 备注", exact:true }).count(),0);
-  await page.getByRole("button", { name:"未归档", exact:true }).tap();
+  await leaveArchive(page);
   const heading = page.locator(".project-heading").filter({has:toggle(windows.label)});
   const create = heading.getByRole("button", {name:"新建会话 · UNC 备注",exact:true});
   await create.waitFor();

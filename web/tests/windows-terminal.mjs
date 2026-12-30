@@ -81,7 +81,7 @@ await run(async ({browser,base}) => {
   }
   await page.goto(base+"/#/list");
   await page.locator("nav").waitFor();
-  assert.deepEqual(await page.locator("nav button").allTextContents(),["终端","Codex","状态","设置"]);
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["终端","Codex","状态","个人"]);
   await page.locator("nav").getByText("Codex",{exact:true}).click();
   const codex=page.locator(".screen.codex");
   await codex.locator(".terminal-session").first().waitFor();

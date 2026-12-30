@@ -36,9 +36,10 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await other.locator("nav").waitFor();
   await until(() => opened);
   const btn = (name) => page.getByRole("button", { name, exact: true });
-  const settings = () => page.locator("nav button").last().click();
-  await settings();
+  const profile = () => page.locator("nav button").last().click();
+  await profile();
   await page.getByRole("button", {name:/设备管理.*2 台已绑定设备/}).waitFor();
+  await btn("设置").click();
   await btn("启用并测试本机通知").waitFor();
   const ec = require("node:crypto").createECDH("prime256v1");
   const subscription = {endpoint:"https://web.push.apple.com/isolated-fixture",keys:{
@@ -57,10 +58,10 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   assert.equal(await other.evaluate(async () => (await (await fetch("/api/settings/notification-preferences")).json()).delivery.registered),false);
   await page.getByLabel("主题", {exact:true}).selectOption("dark");
   await page.getByLabel("语言", {exact:true}).selectOption("en");
-  await page.getByText("Sign out").waitFor();
+  await page.getByRole("heading", {name:"Settings", exact:true}).waitFor();
   assert.equal(reconnects, 0);
   await page.reload();
-  await page.getByText("Sign out").waitFor();
+  await page.getByRole("heading", {name:"Settings", exact:true}).waitFor();
   assert.equal(await page.getByLabel("Theme", {exact:true}).inputValue(), "dark");
   await page.getByLabel("Language", {exact:true}).selectOption("zh");
   await btn("启用采集").click();
@@ -73,6 +74,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await stop.click();
   await until(async () => (await stop.isChecked()) !== initial);
   await btn("启用并测试本机通知").waitFor();
+  await btn("返回").click();
   await page.getByRole("button", {name:/设备管理/}).click();
   await page
     .getByText(/其他设备/)
@@ -91,7 +93,7 @@ module.exports = async ({ page, browser, origin, home, until, pair }) => {
   await page.locator("#pair-go").waitFor();
   assert.equal(await page.locator(".frame").count(), 0);
   await page.click("#pair-go");
-  await settings();
+  await profile();
   await until(async () => (await enrolled()) === false);
   await page.getByRole("button", {name:/设备管理/}).click();
   await btn("撤销").click();

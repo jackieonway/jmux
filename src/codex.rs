@@ -32,6 +32,7 @@ async fn connect_control(path: &std::path::Path) -> Result<ControlStream, AppErr
 pub mod actions;
 mod agent;
 pub mod events;
+mod git;
 mod history;
 mod images;
 mod options;
@@ -191,6 +192,47 @@ impl CodexTasks {
             )
             .await?;
         Ok(value.get("thread").cloned().unwrap_or(value))
+    }
+
+    pub async fn git_changes(
+        &self,
+        session: &Session,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, AppError> {
+        let stale = runtime::stale;
+        let view = body["attachment"].as_str().ok_or_else(stale)?;
+        let rt = self.registry.bound(session, id, view)?;
+        let current = rt.current().await?;
+        let cwd = current["cwd"]
+            .as_str()
+            .filter(|path| {
+                std::path::Path::new(path).is_absolute() && body["expectedRoot"] == *path
+            })
+            .ok_or_else(stale)?;
+        #[cfg(windows)]
+        let _directory = rt.verify_workspace()?;
+        #[cfg(target_os = "linux")]
+        let directory = crate::workspace::open(std::path::Path::new(cwd), true)?;
+        let changes = git::inspect(cwd, body, git::local).await?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |dir: &std::fs::File| {
+                dir.metadata()
+                    .map(|meta| (meta.dev(), meta.ino()))
+                    .map_err(|_| stale())
+            };
+            let current = crate::workspace::open(std::path::Path::new(cwd), true)?;
+            if identity(&directory)? != identity(&current)? {
+                return Err(stale());
+            }
+        }
+        if rt.current().await?["cwd"] != cwd {
+            return Err(stale());
+        }
+        rt.verify(session, view)?;
+        Ok(changes)
     }
 
     pub async fn file_text(

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {run} from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 const api = "/api/jmux/codex-tasks";
 const first = "C:\\工作 甲\\应用";
@@ -44,7 +44,7 @@ await run(async ({browser,base,state})=>{
   await button("刷新").click();
   await page.getByText("目录加载失败",{exact:false}).waitFor();
   await card("live").waitFor();
-  assert.equal(await page.locator(".task-card").count(),1);
+  assert.equal(await page.locator(".task-card:visible").count(),1);
   failure=false;
   await page.getByText("目录加载失败",{exact:false}).click();
   await page.getByText("按项目 · 未归档").waitFor();
@@ -58,17 +58,17 @@ await run(async ({browser,base,state})=>{
   assert(state.requests.includes(api+"?cursor=live%2B1"));
   assert(state.requests.includes(api+"/catalog?cursor=saved%2B1"));
   await page.getByRole("searchbox").fill("工作 乙");
-  assert.equal(await page.locator(".task-card").count(),1);
+  assert.equal(await page.locator(".task-card:visible").count(),1);
   await page.getByRole("searchbox").fill("");
-  await button("已归档").click();
+  await openArchive(page);
   await card("archived").waitFor();
-  assert.equal(await page.locator(".task-card").count(),1);
+  assert.equal(await page.locator(".task-card:visible").count(),1);
   await card("archived").click();
   await page.getByText("已归档 · 只读").waitFor();
   assert.equal(await button("恢复").count(),0);
   assert.equal(await button("删除").count(),0);
   await button("关闭").click();
-  await button("未归档").click();
+  await leaveArchive(page);
   assert.deepEqual(state.writes,[]);
   await card("saved").click();
   await page.locator('[data-phase="live"]').waitFor();

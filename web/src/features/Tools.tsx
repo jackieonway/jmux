@@ -116,20 +116,24 @@ export async function resource(
   signal.throwIfAborted();
   return data;
 }
-function Files({
+export function Files({
   view,
   t,
   insert,
+  scoped = false,
+  initialPath = "",
 }: {
   view: ToolView;
   t: Translate;
-  insert: (ref: string,directory:boolean) => void;
+  insert?: (ref: string,directory:boolean) => void;
+  scoped?: boolean;
+  initialPath?: string;
 }) {
   const [directory, dir] = useState(view.cwd || "/"),
     [page, set] = useState(0),
     [result, show] = useState<{ entries: FileRow[]; hasMore: boolean }>(),
     [error, fail] = useState(false),
-    [path, setPath] = useState("");
+    [path, setPath] = useState(initialPath);
   const download = useContext(DownloadEnabled);
   const [roots, setRoots] = useState<BrowseRoot[]>([]);
   const [drives, setDrives] = useState<string[]>();
@@ -140,7 +144,7 @@ function Files({
   const outside = windows && !inWorkspace(view.cwd,directory);
   const browseRootId = outside ? root?.id : undefined;
   const above = parentPath(directory,boundary);
-  const parent = !view.remote || inWorkspace(boundary,above) ? above : undefined;
+  const parent = (!scoped && !view.remote) || inWorkspace(boundary,above) ? above : undefined;
   const {image,content,failed,pdf,size,unavailable} = usePreview({...view,browseRootId,browseRoot:root?.path},path);
   useEffect(() => {
     const c = new AbortController();
@@ -151,7 +155,7 @@ function Files({
     resource("files", view, c.signal, {
       attachment: view.attachment,
       expectedRoot: view.cwd,
-      browse: windows,
+      browse: windows && !scoped,
       browseRootId,
       directory,
       page,
@@ -191,7 +195,7 @@ function Files({
         <strong>{path}</strong>
         <div className="file-actions">
           <button type="button" onClick={() => setPath("")}>{t("返回目录", "Back to files")}</button>
-          <button type="button" onClick={() => insert("@" + path + " ",false)}>{t("插入引用", "Insert reference")}</button>
+          {insert && <button type="button" onClick={() => insert("@" + path + " ",false)}>{t("插入引用", "Insert reference")}</button>}
         </div>
         {!outside && <FileDownloads view={view} path={path} t={t} size={size}/>}
         {failed ? <p role="alert">{t("无法打开文档，请检查路径和访问权限。", "Cannot open document. Check the path and permissions.")}</p>
@@ -205,7 +209,7 @@ function Files({
       >
         ↑ {directory}
       </button>
-      <button type="button" disabled={outside && !result} onClick={() => insert("@" + directory + " ",true)}>{t("插入当前文件夹", "Insert current folder")}</button>
+      {insert && <button type="button" disabled={outside && !result} onClick={() => insert("@" + directory + " ",true)}>{t("插入当前文件夹", "Insert current folder")}</button>}
       {error && (
         <p role="alert">
           {t(
@@ -442,6 +446,7 @@ export function Tools({
   server,
   insert,
   disabled,
+  fileShortcut = true,
 }: {
   view: ToolView;
   t: Translate;
@@ -451,6 +456,7 @@ export function Tools({
   server: Server;
   insert: (s: string,directory:boolean) => void;
   disabled: boolean;
+  fileShortcut?: boolean;
 }) {
   const files = menu.panel === "files" && view.fileRead !== false;
   const palette = menu.panel === "palette" ? document.getElementById("task-palette") : null;
@@ -472,7 +478,7 @@ export function Tools({
       >
         /
       </button>
-      {view.fileRead !== false && view.cwd && (
+      {fileShortcut && view.fileRead !== false && view.cwd && (
         <button
           aria-label={t("文件", "Files")}
           disabled={disabled}

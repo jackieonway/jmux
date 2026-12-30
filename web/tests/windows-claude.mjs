@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { run } from "./server.mjs";
+import { run, openArchive } from "./server.mjs";
 
 const rows = [
   {id:"a",provider:"claude",title:"已核验",claudeSessionId:"a"},
@@ -18,7 +18,7 @@ await run(async({browser,base,state})=>{
     if(frame.type==="init")ws.send(JSON.stringify({type:"ready",sessionId:frame.sessionId}));
   }));
   const btn = name=>page.getByRole("button",{name,exact:true});
-  const card = title=>page.locator(".terminal-session").filter({hasText:title});
+  const card = title=>page.locator(".terminal-session:visible").filter({hasText:title});
   const more = title=>card(title).locator(".session-more").click();
   await page.goto(base+"/#/list");
   await card("已核验").locator(".enter").click();
@@ -36,7 +36,7 @@ await run(async({browser,base,state})=>{
   await btn("返回").click();
   await more("已核验");
   await btn("归档").click();
-  await btn("已归档").click();
+  await openArchive(page, "Claude");
   await more("已核验");
   await btn("恢复").click();
   await more("离线快照");

@@ -70,12 +70,71 @@ pub(super) fn valid_distribution(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+// 只提取显式回环目标，SSH 仍以 -F none 启动，不加载用户配置中的命令。
+pub(super) fn loopback_ssh_settings<'a>(
+    config: &'a str,
+    alias: &str,
+) -> Option<(&'a str, &'a str, u16, &'a str)> {
+    let (mut user, mut address, mut port, mut identity) = (None, None, None, None);
+    let (mut selected, mut found, mut in_host) = (false, false, false);
+    for line in config.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once(|c: char| c == '=' || c.is_ascii_whitespace())?;
+        let value = value.trim_start_matches(|c: char| c == '=' || c.is_ascii_whitespace());
+        let key = key.to_ascii_lowercase();
+        if key == "host" {
+            // 不猜测通配、否定或多别名规则的优先级。
+            if !valid_distribution(value) {
+                return None;
+            }
+            in_host = true;
+            selected = value.eq_ignore_ascii_case(alias);
+            if selected && std::mem::replace(&mut found, true) {
+                return None;
+            }
+            continue;
+        }
+        if matches!(key.as_str(), "include" | "match") || !in_host {
+            return None;
+        }
+        if !selected {
+            continue;
+        }
+        let field = match key.as_str() {
+            "user" => &mut user,
+            "hostname" => &mut address,
+            "port" => &mut port,
+            "identityfile" => &mut identity,
+            "identitiesonly"
+            | "stricthostkeychecking"
+            | "serveraliveinterval"
+            | "serveralivecountmax" => continue,
+            _ => return None,
+        };
+        if field.replace(value).is_some() {
+            return None;
+        }
+    }
+    let address = address?;
+    if !address.parse::<std::net::Ipv4Addr>().ok()?.is_loopback() {
+        return None;
+    }
+    let identity = identity?;
+    let identity = identity
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(identity);
+    Some((user?, address, port.unwrap_or("22").parse().ok()?, identity))
+}
+
 fn native(id: &str) -> Option<&str> {
     id.strip_prefix("remote-wsl:")
         .filter(|name| valid_distribution(name))
 }
 
-fn linux_root(path: &str) -> Option<&str> {
+pub(super) fn linux_root(path: &str) -> Option<&str> {
     let path = path.trim_end_matches('/');
     (path.starts_with('/') && folders::valid_path(path)).then_some(path)
 }
@@ -131,7 +190,12 @@ pub(super) fn same_unc_path(left: &str, right: &str) -> bool {
         .is_some_and(|((a, path), (b, other))| a.eq_ignore_ascii_case(&b) && path == other)
 }
 
-fn workspace(id: &str, name: &str, origin: Origin, paths: Vec<String>) -> catalog::Workspace {
+pub(super) fn workspace(
+    id: &str,
+    name: &str,
+    origin: Origin,
+    paths: Vec<String>,
+) -> catalog::Workspace {
     let (kind, distribution) = match &origin {
         Origin::Native(name) => ("wsl", name),
         Origin::WindowsUnc(name) => ("wsl-unc", name),
@@ -272,6 +336,26 @@ pub(super) fn projects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovered_ssh_alias_requires_an_explicit_loopback_target() {
+        let config = "Host other\n  HostName example.test\n\
+                      Host wsl-local\n  HostName 127.0.0.1\n  Port 22\n\
+                        User dev\n  IdentityFile \"~/.ssh/wsl key\"\n  IdentitiesOnly yes\n";
+        assert_eq!(
+            loopback_ssh_settings(config, "wsl-local"),
+            Some(("dev", "127.0.0.1", 22, "~/.ssh/wsl key"))
+        );
+        for unsupported in [
+            config.replace("127.0.0.1", "192.0.2.1"),
+            config.replace("Host other", "Host *"),
+            config.replace("IdentitiesOnly yes", "ProxyJump other"),
+            format!("Include custom.conf\n{config}"),
+            format!("{config}Host wsl-local\n  HostName 127.0.0.1\n"),
+        ] {
+            assert!(loopback_ssh_settings(&unsupported, "wsl-local").is_none());
+        }
+    }
 
     #[test]
     fn only_wsl_unc_paths_can_match_a_saved_root() {

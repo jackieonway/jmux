@@ -319,7 +319,6 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   });
   return {
     projects, tasks, pages,
-    supportsArchive: directory?.data?.some(p=>p.archiveRead === true),
     disconnected: [...new Set(projects.filter(p => !p.available).map(p => p.host))].join("、"),
     incomplete: [...new Set(projects.filter(p => p.available && pages.get(p.id)?.failed).map(p => p.host))].join("、"),
     failed: directory?.failed,
@@ -332,8 +331,11 @@ export function useRemoteProjects(enabled: boolean, polling = true, archived = f
   };
 }
 
-export function ProjectName({ name, host, kind, t }: { name: string; host?: string; kind?: Workspace["kind"]; t: Translate }) {
+export function ProjectName({ name, host, kind, localPath, t }: {
+  name: string; host?: string; kind?: Workspace["kind"]; localPath?: string; t: Translate;
+}) {
   const tone = host && Array.from(host).reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) >>> 0, 0) % 3;
+  const source = host || localPath;
   return (
     <span className="project-identity">
       <span className="project-folder" aria-hidden>
@@ -348,7 +350,7 @@ export function ProjectName({ name, host, kind, t }: { name: string; host?: stri
       </span>
       <span className="sr-only">{kind === "wsl-unc" ? t("WSL 连接目录", "WSL linked folder") : host ? t("远程项目", "Remote project") : t("本地项目", "Local project")}</span>
       <bdi className="project-name truncate">{name}</bdi>
-      {host && <bdi className="project-host truncate">{host}</bdi>}
+      {source && <bdi className="project-host truncate" title={source}>{source}</bdi>}
     </span>
   );
 }

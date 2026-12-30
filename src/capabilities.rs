@@ -118,6 +118,7 @@ fn task_route(path: &str) -> bool {
             | "/api/jmux/codex-tasks/{id}/agent"
             | "/api/jmux/codex-tasks/{id}/files"
             | "/api/jmux/codex-tasks/{id}/file"
+            | "/api/jmux/codex-tasks/{id}/changes"
             | "/api/jmux/codex-tasks/{id}/item-image"
             | "/api/jmux/codex-tasks/{id}/release"
             | "/api/jmux/codex-tasks/{id}/models"
@@ -172,7 +173,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "serverVersion":crate::config::RUNNING_VERSION,"bootId":state.boot_id,"capabilities":{
         "contractVersion":1,"taskRead":read,"codexControl":control,"remoteCodex":remote,
         "taskTerminal":linux || (control && Terminal.enabled()),"taskModels":read,"taskGoal":read,"taskArchive":linux || (control && Task.enabled()),
-        "fileRead":files,"download":files,"notifications":cfg!(any(windows,target_os="linux")),"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
+        "fileRead":files,"gitChanges":read,"download":files,"notifications":cfg!(any(windows,target_os="linux")),"quota":quota_access(&state,session.user.id),"mirrorRead":mirror_read(),
         "tmuxDiscovery":linux,"terminalRecovery":linux,"claudeChat":linux || (cfg!(windows) && Terminal.enabled()),
         "claudeHistory":linux || (cfg!(windows) && Terminal.enabled()),
         "taskWrite":read && Task.enabled(),"approval":read && Approval.enabled(),"terminalWrite":Terminal.enabled(),
@@ -193,7 +194,10 @@ fn required(path: &str) -> Option<Capability> {
     }
     if matches!(
         path,
-        "/sessions/{id}/files" | "/codex-tasks/{id}/files" | "/codex-tasks/{id}/file"
+        "/sessions/{id}/files"
+            | "/codex-tasks/{id}/files"
+            | "/codex-tasks/{id}/file"
+            | "/codex-tasks/{id}/changes"
     ) {
         return None;
     }

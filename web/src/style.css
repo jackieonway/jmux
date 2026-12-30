@@ -987,7 +987,8 @@ nav button[aria-current] svg {
   color: var(--accent);
 }
 .conversation footer {
-  flex: none;
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: calc(var(--visible-height, 100dvh) * 0.65);
   overflow: auto;
 }
@@ -1009,6 +1010,63 @@ nav button[aria-current] svg {
 }
 .composer .primary {
   padding-inline: 12px;
+}
+.conversation .composer {
+  padding: 6px 8px 8px;
+}
+.composer > .composer-input {
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  padding: 0;
+  gap: 8px;
+}
+.composer-input textarea {
+  flex: 1;
+  max-height: calc(var(--visible-height, 100dvh) * .44 - 44px);
+}
+.composer > .composer-actions {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--line);
+}
+.composer-actions .toolrow {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.composer-expand,
+.composer-actions .toolrow > button,
+.composer-actions .native-file-picker {
+  padding-inline: 8px;
+  background: var(--bg);
+  color: var(--sub);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.composer-actions .native-file-picker { padding-inline: 0; }
+.composer-expand[aria-pressed="true"],
+.composer-expand:active,
+.composer-actions .toolrow > button:active:not(:disabled),
+.composer-actions .native-file-picker:active {
+  background: var(--select);
+  color: var(--accent);
+}
+.composer > .composer-actions > small {
+  min-width: 0;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+.composer-actions .primary {
+  min-width: 68px;
+  border-radius: 12px;
+  font-weight: 650;
+}
+.composer-actions:has(.toolrow > [role="alert"]) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.composer-actions:has(.toolrow > [role="alert"]) .toolrow {
+  grid-column: 1 / -1;
 }
 .pending {
   display: block;
@@ -1549,6 +1607,10 @@ dialog.image-viewer > section { height:100%; display:flex; flex-direction:column
 .model-choices small { display:block; color:var(--sub); }
 .settings-workspace .settings-section-title { color:var(--sub); font-size:14px; margin:5px 2px 0; }
 .settings-workspace .card { padding:14px; }
+.profile-account { display:grid; gap:6px; }
+.profile-account small { color:var(--sub); }
+.account-page { padding-bottom:env(safe-area-inset-bottom); }
+.account-page > .archive-projects-header { position:static; height:54px; }
 .settings-choice, .settings-device { display:flex; gap:8px; align-items:center; justify-content:space-between; }
 .settings-choice + .settings-choice, .settings-device + .settings-device { border-top:1px solid var(--line); padding-top:5px; }
 .settings-choice select { width:auto; max-width:65%; }
@@ -1610,6 +1672,13 @@ dialog.image-viewer > section { height:100%; display:flex; flex-direction:column
 /* In installed windows the real input receives the touch, without a scripted picker proxy. */
 .native-file-direct > input { inset:0; width:100%; height:100%; pointer-events:auto; opacity:0; }
 :root[data-installed-window] .frame { position:relative; inset-inline:auto; width:100%; }
+
+/* Keep the conversation in document coordinates while iOS scrolls to reveal the caret. */
+:root[data-ios-keyboard] .frame:has(.composer textarea:focus) {
+  position: absolute;
+  inset-inline: 0;
+  top: var(--composer-page-top, 0px);
+}
 
 .rich-preview { min-height:0; overflow:auto; min-width:0; }
 .rich-preview iframe { width:100%; height:52dvh; border:0; background:white; }

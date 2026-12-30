@@ -3,6 +3,7 @@ mod claude;
 mod control;
 pub(super) mod files;
 mod folders;
+mod git;
 pub(crate) use control::control;
 pub(crate) use control::{prompt, resource};
 pub(super) use control::{Registry, Scope};

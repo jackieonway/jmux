@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { run } from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 const path = "/api/jmux/codex-tasks";
 const cwd = "D:\\工作 甲";
@@ -288,13 +288,13 @@ await run(
       window.dispatchEvent(new PageTransitionEvent("pageshow")),
     );
     await check("运行中");
-    await button(p, "已归档").click();
+    await openArchive(p);
     await p.getByText("归档会话 · 0 条").waitFor();
     const archived = polls;
     await tick();
     assert.equal(polls, archived);
     rows = [{ ...loaded, activeFlags: ["waitingOnUserInput"] }];
-    await button(p, "未归档").click();
+    await leaveArchive(p);
     await check("等待输入");
     assert.equal(history, 2);
     assert(

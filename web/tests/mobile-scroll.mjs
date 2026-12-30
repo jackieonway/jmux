@@ -19,10 +19,10 @@ await run(
       });
     await page.goto(base + "/#/list");
     await page.locator(".terminal-list").waitFor();
-    for (const tab of ["list", "settings", "codex", "status"]) {
+    for (const tab of ["list", "codex", "status"]) {
       await page
         .locator("nav button")
-        .nth(["list", "codex", "status", "settings"].indexOf(tab))
+        .nth(["list", "codex", "status", "profile"].indexOf(tab))
         .tap();
       const screen = page.locator(".screen." + tab);
       await screen.waitFor();
@@ -54,7 +54,7 @@ await run(
     }
     await page.locator("nav button").first().tap();
     await page.waitForFunction(() => scrollY > 100);
-    console.log("触屏终端、设置、Codex 项目、状态页滑动和底栏定位通过");
+    console.log("触屏终端、Codex 项目、状态页滑动和底栏定位通过");
   },
   (path, req, res, state) => {
     if (path.endsWith("/capabilities"))

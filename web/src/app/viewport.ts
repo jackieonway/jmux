@@ -8,6 +8,8 @@ const keyboard = (
 ).virtualKeyboard;
 const root = document.documentElement;
 const editorSelector = ".composer textarea";
+const ios = /iPhone|iPad|iPod/.test(navigator.platform) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 // 只对真实触摸打开的竖屏输入框启用补偿，不能凭焦点推断键盘常开。
 type TouchSession = {
@@ -113,17 +115,24 @@ function settleComposer() {
   }
   const assist = visible < edge;
   const installed = installedWindow();
+  const editing = !!editor?.matches(editorSelector);
+  const keyboardOpen = assist || !!shrinking || !!rect?.height || height < innerHeight - 1;
   root.toggleAttribute("data-installed-window", installed);
-  monitorInstalledViewport(installed && !document.hidden && !!editor?.matches(editorSelector));
-  root.toggleAttribute("data-editor-focus", !!editor?.matches(editorSelector));
+  monitorInstalledViewport(installed && !document.hidden && editing);
+  root.toggleAttribute("data-editor-focus", editing);
   root.toggleAttribute("data-keyboard-assist", assist);
-  root.toggleAttribute(
-    "data-keyboard",
-    assist || shrinking || !!rect?.height || height < innerHeight - 1,
-  );
+  root.toggleAttribute("data-keyboard", keyboardOpen);
   root.style.setProperty("--visible-height", `${visible}px`);
   root.style.setProperty("--visible-top", `${top}px`);
-  if (!editor?.matches(editorSelector)) return;
+  const anchorToPage = ios && editing && keyboardOpen;
+  root.toggleAttribute("data-ios-keyboard", anchorToPage);
+  if (anchorToPage) {
+    // WebKit can scroll the document to reveal the native caret while offsetTop stays zero.
+    root.style.setProperty("--composer-page-top", `${Math.max(0, scrollY) + top}px`);
+  } else {
+    root.style.removeProperty("--composer-page-top");
+  }
+  if (!editing || !editor) return;
   const footer = editor.closest("footer");
   if (!footer) return;
   // 建议列表、附件等可能将输入框挤出可滚动的底栏。
@@ -157,7 +166,7 @@ function monitorInstalledViewport(active: boolean) {
     return;
   }
   if (installedProbe !== undefined) return;
-  const signature = () => [innerWidth,innerHeight,viewport?.height,viewport?.offsetTop,viewport?.scale,keyboard?.boundingRect?.top,keyboard?.boundingRect?.height].join("/");
+  const signature = () => [innerWidth,innerHeight,viewport?.height,viewport?.offsetTop,viewport?.scale,keyboard?.boundingRect?.top,keyboard?.boundingRect?.height,ios ? scrollY : 0].join("/");
   observed = signature();
   // Some standalone windows update the measurements without delivering resize/scroll events.
   installedProbe = window.setInterval(() => {
@@ -239,6 +248,7 @@ document.addEventListener("click", event => {
 }, true);
 viewport?.addEventListener("resize", settleComposer);
 viewport?.addEventListener("scroll", scheduleComposer);
+if (ios) window.addEventListener("scroll", scheduleComposer, { passive: true });
 window.addEventListener("resize", settleComposer);
 function restoreWindowLayout() {
   if (installedWindow()) { touch = undefined; hadKeyboardRect = false; }

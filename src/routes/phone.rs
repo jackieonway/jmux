@@ -33,11 +33,12 @@ use crate::tmux::{
     SessionActivity, TmuxProcessGeneration, VerifiedTmuxTarget, MAX_RAW_KEYS, MAX_RAW_TEXT,
 };
 use crate::transcript::{
-    decode_tool_image, discover_session_skills, history_page_json, list_workspace_files,
-    load_session_messages, message_attachments, parse_iso_ms, persist_validated_images,
-    read_user_turn_image, slice_history_page, tool_result_images, validate_incoming_images,
-    NormalizedMessage,
+    decode_tool_image, discover_session_skills, list_workspace_files, load_session_messages,
+    message_attachments, parse_iso_ms, persist_validated_images, read_user_turn_image,
+    tool_result_images, validate_incoming_images, NormalizedMessage,
 };
+#[cfg(not(windows))]
+use crate::transcript::{history_page_json, slice_history_page};
 use crate::util::{bytes_response, iso_from_ms, json_response, now_ms};
 
 const MAX_PAGE_SIZE: usize = 300;

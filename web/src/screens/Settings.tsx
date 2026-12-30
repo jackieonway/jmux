@@ -10,6 +10,7 @@ import type { Menu } from "./New";
 const prefs = "/api/settings/notification-preferences",
   quota = "/api/jmux/status/claude-quota",
   devices = "/api/auth/devices";
+type Account = { username: string };
 type Device = { id: string; deviceName: string; lastUsedAt: number };
 type Preference = {
   preferences: { events: { stop: boolean } };
@@ -22,13 +23,17 @@ export function Settings({
   active,
   menu,
   children,
+  open,
 }: {
   t: Translate;
   server: Server;
   active: boolean;
   menu: Menu;
-  children: ReactNode;
+  children?: ReactNode;
+  open?: (path: string) => void;
 }) {
+  const profile = !!open;
+  const [account, setAccount] = useState<Account>();
   const [list, show] = useState<Device[]>(),
     [self, identify] = useState<string>(),
     [notifications, setPrefs] = useState<Preference>(),
@@ -46,6 +51,7 @@ export function Settings({
     const c = new AbortController(),
       s = c.signal;
     fail(false);
+    setAccount(undefined);
     show(undefined);
     identify(undefined);
     setCapture(undefined);
@@ -53,33 +59,31 @@ export function Settings({
     const unavailable = () => {
       if (!s.aborted) fail(true);
     };
-    void Promise.all([
-      read<{ devices: Device[] }>(devices, s),
-      read<{ credentialId: string }>("/api/auth/user", s),
-    ])
-      .then(([d, u]) => {
+    if (profile) {
+      void read<{ user: Account; credentialId?: string }>("/api/auth/user", s).then(u => {
         if (s.aborted) return;
-        if (
-          !Array.isArray(d.devices) ||
-          !d.devices.some((row) => row.id === u.credentialId)
-        )
-          throw Error();
-        show(d.devices);
+        if (!u.user?.username) throw Error();
+        setAccount(u.user);
         identify(u.credentialId);
-      })
-      .catch(unavailable);
-    if (server.capabilities.notifications) void read<Preference>(prefs, s).then(setPrefs).catch(unavailable);
-    if (server.capabilities.quota) void read<Capture>(quota, s)
+      }).catch(unavailable);
+      void read<{ devices: Device[] }>(devices, s).then(d => {
+        if (!Array.isArray(d.devices)) throw Error();
+        if (!s.aborted) show(d.devices);
+      }).catch(unavailable);
+    }
+    if (!profile && server.capabilities.notifications) void read<Preference>(prefs, s).then(setPrefs).catch(unavailable);
+    if (!profile && server.capabilities.quota) void read<Capture>(quota, s)
       .then((r) => setCapture(r.claude.capture))
       .catch(unavailable);
     return () => c.abort();
-  }, [active, rev,server.capabilities]);
+  }, [active, rev, profile, server.capabilities.notifications, server.capabilities.quota]);
+  const device = list?.find(d => d.id === self);
   const row = list?.find((d) => d.id === target.current?.id);
   const label = (d: Device) =>
     `${d.id === self ? t("本设备", "This device") : t("其他设备", "Other device")} · ${d.deviceName || "Passkey"} · ${new Date(d.lastUsedAt).toLocaleString(document.documentElement.lang)}`;
-  const consent = menu.panel === "capture",
-    revoke = menu.panel === "revoke",
-    logout = menu.panel === "logout";
+  const consent = !profile && menu.panel === "capture",
+    revoke = profile && menu.panel === "revoke",
+    logout = profile && menu.panel === "logout";
   const enabled = capture === "on";
   const moved = capture === "moved";
   const windows = server.platform === "windows";
@@ -136,75 +140,93 @@ export function Settings({
           {t("状态未确认，重新查询", "Unconfirmed. Reload status")}
         </button>
       )}
-      <h2 className="settings-section-title">{t("偏好", "Preferences")}</h2>
-      <section className="card preferences">
-        <h2>{t("外观与语言", "Appearance and language")}</h2>
-        {children}
-      </section>
-      {server.capabilities.notifications &&
-      <section className="card">
-        <h2>{t("通知", "Notifications")}</h2>
-        <label className="settings-toggle"><span>{t("会话完成通知", "Completion preference")}</span>
-          <input
-            type="checkbox"
-            disabled={!notifications || busy || !can}
-            checked={!!notifications?.preferences?.events?.stop}
-            onChange={(e) =>
-              void write(prefs, "PUT", { events: { stop: e.target.checked } })
-            }
-          />
-        </label>
-        {notifications && <Notifications active={active} t={t} server={server} canPush={can && notifications.delivery?.enabled===true}
-          registered={notifications.delivery?.registered} paused={!notifications.preferences?.events?.stop} onEnable={()=> {
-            setPrefs({...notifications,delivery:{...notifications.delivery,registered:true}});
-            if (!notifications.preferences?.events?.stop) void write(prefs,"PUT",{events:{stop:true}});
-          }}/>}
-      </section>}
-      {server.capabilities.quota && <section className="card settings-capture">
-        <div className="settings-capture-copy">
-          <h2>Claude · {t("配额采集", "Quota capture")}</h2>
-          <small>{!can ? t("偏好只读", "Preferences read-only")
-            : capture === "custom" ? t("已有自定义状态栏，已保留。请先手动确认 Claude 的 statusLine 设置后再刷新。", "Custom status line preserved. Review Claude statusLine manually before refreshing.")
-            : moved ? t("程序位置已变，需确认更新采集路径。","Program moved. Confirm the new capture path.")
-            : capture === "off" ? t("未启用 · 不采集配额", "Off · no quota capture") : enabled ? t("已启用 · 在状态页显示额度", "On · quotas shown in Status") : t("采集状态未知", "Capture status unknown")}</small>
-        </div>
-        {(capture === "off" || enabled || moved) && <button type="button" className="capture-compact" disabled={busy || !can} onClick={() => menu.open("capture")}>
-          {enabled ? t("停用采集", "Disable capture") : moved ? t("修复采集路径","Update path") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
-        </button>}
-      </section>}
-      <h2 className="settings-section-title">{t("安全与支持", "Security and support")}</h2>
-      <button type="button" className="card settings-device-entry" onClick={() => menu.open("devices")}>
-        <span><strong>{t("设备管理", "Devices")}</strong><small>{list ? t(`${list.length} 台已绑定设备`, `${list.length} devices paired`) : t("查看已绑定设备", "View paired devices")}</small></span><Icon name="next" size={16}/>
-      </button>
-      {menu.panel === "devices" && <Panel sheet className="settings-devices" label={t("设备管理", "Devices")} close={menu.back}>
-        <h2>{t("设备管理", "Devices")}</h2>
-        {list?.slice().sort((a,b) => Number(b.id === self) - Number(a.id === self)).map(d => <div className="settings-device" key={d.id}>
-          <div><strong>{d.deviceName || "Passkey"}</strong><small>{label(d)}</small></div>
-          <button data-state="error" disabled={busy} onClick={() => {target.current=d;menu.open("revoke");}}>{t("撤销", "Revoke")}</button>
-        </div>)}
-        {!list?.length && <p>{t("暂无设备信息", "No device information")}</p>}
-        <button type="button" onClick={menu.back}>{t("关闭", "Close")}</button>
-      </Panel>}
-      {active && (
-        <details className="card">
-          <summary>{t("键盘布局诊断", "Keyboard layout")}</summary>
-          <small>{t("上次输入时：窗口高度 / 可见高度 / 顶部偏移 / 键盘报告高度 / 输入栏下沿 / 文本框下沿", "Last edit: window / viewport / offset / keyboard / bar bottom / input bottom")}</small>
-          <code>{keyboardLayout() ? `${keyboardLayout()} px` : t("暂无测量", "No measurements yet")}</code>
-        </details>
-      )}
-      <Install t={t} />
-      <section className="card">
-        {t("关于", "About")} · JMux {server.serverVersion}
-      </section>
-      <button
+      {profile ? <>
+        <section className="card profile-account">
+          <h2>{t("绑定账户", "Paired account")}</h2>
+          <strong>{account?.username || (error ? t("账户信息不可用", "Account unavailable") : t("正在读取账户…", "Loading account…"))}</strong>
+          {device && <small>{t("当前设备", "This device")} · {device.deviceName || "Passkey"}</small>}
+        </section>
+        {(server.capabilities.taskRead || server.capabilities.claudeHistory || server.capabilities.mirrorRead) &&
+          <button type="button" className="card settings-device-entry" onClick={() => open("archive")}>
+            <strong>{t("已归档", "Archived")}</strong><Icon name="next" size={16} />
+          </button>}
+        <button type="button" className="card settings-device-entry" onClick={() => open("settings")}>
+          <strong>{t("设置", "Settings")}</strong><Icon name="next" size={16} />
+        </button>
+      </> : <>
+        <h2 className="settings-section-title">{t("偏好", "Preferences")}</h2>
+        <section className="card preferences">
+          <h2>{t("外观与语言", "Appearance and language")}</h2>
+          {children}
+        </section>
+        {server.capabilities.notifications &&
+        <section className="card">
+          <h2>{t("通知", "Notifications")}</h2>
+          <label className="settings-toggle"><span>{t("会话完成通知", "Completion preference")}</span>
+            <input
+              type="checkbox"
+              disabled={!notifications || busy || !can}
+              checked={!!notifications?.preferences?.events?.stop}
+              onChange={(e) =>
+                void write(prefs, "PUT", { events: { stop: e.target.checked } })
+              }
+            />
+          </label>
+          {notifications && <Notifications active={active} t={t} server={server} canPush={can && notifications.delivery?.enabled===true}
+            registered={notifications.delivery?.registered} paused={!notifications.preferences?.events?.stop} onEnable={()=> {
+              setPrefs({...notifications,delivery:{...notifications.delivery,registered:true}});
+              if (!notifications.preferences?.events?.stop) void write(prefs,"PUT",{events:{stop:true}});
+            }}/>}
+        </section>}
+        {server.capabilities.quota && <section className="card settings-capture">
+          <div className="settings-capture-copy">
+            <h2>Claude · {t("配额采集", "Quota capture")}</h2>
+            <small>{!can ? t("偏好只读", "Preferences read-only")
+              : capture === "custom" ? t("已有自定义状态栏，已保留。请先手动确认 Claude 的 statusLine 设置后再刷新。", "Custom status line preserved. Review Claude statusLine manually before refreshing.")
+              : moved ? t("程序位置已变，需确认更新采集路径。","Program moved. Confirm the new capture path.")
+              : capture === "off" ? t("未启用 · 不采集配额", "Off · no quota capture") : enabled ? t("已启用 · 在状态页显示额度", "On · quotas shown in Status") : t("采集状态未知", "Capture status unknown")}</small>
+          </div>
+          {(capture === "off" || enabled || moved) && <button type="button" className="capture-compact" disabled={busy || !can} onClick={() => menu.open("capture")}>
+            {enabled ? t("停用采集", "Disable capture") : moved ? t("修复采集路径","Update path") : t("启用采集", "Enable capture")}<Icon name="next" size={14}/>
+          </button>}
+        </section>}
+      </>}
+      {profile && <>
+        <button type="button" className="card settings-device-entry" onClick={() => menu.open("devices")}>
+          <span><strong>{t("设备管理", "Devices")}</strong><small>{list ? t(`${list.length} 台已绑定设备`, `${list.length} devices paired`) : t("查看已绑定设备", "View paired devices")}</small></span><Icon name="next" size={16}/>
+        </button>
+        {active && menu.panel === "devices" && <Panel sheet className="settings-devices" label={t("设备管理", "Devices")} close={menu.back}>
+          <h2>{t("设备管理", "Devices")}</h2>
+          {list?.slice().sort((a,b) => Number(b.id === self) - Number(a.id === self)).map(d => <div className="settings-device" key={d.id}>
+            <div><strong>{d.deviceName || "Passkey"}</strong><small>{label(d)}</small></div>
+            <button data-state="error" disabled={busy} onClick={() => {target.current=d;menu.open("revoke");}}>{t("撤销", "Revoke")}</button>
+          </div>)}
+          {!list?.length && <p>{t("暂无设备信息", "No device information")}</p>}
+          <button type="button" onClick={menu.back}>{t("关闭", "Close")}</button>
+        </Panel>}
+      </>}
+      {!profile && <>
+        {active && (
+          <details className="card">
+            <summary>{t("键盘布局诊断", "Keyboard layout")}</summary>
+            <small>{t("上次输入时：窗口高度 / 可见高度 / 顶部偏移 / 键盘报告高度 / 输入栏下沿 / 文本框下沿", "Last edit: window / viewport / offset / keyboard / bar bottom / input bottom")}</small>
+            <code>{keyboardLayout() ? `${keyboardLayout()} px` : t("暂无测量", "No measurements yet")}</code>
+          </details>
+        )}
+        <Install t={t} />
+        <section className="card">
+          {t("关于", "About")} · JMux {server.serverVersion}
+        </section>
+      </>}
+      {profile && <button
         className="settings-logout"
         data-state="error"
         disabled={busy}
         onClick={() => menu.open("logout")}
       >
         {t("退出登录", "Sign out")}
-      </button>
-      {(consent || logout || revoke) && (
+      </button>}
+      {active && (consent || logout || revoke) && (
         <Panel label={t("确认操作", "Confirm action")} close={menu.back}>
           <div className="fields">
             {consent ? (

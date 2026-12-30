@@ -56,7 +56,7 @@ export async function run(test, api = () => undefined) {
   let browser;
   try {
     browser = await chromium.launch({
-      executablePath: chromium.executablePath(),
+      executablePath: process.env.JMUX_TEST_CHROME || chromium.executablePath(),
     });
     const base = "http://127.0.0.1:" + server.address().port;
     await test({ browser, base, state });
@@ -65,4 +65,17 @@ export async function run(test, api = () => undefined) {
     server.closeAllConnections();
     server.close();
   }
+}
+
+
+export async function openArchive(page, provider = "Codex") {
+  await page.getByRole("navigation").getByRole("button", {name:"个人", exact:true}).click();
+  await page.getByRole("button", {name:"已归档", exact:true}).click();
+  await page.getByRole("group", {name:"归档提供方"})
+    .getByRole("button", {name:provider, exact:true}).click();
+}
+
+export async function leaveArchive(page) {
+  await page.locator(".account-page > header").getByRole("button", {name:"返回", exact:true}).click();
+  await page.getByRole("navigation").getByRole("button", {name:"Codex", exact:true}).click();
 }

@@ -14,6 +14,12 @@ await run(async ({browser,base})=>{
   for(const width of [320,390,768]){
     await p.setViewportSize({width,height:844});
     assert(await p.locator(".project-name").evaluateAll(rows=>rows.every(row=>row.scrollWidth<=row.clientWidth && row.scrollHeight<=row.clientHeight)));
+    assert(await p.locator(".project-heading").evaluateAll(rows=>rows.every((row, i)=>{
+      const title = row.querySelector(".project-name").getBoundingClientRect();
+      const source = row.querySelector(".project-host").getBoundingClientRect();
+      const heading = row.getBoundingClientRect();
+      return source.top >= title.bottom && (!i || heading.top - rows[i - 1].getBoundingClientRect().bottom >= 8);
+    })));
     assert(await p.locator(".project-location").evaluateAll(rows=>rows.every(row=>getComputedStyle(row).direction==="rtl")));
     assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     if(width===390 && process.env.JMUX_PROJECT_PREVIEW) await p.screenshot({path:process.env.JMUX_PROJECT_PREVIEW});

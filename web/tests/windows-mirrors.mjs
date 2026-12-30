@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {run} from "./server.mjs";
+import { run, openArchive } from "./server.mjs";
 
 const source = {
   source:"windows", id:"source", provider:"claude", title:"本地镜像", status:"running",
@@ -20,7 +20,7 @@ await run(async({browser,base,state})=>{
     }
   }));
   const button=name=>page.getByRole("button",{name,exact:true});
-  const mirror=page.locator(".terminal-session").filter({hasText:source.title});
+  const mirror=page.locator(".terminal-session:visible").filter({hasText:source.title});
   await page.goto(base+"/#/list");
   await page.getByText("没有匹配的终端").waitFor();
   present=true;
@@ -44,7 +44,7 @@ await run(async({browser,base,state})=>{
   await button("返回").click();
   await mirror.locator(".session-more").click();
   await button("归档").click();
-  await button("已归档").click();
+  await openArchive(page, "Claude");
   await mirror.waitFor();
   assert.deepEqual(changes,[{kind:"session",id:source.id,generation:source.generation,archived:true,delete:false}]);
   assert(!state.requests.some(path=>path.includes("providers/dedicated")));

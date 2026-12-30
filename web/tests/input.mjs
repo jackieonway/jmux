@@ -65,6 +65,17 @@ await run(
         .waitFor();
     };
     await go("one");
+    await p.setViewportSize({width:320,height:844});
+    const toolbar = p.locator(".composer-actions");
+    const controls = await toolbar.locator(".native-file-picker, .toolrow > button, #send").evaluateAll(elements =>
+      elements.map(el => el.getBoundingClientRect().toJSON()));
+    assert.equal(controls.length, 4);
+    assert(controls.every((rect, i) =>
+      rect.width >= 44 && rect.height >= 44 &&
+      (!i || (Math.abs(rect.top - controls[i - 1].top) <= 2 && rect.left - controls[i - 1].right >= 8))));
+    const expand = await button("展开输入框").boundingBox();
+    assert(expand.width >= 44 && expand.height >= 44 && expand.y + expand.height < controls[0].top);
+    await p.setViewportSize({width:390,height:844});
     await p.fill("#msg", "拼音");
     await p.dispatchEvent("#msg", "compositionstart");
     await p.press("#msg", "Enter");

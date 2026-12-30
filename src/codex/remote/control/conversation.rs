@@ -22,7 +22,13 @@ pub(crate) async fn resource(
             }
             body
         }
-        (Method::POST, "commands" | "files" | "file" | "messages" | "interrupt" | "archived") => {
+        (
+            Method::POST,
+            "commands" | "files" | "file" | "messages" | "interrupt" | "archived" | "changes",
+        ) => {
+            if resource == "changes" && raw.len() > 16 * 1024 {
+                return bad_request().into_response();
+            }
             match crate::routes::parse_json_body(&raw) {
                 Ok(b) => b,
                 Err(e) => return e.into_response(),
@@ -148,6 +154,18 @@ async fn run(
                     .await
                     .ok_or_else(denied)?;
                 crate::routes::phone::secure_image_response(mime, data, "private, no-store")
+            }
+            "changes" => {
+                let current = rt.current().await?;
+                let cwd = current["cwd"]
+                    .as_str()
+                    .filter(|cwd| body["expectedRoot"] == *cwd && target.contains(cwd))
+                    .ok_or_else(stale)?;
+                let data = super::super::git::inspect(target, cwd, &body).await?;
+                if rt.current().await?["cwd"] != cwd {
+                    return Err(stale());
+                }
+                Json(data).into_response()
             }
             "file" | "files" if target.account => {
                 let scope = rt.remote.as_ref().ok_or_else(stale)?;

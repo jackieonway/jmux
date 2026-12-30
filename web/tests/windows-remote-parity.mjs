@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { run } from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 // 仅使用隔离服务器与合成数据。关闭本机控制服务，保留本机下载与终端能力，验证远端边界。
 const api = "/api/jmux/codex-remote";
@@ -83,8 +83,8 @@ await run(async ({ browser, base, state }) => {
   await p.getByText("远程内容加载失败，正在自动重试。").waitFor();
   assert.equal(await button("更早会话 · " + workspace.host).count(), 0);
   await button("重试").click();
-  await p.locator(".remote-project").filter({hasText:"older-project"}).waitFor();
-  await button("已归档").click();
+  await p.locator(".remote-project:visible").filter({hasText:"older-project"}).waitFor();
+  await openArchive(p);
   // 即使首个批次没有可展示的记录，也能继续加载归档。
   await p.locator(".archive-summary").waitFor();
   await p.locator(".remote-project .project-toggle").click();
@@ -93,12 +93,12 @@ await run(async ({ browser, base, state }) => {
   assert.equal(await editor.count(), 0);
   assert.equal(posts.length, 0);
   await button("返回会话列表").click();
-  await button("未归档").click();
-  await p.locator(".remote-project").filter({hasText:"atlas-web"}).locator(".project-toggle").click();
-  const other = p.locator(".remote-project").filter({hasText:"older-project"});
+  await leaveArchive(p);
+  await p.locator(".remote-project:visible").filter({hasText:"atlas-web"}).locator(".project-toggle").click();
+  const other = p.locator(".remote-project:visible").filter({hasText:"older-project"});
   await other.locator(".project-toggle").click();
   await other.locator(".project-location").filter({hasText:"/work/older-project"}).waitFor();
-  assert.equal(await p.locator(".remote-project").count(), 2);
+  assert.equal(await p.locator(".remote-project:visible").count(), 2);
   assert.equal(await p.locator(".remote-project .task-card").count(), 2);
   await p.locator(".remote-project .task-card").filter({hasText:title}).click();
   await live();

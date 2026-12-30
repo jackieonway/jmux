@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {run} from "./server.mjs";
+import { run, openArchive, leaveArchive } from "./server.mjs";
 
 const root = "C:\\项目 甲";
 const api = "/api/jmux/codex-tasks";
@@ -10,7 +10,7 @@ await run(async({browser,base})=>{
   const page=await browser.newPage({locale:"zh-CN",viewport:{width:390,height:844}});
   page.setDefaultTimeout(5500);
   const button=name=>page.getByRole("button",{name,exact:true});
-  const row=id=>page.locator(".task-swipe").filter({has:page.locator('[data-id="'+id+'"]')});
+  const row=id=>page.locator(".task-swipe:visible").filter({has:page.locator('[data-id="'+id+'"]')});
   await page.routeWebSocket("**/ws",ws=>{
     ws.onMessage(raw=>{
       const f=JSON.parse(raw);
@@ -53,7 +53,7 @@ await run(async({browser,base})=>{
     await row("beta").locator(".session-more").click();
     await button("归档").click();
     await row("beta").waitFor({state:"detached"});
-    await button("已归档").click();
+    await openArchive(page);
     await row("beta").locator(".session-more").click();
     if(action==="restore"){
       await button("恢复").click();
@@ -65,12 +65,12 @@ await run(async({browser,base})=>{
       await button("确认删除").click();
     }
     await row("beta").waitFor({state:"detached"});
-    await button("未归档").click();
+    await leaveArchive(page);
   }
   assert.deepEqual(actions,["archive","restore","archive","delete"]);
   await row("alpha").waitFor();
   assert.equal(await row("beta").count(),0);
-  await button("已归档").click();
+  await openArchive(page);
   for(const message of [/工作区位于 Codex 配置目录内/, /删除结果未确认/]){
     await row("blocked").locator(".session-more").click();
     await button("删除").click();

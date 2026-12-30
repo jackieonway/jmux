@@ -117,6 +117,51 @@ await run(async ({ browser, base }) => {
   await visual.evaluate(() => Object.defineProperty(visualViewport, "height", { configurable: true, value: 491 }));
   await visual.waitForFunction(() => Math.abs(document.querySelector(".composer").getBoundingClientRect().bottom - 491) < 2);
   await visual.close();
+  // iOS 可能在可见视口偏移仍为零时滚动文档，用用户的视口数据覆盖这个场景。
+  for (const standalone of [false, true]) {
+    const ios = await browser.newPage({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 797 } });
+    await ios.addInitScript(installed => {
+      Object.defineProperties(navigator, {
+        platform: { value: "iPhone" },
+        standalone: { value: installed },
+        virtualKeyboard: { value: undefined },
+      });
+    }, standalone);
+    await ios.routeWebSocket("**/ws", mockSocket);
+    await ios.goto(base + "/#/codex-task/one");
+    await ios.locator("[data-phase=live]").waitFor();
+    const input = ios.locator("#msg");
+    await input.fill("保留 iOS 输入草稿");
+    await ios.evaluate(() => {
+      document.body.style.minHeight = "1200px";
+      window.scrollTo(0, 230);
+      Object.defineProperties(visualViewport, {
+        height: { configurable: true, value: 400 },
+        offsetTop: { configurable: true, value: 0 },
+      });
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await ios.waitForFunction(() => {
+      const footer = document.querySelector(".conversation footer").getBoundingClientRect();
+      const frame = document.querySelector(".frame").getBoundingClientRect();
+      return scrollY === 230 && Math.abs(frame.top) < 2 && Math.abs(footer.bottom - 400) < 2;
+    });
+    await ios.evaluate(() => window.scrollTo(0, 180));
+    await ios.waitForFunction(() => {
+      const composer = document.querySelector(".composer").getBoundingClientRect();
+      return scrollY === 180 && Math.abs(composer.bottom - 400) < 2;
+    });
+    await ios.evaluate(() => {
+      document.body.style.removeProperty("min-height");
+      window.scrollTo(0, 0);
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await ios.waitForFunction(() => Math.abs(document.querySelector(".frame").getBoundingClientRect().bottom - 797) < 2);
+    assert.equal(await input.inputValue(), "保留 iOS 输入草稿");
+    assert(await input.evaluate(el => el === document.activeElement));
+    await ios.close();
+  }
   // 按手机截图的可用高度比例覆盖底部，但故意不修改任何浏览器尺寸或触发 resize。
   const stuck = await browser.newPage({ locale: "zh-CN", hasTouch: true, isMobile: true, viewport: { width: 370, height: 760 } });
   stuck.setDefaultTimeout(4000);

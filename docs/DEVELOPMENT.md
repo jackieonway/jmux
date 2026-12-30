@@ -148,9 +148,13 @@ python.exe -X utf8 tests/windows_resources.py target/release/jmux.exe
 
 用进程句柄、PID 和创建时间核对身份。取 PROCESS_MEMORY_COUNTERS_EX2 的 PrivateWorkingSetSize，P95 取升序第 285 项。CPU 为用户态和内核态时间增量除以实际秒数和逻辑处理器数。字节数为文件逻辑长度。用系统进程快照找出归属该实例的 WebView2 子树，用 PID 和创建时间核对每个子进程。主进程、WebView2 和同秒私有工作集合计分别计算。CPU 采样不含两次快照间已退出子进程的尾部消耗。控制台宿主及测试驱动不计入合计。最初静默托盘和已使用窗口后的冷却状态分别列出。专用终端和真实手机配对另测。脚本仅输出统计，按台账另行检查趋势并记录偏差。缺失计数器、错过采样和场景切换失败都须重测，可用 `--round 1` 等补测完整的一轮。
 
+### 本地验证个人页面和归档
+
+构建 Web 后运行 `node web/tests/capabilities.mjs`、`node web/tests/codex-archive.mjs`、`node web/tests/windows-claude.mjs` 和 `node web/tests/windows-remote-archive.mjs`。测试通过临时回环 HTTP 服务使用模拟账户和会话，覆盖个人入口、独立设置、归档操作及本机能力恢复。在原生 Windows 运行 `python -X utf8 tests/windows_desktop.py --service-recovery`，用临时 `CODEX_HOME` 验证本机 App Server 退出后的运行中恢复。验证候选 exe 时使用临时回环端口和独立 JMux 数据目录，待隔离测试通过后再覆盖安装。
+
 ### Windows 当前用户候选包
 
-先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate T -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-T-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，D 至 T 使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
+先构建两套 Web 资源及 Windows x64 程序，使用包含简体中文语言包的 Inno Setup 7.1.1 或更新版本。从仓库根目录运行 `.\windows\package.ps1 -Candidate T -Compiler "安装目录\ISCC.exe" -ExpectedSha256 <程序摘要>`。脚本先执行 binary.py，通过后再编译，输出 `target\windows-x64\JMux-<版本>-T-x64.exe` 和两份 SHA-256。记录源代码标识、Web 修订、文件摘要和测试系统。候选 A 保留旧控制台入口，B 和 C 直接进入托盘，从 D 起使用无可见控制台的系统宿主。向导使用 `web/public/icon-192.png`，多尺寸安装图标 `windows/jmux.ico` 和完成页插图 `windows/wizard.png` 均来自项目的 JMux 标志。
 
 O 版起使用原生 x64 安装向导，避免 32 位进程访问系统目录时重定向到缺少 conhost.exe 的目录。安装器以当前用户身份写入 `jmux.exe`、`firewall.ps1` 和开始菜单快捷方式。运行中的实例持有互斥量，安装器禁止自动关闭进程或重新启动服务。安装包不包含账号配置、数据库、私钥或配对信息。旧版隔离安装记录见[候选报告](validation/windows-x64.md)。
 
@@ -234,6 +238,7 @@ node web/tests/keyboard.mjs
 node web/tests/terminal-entry.mjs
 # 三端模拟，独立 Codex 卡片与操作菜单自动连接、返回释放、独占冲突和撤销
 node web/tests/standalone-entry.mjs
+node web/tests/task-workspace.mjs
 node web/tests/notifications.mjs
 node web/tests/prompts.mjs
 node web/tests/presentation.mjs
@@ -247,6 +252,8 @@ JMUX_LIMIT_TEST=1 node web/tests/gate.cjs --pty-restart
 ```
 
 `--systemd` 用例会创建并清理临时用户单元。两项重启测试均核对原进程、离线输出回放和结束后的资源回收。名额测试验证前 16 个终端均可创建，第 17 个请求返回明确提示。
+
+工作区用例在模拟的 HTTPS 来源验证安装引导、Git 差异、只读文件预览和返回原草稿。Linux 上运行 `cargo test --locked --bin jmux reads_only_the_current_directory_and_requested_file` 验证实际 Git 读操作。部署时在已授权的 SSH 和 WSL 测试工作区分别核对主机、分支、同名项目、私有路径和断线恢复，并在 iOS 与 Android 实机验证主屏幕安装、Passkey 及输入键盘。
 
 ### 4.3 真实 CLI 与本地模型桩
 

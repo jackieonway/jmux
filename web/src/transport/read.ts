@@ -15,6 +15,7 @@ export type Server = {
     codexControl?: boolean;
     remoteCodex?: boolean;
     fileRead?: boolean;
+    gitChanges?: boolean;
     download?: boolean;
     quota?: boolean;
     notifications?: boolean;

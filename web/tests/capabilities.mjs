@@ -18,14 +18,18 @@ for (const [name, platform, capabilities, advanced, codex, tasksOnly] of scenari
     page.setDefaultTimeout(5000);
     await page.goto(base+"/#/list");
     await page.locator("nav").waitFor();
-    assert.deepEqual(await page.locator("nav button").allTextContents(),["终端","Codex","状态","设置"]);
+    assert.deepEqual(await page.locator("nav button").allTextContents(),["终端","Codex","状态","个人"]);
     assert.equal(await page.locator(".list .primary").isEnabled(),capabilities.terminalWrite);
     await page.locator("nav button").nth(1).click();
     await page.locator(".codex h1").waitFor();
     assert.equal(await page.locator(".codex .logo[aria-label]").count(),advanced?1:0);
     await page.locator("nav button").nth(3).click();
-    await page.locator(".settings-device-entry").waitFor();
+    await page.getByText("测试账户", {exact:true}).waitFor();
+    assert.equal(await page.locator(".settings-capture").count(), 0);
+    await page.getByRole("button", {name:"设置", exact:true}).click();
     assert.equal(await page.locator(".settings-capture").count(),advanced?1:0);
+    if (advanced && capabilities.preferences)
+      await page.locator(".settings-toggle input:enabled").waitFor();
     if (advanced) assert.equal(await page.locator(".settings-toggle input").isEnabled(),!!capabilities.preferences);
     await page.goto(base+"/#/new");
     const directory = capabilities.terminalWrite ? page.waitForRequest("**/api/providers/fs/dir-suggestions?*") : Promise.resolve();
@@ -48,7 +52,7 @@ for (const [name, platform, capabilities, advanced, codex, tasksOnly] of scenari
   }, (path,req,res,state)=>{
     if(path==="/api/jmux/capabilities")return {platform,capabilities,protocolVersion:2,bootId:"test",assetRevision:state.revision,
       providers:{codex:{available:codex,kinds:codex?["terminal","codex"]:tasksOnly?["codex"]:[]},claude:{available:true,kinds:["terminal"]}}};
-    if(path==="/api/auth/user")return {credentialId:"test"};
+    if(path==="/api/auth/user")return {credentialId:"test",user:{username:"测试账户"}};
     if(path==="/api/auth/devices")return {devices:[{id:"test"}]};
     if(path==="/api/settings/notification-preferences")return {preferences:{events:{stop:false}}};
     if(path==="/api/jmux/status/claude-quota")return {claude:{capture:"off"}};

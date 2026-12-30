@@ -232,7 +232,7 @@ async fn serve(_args: &[String]) -> Result<(), String> {
         }
     }
     #[cfg(windows)]
-    let desktop = codex::desktop::on_start(&state.codex, _args).await;
+    let mut desktop = None;
     let background = tokio::spawn(background_tasks(state.clone()));
     #[cfg(any(windows, target_os = "linux"))]
     tokio::spawn(push::watch_claude(state.clone()));
@@ -245,6 +245,16 @@ async fn serve(_args: &[String]) -> Result<(), String> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown);
+    #[cfg(windows)]
+    let result = tokio::select! {
+        result = server => result,
+        () = async {
+            desktop = codex::desktop::on_start(&state.codex, _args).await;
+            state.broadcast_event(serde_json::json!({"type":"capabilities_changed"}));
+            codex::desktop::watch_local(&state, &mut desktop).await;
+        } => unreachable!(),
+    };
+    #[cfg(not(windows))]
     let result = server.await;
     background.abort();
     #[cfg(windows)]
@@ -391,6 +401,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/codex-tasks/{id}/file",
             post(routes::codex_tasks::task_file),
+        )
+        .route(
+            "/codex-tasks/{id}/changes",
+            post(routes::codex_tasks::task_changes)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/codex-tasks/{id}/messages",
@@ -981,6 +996,7 @@ mod tests {
             ("GET", "/api/jmux/status", 200),
             ("GET", "/api/providers/dedicated", 200),
             ("GET", "/api/jmux/codex-tasks", 403),
+            ("POST", "/api/jmux/codex-tasks/test/changes", 403),
             ("GET", "/api/jmux/downloads/test/file", 403),
             ("GET", "/api/jmux/sessions", 403),
             ("GET", "/api/jmux/status/claude-quota", 200),

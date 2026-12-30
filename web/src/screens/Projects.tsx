@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ProjectLaunch, ProjectRoot, RemoteRoot } from "./NewDirectory";
 import { ProjectName, RemoteDetail, updateRemoteArchive, useRemoteProjects, type RemoteSelection, type Workspace } from "./RemoteProjects";
-import { ArchiveScope, SessionActions } from "../design/sessionControls";
+import { SessionActions } from "../design/sessionControls";
 import { Icon, Badge, Panel } from "../design/kit";
 import { useFilter, label, status } from "../features/filter";
 import { mergeTasks, useSource } from "../features/tasks";
@@ -51,6 +51,11 @@ type ProjectProps = {
   catalog: boolean;
   isActive: boolean;
   server: Server;
+  archiveMode?: boolean;
+  archiveRevision?: number;
+  onArchiveChange?: () => void;
+  refreshCapabilities: () => void;
+  install?: ReactNode;
 };
 
 export function Projects(props: ProjectProps) {
@@ -66,16 +71,18 @@ function selectionKey(row: ProjectTask) {
     : JSON.stringify([row.id]);
 }
 
-function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, server }: ProjectProps) {
+function ProjectList({
+  go, openTerminals, openProject, t, catalog, isActive, server,
+  archiveMode = false, archiveRevision, onArchiveChange, refreshCapabilities, install,
+}: ProjectProps) {
   const [detail, openDetail] = useState<RemoteSelection>();
-  const [archiveMode, setArchiveMode] = useState(false);
   const remoteEnabled = server.capabilities.remoteCodex === true && isActive;
   const remote = useRemoteProjects(remoteEnabled, !detail, archiveMode);
   const compact = !catalog && (remote.loading || remote.projects.length > 0);
   const online = !!server.capabilities.codexControl;
   const canArchive = online && server.capabilities.taskWrite && server.capabilities.taskArchive;
-  const active = useSource(online ? "/api/jmux/codex-tasks" : null, isActive && !archiveMode && !detail),
-    saved = useSource(online ? "/api/jmux/codex-tasks/catalog" : null),
+  const active = useSource(online && !archiveMode ? "/api/jmux/codex-tasks" : null, isActive && !detail),
+    saved = useSource(online && !archiveMode ? "/api/jmux/codex-tasks/catalog" : null),
     library = useSource(online && archiveMode ? "/api/jmux/codex-tasks/catalog?archived=true" : null);
   const [opened, setOpened] = useState(new Map<string, boolean>());
   const [revealed, reveal] = useState("");
@@ -160,13 +167,16 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
         }
         throw Error();
       }
-      setArchived(previous => { const next = new Set(previous); if (action === "restore") next.delete(id); return next; });
-      await Promise.all([library.load(), active.load(), saved.load()]);
+      onArchiveChange?.();
+      await library.load();
     } catch {
       setArchiveError(action === "delete"
         ? t("删除结果未确认，请核对本机会话和归档列表。", "Deletion not confirmed. Check local sessions and the archive.")
         : t("操作失败，请刷新归档列表后重试。", "Could not update archive. Refresh and retry."));
-      if (action === "delete") await Promise.all([library.load(), active.load(), saved.load()]);
+      if (action === "delete") {
+        onArchiveChange?.();
+        await library.load();
+      }
     }
     finally { setArchiving(""); }
   }
@@ -182,6 +192,13 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
     if (!isActive) reveal("");
     if (!remoteEnabled) openDetail(undefined);
   }, [isActive, remoteEnabled]);
+  const previousArchiveRevision = useRef(archiveRevision);
+  useEffect(() => {
+    if (previousArchiveRevision.current === archiveRevision) return;
+    previousArchiveRevision.current = archiveRevision;
+    setArchived(new Set());
+    void saved.load();
+  }, [archiveRevision]);
   const selected = revealed ? visible.find(row => selectionKey(row) === revealed) : undefined;
   const staleSelection = !!revealed && (!selected || (!!selected.remote && !canManage(selected)));
   useEffect(() => {
@@ -253,15 +270,15 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
   }
   return (
     <>
-      <header className="top">
-        <button type="button" className="logo" aria-label={t("打开终端", "Open terminal")} onClick={openTerminals}>
+      <header className={archiveMode ? "top archive-projects-header" : "top"}>
+        {!archiveMode && <button type="button" className="logo" aria-label={t("打开终端", "Open terminal")} onClick={openTerminals}>
           <Icon name="terminal" />
-        </button>
+        </button>}
         <div className="min-w-0 flex-1">
           <h1>
             Codex{" "}
             <span className="badge">
-              {!online ? t("服务离线", "Offline") : busy
+              {!online ? t("本机服务离线", "Local service offline") : busy
                 ? t("同步中", "Syncing")
                 : failed
                   ? t("部分不可用", "Partial")
@@ -274,15 +291,16 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
               : archiveMode ? t("按项目 · 已归档", "By project · Archived") : t("按项目 · 未归档", "By project · Unarchived")}
           </div>
         </div>
-        {((server.capabilities.terminalWrite && canStartTask(server)) || remote.projects.some(p=>p.writable && p.available)) &&
+        {!archiveMode && ((server.capabilities.terminalWrite && canStartTask(server)) || remote.projects.some(p=>p.writable && p.available)) &&
           <button type="button" aria-label={t("新建 Codex 任务", "New Codex task")} onClick={() => go("new")}>
             <Icon name="plus" />
           </button>}
+        {install}
         <button
           onClick={() => {
             setArchiveError("");
             if (remoteEnabled) remote.refresh();
-            if (!online) { if (!remoteEnabled) window.location.reload(); return; }
+            if (!online) { refreshCapabilities(); return; }
             if (archiveMode) void library.load();
             else { void active.load(); void saved.load(); }
           }}
@@ -292,13 +310,11 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
         </button>
       </header>
       {unavailable && <div className="notice" role="status">
-        <p>{t("Codex 控制服务不可用，恢复后请刷新。", "Codex control is unavailable. Refresh when the service is back.")}</p>
-        {server.capabilities.terminalWrite && <button type="button" onClick={openTerminals}>
+        <p>{t("本机 Codex 控制服务暂不可用，正在自动检测连接。", "Local Codex control is unavailable. Checking the connection automatically.")}</p>
+        {!archiveMode && server.capabilities.terminalWrite && <button type="button" onClick={openTerminals}>
           {t("查看独立终端", "View standalone terminals")}
         </button>}
       </div>}
-      <ArchiveScope t={t} archived={archiveMode} disabled={(!online && !remote.supportsArchive) || !!archiving}
-        select={value => { setOpened(new Map()); setArchiveMode(value); reveal(""); setArchiveError(""); }} />
       {controls}
       {archiving && <p role="status" className="session-progress">{t("正在更新归档…", "Updating archive…")}</p>}
       {archiveError && <div className="notice" role="alert">
@@ -374,7 +390,8 @@ function ProjectList({ go, openTerminals, openProject, t, catalog, isActive, ser
             <button type="button" className="project-toggle"
               title={paths.size ? [...paths].join("\n") : rows[0]?.projectPath || name}
               aria-expanded={expanded} onClick={toggle}>
-              <ProjectName name={name} host={workspace?.host} kind={workspace?.kind} t={t} />
+              <ProjectName name={name} host={workspace?.host} kind={workspace?.kind}
+                localPath={localRoot || local?.projectPath || t("本地", "Local")} t={t} />
               <span className="project-summary">
                 {!archiveMode && signal && <span className="project-activity" data-state={signal} role="img" aria-label={label(t)[signal]} />}
                 {count}

@@ -166,8 +166,16 @@ fn target(v: &Value) -> Option<Host> {
     if v["source"] != "codex-managed" {
         return None;
     }
-    let hostname = name(v, "hostname")?;
-    let (user, host) = hostname.split_once('@')?;
+    let (user, host) = name(v, "hostname")?.split_once('@')?;
+    ssh_target(
+        user,
+        host,
+        u16::try_from(v["sshPort"].as_u64()?).ok()?,
+        name(v, "identity")?,
+    )
+}
+
+fn ssh_target(user: &str, host: &str, port: u16, key: &str) -> Option<Host> {
     if [user, host].iter().any(|s| {
         s.is_empty()
             || s.starts_with('-')
@@ -177,27 +185,102 @@ fn target(v: &Value) -> Option<Host> {
     }) {
         return None;
     }
-    let port = u16::try_from(v["sshPort"].as_u64()?)
-        .ok()
-        .filter(|n| *n != 0)?;
-    let key = name(v, "identity")?;
     // 排除 UNC、设备名、替换标记和相对组件，密钥由系统 SSH 读取。
     let bytes = key.as_bytes();
-    if bytes.len() < 4
+    if port == 0
+        || bytes.len() < 4
         || !bytes[0].is_ascii_alphabetic()
         || &bytes[1..3] != b":\\"
         || key[3..].contains([':', '/', '%', '$', '"', '*', '?', '<', '>', '|'])
         || key[3..]
             .split('\\')
-            .any(|p| p.is_empty() || p.ends_with(['.', ' ']))
+            .any(|p| p.is_empty() || p.ends_with(['.', ' ']) || p.chars().any(char::is_control))
     {
         return None;
     }
     Some(Host::Ssh {
-        hostname: hostname.into(),
+        hostname: format!("{user}@{host}"),
         port,
         identity: key.into(),
     })
+}
+
+fn discovered_loopback(host: &Value, id: &str) -> Option<Host> {
+    let alias = id.strip_prefix("remote-ssh-discovered:")?;
+    if host["source"] != "discovered"
+        || host["alias"] != alias
+        || !alias.starts_with("wsl-")
+        || !wsl::valid_distribution(alias)
+    {
+        return None;
+    }
+    let home = crate::config::home_dir();
+    let path = home.join(".ssh").join("config");
+    let file = read_file(&path, Some(".ssh"))?;
+    if !quota_file(&file, &path) {
+        return None;
+    }
+    const MAX_CONFIG: u64 = 64 * 1024;
+    let mut config = String::new();
+    file.take(MAX_CONFIG + 1).read_to_string(&mut config).ok()?;
+    if config.len() as u64 > MAX_CONFIG {
+        return None;
+    }
+    let (user, address, port, identity) = wsl::loopback_ssh_settings(&config, alias)?;
+    let key = if let Some(relative) = identity.strip_prefix("~/") {
+        home.join(relative)
+    } else {
+        PathBuf::from(identity)
+    };
+    ssh_target(user, address, port, &key.to_str()?.replace('/', "\\"))
+}
+
+fn loopback_projects(
+    hosts: &[Value],
+    projects: &[Value],
+    native_projects: &[Workspace],
+) -> Vec<Workspace> {
+    let targets: std::collections::HashMap<_, _> = hosts
+        .iter()
+        .filter_map(|entry| {
+            let id = name(entry, "hostId")?;
+            if hosts.iter().filter(|host| host["hostId"] == id).count() != 1
+                || native_projects
+                    .iter()
+                    .any(|p| p.desktop_host.as_deref() == Some(id))
+            {
+                return None;
+            }
+            Some((id, discovered_loopback(entry, id)?))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    projects
+        .iter()
+        .filter_map(|project| {
+            let id = name(project, "hostId")?;
+            let host = targets.get(id)?;
+            let alias = id.strip_prefix("remote-ssh-discovered:")?;
+            let path = wsl::linux_root(project["remotePath"].as_str()?)?;
+            if !seen.insert((id, path)) {
+                return None;
+            }
+            let label =
+                name(project, "label").unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+            let mut workspace = wsl::workspace(
+                path,
+                label,
+                wsl::Origin::Native(alias.to_owned()),
+                vec![path.to_owned()],
+            );
+            let identity = host.fingerprint();
+            workspace.id = digest(json!([workspace.id, identity]));
+            workspace.host_key = digest(json!([workspace.host_key, identity]));
+            workspace.desktop_host = Some(id.into());
+            workspace.host = Some(host.clone());
+            Some(workspace)
+        })
+        .collect()
 }
 
 // 只使用桌面提供的简短显示名。地址、重复名称和未知连接沿用原来的主机代号。
@@ -331,30 +414,28 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
         let projects = projects.map_or(&[][..], |p| &p[..p.len().min(1024)]);
         let mut registered = wsl_hosts(projects);
         registered.retain(|host, _| !wsl::native_connection_disabled(data, host));
-        let mut result = accounts_with_wsl(hosts, projects, registered);
         let registry = wsl_hosts(projects);
-        result.extend(
-            wsl::projects(hosts, projects, &data["local-projects"], data)
-                .into_iter()
-                .filter_map(|mut project| {
-                    if let Some(wsl::Origin::Native(distribution)) = &project.wsl {
-                        if project
-                            .desktop_host
-                            .as_deref()
-                            .is_some_and(|id| id.starts_with("remote-wsl:"))
-                        {
-                            // Registered native connections use the desktop account view.
-                            return None;
-                        }
-                        let host = registry.get(&format!("remote-wsl:{distribution}"))?.clone();
-                        let identity = host.fingerprint();
-                        project.id = digest(json!([project.id, identity]));
-                        project.host_key = digest(json!([project.host_key, identity]));
-                        project.host = Some(host);
-                    }
-                    Some(project)
-                }),
-        );
+        let native_projects = wsl::projects(hosts, projects, &data["local-projects"], data);
+        let mut result = accounts_with_wsl(hosts, projects, registered);
+        result.extend(loopback_projects(hosts, projects, &native_projects));
+        result.extend(native_projects.into_iter().filter_map(|mut project| {
+            if let Some(wsl::Origin::Native(distribution)) = &project.wsl {
+                if project
+                    .desktop_host
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("remote-wsl:"))
+                {
+                    // Registered native connections use the desktop account view.
+                    return None;
+                }
+                let host = registry.get(&format!("remote-wsl:{distribution}"))?.clone();
+                let identity = host.fingerprint();
+                project.id = digest(json!([project.id, identity]));
+                project.host_key = digest(json!([project.host_key, identity]));
+                project.host = Some(host);
+            }
+            Some(project)
+        }));
         return Some(result);
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;

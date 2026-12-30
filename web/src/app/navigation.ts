@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ProjectLaunch } from "../screens/NewDirectory";
 export type ProjectTarget = { cwd: string; workspaceId?: string };
-export const tabs = ["list", "codex", "status", "settings"] as const;
+export const tabs = ["list", "codex", "status", "profile"] as const;
 export type Tab = (typeof tabs)[number];
 export const isTab = (name: string): name is Tab =>
   tabs.some((t) => t === name);
@@ -20,6 +20,7 @@ function read() {
   }
   if (name === "new") return {name, id, panel, shortcut: history.state?.project as ProjectTarget | undefined};
   if (isTab(name)) return { name, id, panel };
+  if (name === "settings" || name === "archive") return { name, id, panel };
   if (["terminal", "session", "dedicated", "codex-task"].includes(name) && id) {
     try {
       const value = decodeURIComponent(id);
@@ -64,6 +65,7 @@ export function useNavigation() {
   }
   function back() {
     if (route.panel || history.state?.from) history.back();
+    else if (route.name === "settings" || route.name === "archive") go("profile", true);
     else go(route.name === "codex-task" || route.name === "codex-remote" ? "codex" : "list", true);
   }
   return { route, go, back, panel, openProject };

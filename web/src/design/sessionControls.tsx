@@ -1,6 +1,19 @@
 import { useState } from "react";
+import { Maximize2, Minimize2 } from "lucide-react";
 import { Icon, Panel } from "./kit";
 import type { Translate } from "../app/shell";
+
+export function ComposerExpand({ t, expanded, toggle }: {
+  t: Translate; expanded: boolean; toggle: () => void;
+}) {
+  return <button type="button" className="composer-expand"
+    aria-label={expanded ? t("收起输入框", "Collapse input") : t("展开输入框", "Expand input")}
+    aria-pressed={expanded}
+    onPointerDown={event => { if (event.pointerType === "touch") event.preventDefault(); }}
+    onClick={toggle}>
+    {expanded ? <Minimize2 size={17} aria-hidden /> : <Maximize2 size={17} aria-hidden />}
+  </button>;
+}
 
 export function Segments({ label, options, selected, select, disabled }: {
   label: string; options: readonly string[]; selected: number;
@@ -10,14 +23,6 @@ export function Segments({ label, options, selected, select, disabled }: {
     {options.map((option, index) => <button key={index} type="button" aria-pressed={selected === index}
       disabled={disabled} onClick={() => select(index)}>{option}</button>)}
   </div>;
-}
-
-export function ArchiveScope({ t, archived, select, disabled }: {
-  t: Translate; archived: boolean; select: (archived: boolean) => void; disabled?: boolean;
-}) {
-  return <div className="archive-scope"><Segments label={t("归档范围", "Archive scope")}
-    options={[t("未归档", "Unarchived"), t("已归档", "Archived")]}
-    selected={Number(archived)} select={index => select(index === 1)} disabled={disabled} /></div>;
 }
 
 type Action = { label: string; icon: "archive" | "restore" | "trash" | "terminal"; run: () => void; confirm?: string };
