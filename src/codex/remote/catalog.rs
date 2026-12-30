@@ -8,6 +8,8 @@ use std::{
 };
 
 const ENV: &str = "JMUX_CODEX_REMOTE_WORKSPACES";
+const AUTO_CONNECT: &str =
+    "electron-account-remote-preference:remote-connection-auto-connect-by-host-id:signed-out";
 const LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -74,7 +76,8 @@ impl Workspace {
     pub fn contains(&self, path: &str) -> bool {
         if self.account {
             folders::valid_path(path)
-                && (self.cwd.is_empty() || self.windows() != path.starts_with('/'))
+                && ((self.cwd.is_empty() && !matches!(self.host, Some(Host::Wsl { .. })))
+                    || self.windows() != path.starts_with('/'))
         } else {
             folders::within(&self.cwd, path)
         }
@@ -99,7 +102,7 @@ impl Workspace {
     }
     pub fn public(&self) -> Value {
         let writable = self.writable();
-        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty(){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
+        json!({"id":self.id,"host":self.alias,"hostKey":self.host_key,"account":self.account,"platform":if self.cwd.is_empty() && !matches!(self.host, Some(Host::Wsl { .. })){"unknown"}else if self.windows(){"windows"}else{"linux"},"path":(writable && !self.cwd.is_empty()).then_some(&self.cwd),"label":self.label,"available":self.host.is_some(),"conversation":true,"archiveRead":true,"archiveWrite":self.account && writable,"writable":writable})
     }
 }
 
@@ -173,13 +176,14 @@ fn host_label(hosts: &[Value], id: &str) -> String {
 }
 
 // 主机不依赖已固定的项目。保存过的路径只用于选择代理启动命令和初始目录。
-fn accounts(hosts: &[Value], projects: &[Value]) -> Vec<Workspace> {
-    accounts_with_wsl(hosts, projects, wsl_hosts(projects))
+fn accounts(hosts: &[Value], projects: &[Value], auto: &Value) -> Vec<Workspace> {
+    accounts_with_wsl(hosts, projects, auto, wsl_hosts(projects, auto))
 }
 
 fn accounts_with_wsl(
     hosts: &[Value],
     projects: &[Value],
+    auto: &Value,
     mut wsl: std::collections::HashMap<String, Host>,
 ) -> Vec<Workspace> {
     let ssh = hosts.iter().filter_map(|entry| {
@@ -190,13 +194,24 @@ fn accounts_with_wsl(
         }
         Some((id, target(entry)?))
     });
-    let distributions = projects.iter().filter_map(|p| {
+    let saved = projects.iter().filter_map(|p| {
         let id = name(p, "hostId")?;
         p["remotePath"]
             .as_str()
             .filter(|path| path.starts_with('/') && folders::valid_path(path))?;
-        Some((id, wsl.remove(id)?))
+        auto.get(id).is_none().then_some(id)
     });
+    // 桌面端可保留自动连接而不再保存项目。显式关闭覆盖旧项目，不能从历史记录推断授权。
+    let enabled = auto
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, value)| {
+            (id.starts_with("remote-wsl:") && value == true).then_some(id.as_str())
+        });
+    let distributions = saved
+        .chain(enabled)
+        .filter_map(|id| Some((id, wsl.remove(id)?)));
     ssh.chain(distributions)
         .map(|(id, host)| {
             let host_key = digest(json!(["host", id, host.fingerprint()]));
@@ -226,12 +241,13 @@ fn accounts_with_wsl(
 }
 
 // 只接入桌面已保存且仍属于当前 Windows 用户的发行版。重装同名发行版会改变 GUID。
-fn wsl_hosts(projects: &[Value]) -> std::collections::HashMap<String, Host> {
+fn wsl_hosts(projects: &[Value], auto: &Value) -> std::collections::HashMap<String, Host> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let mut result = std::collections::HashMap::new();
-    if !projects
-        .iter()
-        .any(|p| name(p, "hostId").is_some_and(|s| s.starts_with("remote-wsl:")))
+    if !auto.is_object()
+        && !projects
+            .iter()
+            .any(|p| name(p, "hostId").is_some_and(|s| s.starts_with("remote-wsl:")))
     {
         return result;
     }
@@ -274,11 +290,12 @@ fn projects(data: &Value) -> Option<Vec<Workspace>> {
         return Some(accounts(
             hosts,
             projects.map_or(&[], |p| &p[..p.len().min(1024)]),
+            &data[AUTO_CONNECT],
         ));
     }
     let projects = projects.filter(|p| p.len() <= 1024)?;
     let mut seen = HashSet::new();
-    let wsl = wsl_hosts(projects);
+    let wsl = wsl_hosts(projects, &Value::Null);
     Some(
         projects
             .iter()
@@ -356,10 +373,15 @@ fn sqlite_settings(home: &Path, path: &Path, labels: bool) -> Option<Value> {
         AND length(value)<=?1"
     } else {
         "SELECT key,value FROM settings WHERE scope='global' AND key IN
-        ('remote-projects','codex-managed-remote-connections') AND length(value)<=?1"
+        ('remote-projects','codex-managed-remote-connections',?2) AND length(value)<=?1"
     };
     let mut stmt = db.prepare(sql).ok()?;
-    let mut rows = stmt.query([LIMIT]).ok()?;
+    let mut rows = if labels {
+        stmt.query([LIMIT])
+    } else {
+        stmt.query(rusqlite::params![LIMIT, AUTO_CONNECT])
+    }
+    .ok()?;
     let mut data = json!({});
     while let Some(row) = rows.next().ok()? {
         let key: String = row.get(0).ok()?;
@@ -533,6 +555,17 @@ mod tests {
         assert_eq!(load(&dir).unwrap()[0].cwd, "/current");
         db.execute("UPDATE settings SET value='[]'", []).unwrap();
         assert!(load(&dir).unwrap().is_empty());
+        db.execute(
+            "INSERT INTO settings VALUES ('global',?1,?2)",
+            [AUTO_CONNECT, r#"{"remote-wsl:Ubuntu":true}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            settings(&dir, false).unwrap()[AUTO_CONNECT]["remote-wsl:Ubuntu"],
+            true
+        );
+        assert!(settings(&dir, true).unwrap().get(AUTO_CONNECT).is_none());
+        assert!(load(&dir).unwrap().is_empty());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -545,6 +578,7 @@ mod tests {
         let rows = accounts(
             &[h.clone(), other],
             &[json!({"hostId":"h","remotePath":"/one"})],
+            &Value::Null,
         );
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].id, rows[1].id);
@@ -557,11 +591,52 @@ mod tests {
         assert!(rows[0].contains("/other/repo"));
         assert!(!rows[0].contains(r"D:\other"));
         assert!(!rows[0].contains("/home/alice/.ssh"));
-        assert_eq!(rows[0].id, accounts(std::slice::from_ref(&h), &[])[0].id);
-        assert!(accounts(&[h.clone(), h.clone()], &[]).is_empty());
+        assert_eq!(
+            rows[0].id,
+            accounts(std::slice::from_ref(&h), &[], &Value::Null)[0].id
+        );
+        assert!(accounts(&[h.clone(), h.clone()], &[], &Value::Null).is_empty());
         let mut unmanaged = h;
         unmanaged["source"] = json!("manual");
-        assert!(accounts(&[unmanaged], &[]).is_empty());
+        assert!(accounts(&[unmanaged], &[], &Value::Null).is_empty());
+    }
+
+    #[test]
+    fn wsl_auto_connect_without_saved_projects() {
+        let discover = |projects: &[Value], auto: Value| {
+            accounts_with_wsl(
+                &[],
+                projects,
+                &auto,
+                [(
+                    "remote-wsl:Ubuntu".into(),
+                    Host::Wsl {
+                        guid: "original".into(),
+                        uid: 1000,
+                    },
+                )]
+                .into(),
+            )
+        };
+        let auto = json!({"remote-wsl:Ubuntu":true,"remote-wsl:removed":true});
+        let rows = discover(&[], auto.clone());
+        assert_eq!(rows.len(), 1);
+        let ws = &rows[0];
+        assert_eq!(ws.public()["platform"], "linux");
+        assert_eq!(ws.public()["host"], "WSL · Ubuntu");
+        assert!(ws.public()["path"].is_null());
+        assert!(ws.contains("/work/repo"));
+        assert!(!ws.contains(r"C:\work"));
+        assert!(catalog_params(ws, false).get("cwd").is_none());
+        let saved = [json!({"hostId":"remote-wsl:Ubuntu","remotePath":"/work"})];
+        let both = discover(&saved, auto);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].id, ws.id);
+        assert_eq!(both[0].cwd, "/work");
+        assert!(discover(&saved, json!({"remote-wsl:Ubuntu":false})).is_empty());
+        assert!(discover(&[], json!({"remote-wsl:Ubuntu":"true"})).is_empty());
+        assert!(discover(&[], json!({"remote-wsl:removed":true})).is_empty());
+        assert!(discover(&[], Value::Null).is_empty());
     }
 
     #[test]
@@ -576,6 +651,7 @@ mod tests {
             accounts_with_wsl(
                 &[],
                 &projects,
+                &Value::Null,
                 [
                     (
                         "remote-wsl:Ubuntu".into(),
