@@ -11,7 +11,7 @@ $linked = @($desktop | Where-Object { $tray.ProcessId -contains $_.ParentProcess
 $target = if ($linked.Count -eq 1) { $linked[0] } elseif ($desktop.Count -eq 1) { $desktop[0] }
 $proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
 $summary = [ordered]@{
-    DiagnosticVersion = 3
+    DiagnosticVersion = 4
     JMux = $version
     ChatGPT = [string]$pkg.Version
     Tray = $tray.Count
@@ -44,6 +44,11 @@ $shared = @($apps | Where-Object {
 })
 $summary.ServerStartedByBridge = $shared.Count
 $summary.DesktopToolFlags = @($shared | Where-Object { $_.CommandLine -match 'features\.code_mode_host=true' }).Count
+$summary.PrivateDesktopEndpoint = @($shared | Where-Object { $_.CommandLine -match 'jmux-control[\\/][a-f0-9]{32}\.sock' }).Count
+$summary.DesktopSandbox = @($shared | Where-Object { $_.CommandLine -match 'features\.windows_sandbox_service=true' }).Count
+$summary.BrowserLaunchCwd = @($shared | Where-Object { $_.CommandLine -match '--mcp-launch-cwd\s+node_repl\b' }).Count
+$summary.ComputerLaunchCwd = @($shared | Where-Object { $_.CommandLine -match '--plugin-mcp-launch-cwd\s+unified-computer-use@openai-bundled\s+cua_repl\b' }).Count
+$summary.ArtifactLaunchCwd = @($shared | Where-Object { $_.CommandLine -match '--mcp-launch-cwd\s+artifact_session\b' }).Count
 $summary.ProxyRunning = @($apps | Where-Object {
     $_.Name -eq 'codex.exe' -and $bridge.ProcessId -contains $_.ParentProcessId -and
     $_.CreationDate -ge $target.CreationDate -and $_.CommandLine -match 'app-server\s+proxy\s+--sock'

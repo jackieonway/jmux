@@ -235,6 +235,22 @@ wire_api = "responses"
         assert app.poll() is None and sock.stat().st_ino == current
         print("普通文件、活跃端点、不可信权限保护和异常退出后的共享服务恢复通过", flush=True)
         return
+    if mode == "tray-occupied":
+        import windows_tray as tray
+        with subprocess.Popen([launcher, "codex-desktop", "serve"], cwd=work, env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as old:
+            try:
+                tray.wait(sock.exists, 20)
+                original = sock.stat().st_ino
+                app, pid = start_auto(root, launcher, env, work, sock, True)
+                isolated = tray.wait(lambda: next((home/"jmux-control").glob("*.sock"), None), 35)
+                check_tray_exit(app, pid, win, job, isolated, True)
+                assert old.poll() is None and sock.stat().st_ino == original
+                print("默认服务仍在线，共享桌面已使用独立端点", flush=True)
+            finally:
+                old.terminate()
+        return
     if mode in ("auto", "auto-gui", "tray-exit", "tray-keep"):
         app, pid = start_auto(root, launcher, env, work, sock, mode.startswith("tray-"))
         if mode.startswith("tray-"):
@@ -291,7 +307,7 @@ wire_api = "responses"
 
 if __name__ == "__main__":
     assert os.name=="nt" and ctypes.sizeof(ctypes.c_void_p)==8
-    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit", "tray-keep", "recovery"):
+    if len(sys.argv) == 5 and sys.argv[4] in ("server", "gui", "auto", "auto-gui", "tray-exit", "tray-keep", "tray-occupied", "recovery"):
         run(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         import argparse
@@ -299,6 +315,7 @@ if __name__ == "__main__":
         parser.add_argument("--auto", action="store_true", help="使用原命令 jmux start 在隔离环境启动服务和桌面，可配合 --gui 验证同轮接续")
         parser.add_argument("--gui", action="store_true", help="在独立测试账号打开英文桌面窗口，提交一条合成请求")
         tray_mode = parser.add_mutually_exclusive_group()
+        tray_mode.add_argument("--tray-occupied", dest="tray", action="store_const", const="tray-occupied", help="默认端点已占用时核对独立共享服务")
         tray_mode.add_argument("--tray-exit", dest="tray", action="store_const", const="tray-exit", help="验证打开退出联动后关闭共享桌面")
         tray_mode.add_argument("--tray-keep", dest="tray", action="store_const", const="tray-keep", help="验证默认退出时保留共享桌面")
         parser.add_argument("--launcher", type=Path, help="测试指定候选 jmux.exe")

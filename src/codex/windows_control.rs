@@ -2,8 +2,9 @@
 use super::*;
 use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 pub(super) type ControlStream = tokio::io::DuplexStream;
@@ -108,35 +109,116 @@ fn pin(path: &Path) -> Result<Vec<std::fs::File>, AppError> {
     Ok(held)
 }
 
+type Generation = [u32; 5];
+type Pinned = (Vec<std::fs::File>, Generation);
+
+fn identified(path: &Path) -> Result<Pinned, AppError> {
+    use std::os::windows::io::AsRawHandle;
+    let handles = pin(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let endpoint = handles.last().ok_or_else(invalid_owner)?;
+    // SAFETY: 句柄在返回后仍由调用方持有，系统写入完整的信息结构。
+    if unsafe { GetFileInformationByHandle(endpoint.as_raw_handle(), &mut info) } == 0 {
+        return Err(invalid_owner());
+    }
+    Ok((
+        handles,
+        [
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime,
+        ],
+    ))
+}
+
+// socket_path 仍标识账号根。实际连接与终端使用同一份路径和端点代次快照。
+static SELECTED: Mutex<Option<(PathBuf, Option<Generation>)>> = Mutex::new(None);
+
+pub(super) fn desktop_socket(id: uuid::Uuid) -> PathBuf {
+    super::codex_home()
+        .join("jmux-control")
+        .join(format!("{}.sock", id.simple()))
+}
+
+// 只在验证官方进程和管道后的独立桥接进程内调用，服务启动前尚无文件标识。
+pub(super) fn prepare_desktop(id: uuid::Uuid) -> std::io::Result<()> {
+    let path = desktop_socket(id);
+    // 官方控制目录仅允许当前用户。普通 JMux 数据目录还授予 SYSTEM 和管理员，
+    // 会被 App Server 拒绝。初次创建交给官方 CLI，随后仍逐级固定并检查 ACL。
+    let dir = path.parent().unwrap();
+    if dir.try_exists()? {
+        crate::windows_data::verify_private_path(dir, false)?;
+    }
+    if path.to_str().is_none_or(|s| s.len() >= 108) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    if path.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    *SELECTED.lock().unwrap() = Some((path, None));
+    Ok(())
+}
+
+pub(super) fn select_desktop(id: uuid::Uuid) -> bool {
+    let path = desktop_socket(id);
+    let Ok((_pins, gen)) = identified(&path) else {
+        return false;
+    };
+    if !super::desktop::marked(gen) {
+        return false;
+    }
+    *SELECTED.lock().unwrap() = Some((path, Some(gen)));
+    true
+}
+
+pub(super) fn selected_generation() -> Option<Generation> {
+    SELECTED.lock().unwrap().as_ref().and_then(|(_, gen)| *gen)
+}
+
+pub(super) fn selected_path(default: &Path) -> PathBuf {
+    SELECTED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or_else(|| default.to_owned(), |(path, _)| path.clone())
+}
+
+fn endpoint(default: &Path) -> Result<(PathBuf, Pinned), AppError> {
+    let selected = SELECTED.lock().unwrap().clone();
+    let (path, expected) = selected.unwrap_or_else(|| (default.to_owned(), None));
+    let pinned = identified(&path)?;
+    if expected.is_some_and(|gen| gen != pinned.1) {
+        return Err(invalid_owner());
+    }
+    Ok((path, pinned))
+}
+
+pub(super) fn address(path: &Path, default: &Path) -> String {
+    if path == default {
+        "unix://".into()
+    } else {
+        format!("unix://{}", path.display())
+    }
+}
+
 impl CodexTasks {
-    /// --remote unix:// 按 CODEX_HOME 解析，同一程序只接入已核验的默认端点。
-    pub(crate) fn resume_endpoint(&self) -> Result<(Vec<std::fs::File>, [u32; 5]), AppError> {
-        use std::os::windows::io::AsRawHandle;
+    pub(crate) fn resume_target(&self) -> Result<(String, Pinned), AppError> {
         if self.socket_path != Self::new().socket_path {
             return Err(invalid_owner());
         }
-        let handles = pin(&self.socket_path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let endpoint = handles.last().ok_or_else(invalid_owner)?;
-        // SAFETY: 句柄在返回后仍由调用方持有，系统写入完整的信息结构。
-        if unsafe { GetFileInformationByHandle(endpoint.as_raw_handle(), &mut info) } == 0 {
-            return Err(invalid_owner());
-        }
-        Ok((
-            handles,
-            [
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-                info.ftCreationTime.dwHighDateTime,
-                info.ftCreationTime.dwLowDateTime,
-            ],
-        ))
+        let (path, pinned) = endpoint(&self.socket_path)?;
+        Ok((address(&path, &self.socket_path), pinned))
+    }
+
+    pub(crate) fn resume_endpoint(&self) -> Result<Pinned, AppError> {
+        self.resume_target().map(|(_, pinned)| pinned)
     }
 }
 
 pub(super) async fn connect_control(path: &Path) -> Result<ControlStream, AppError> {
-    let held = pin(path)?;
+    let (path, (held, _)) = endpoint(path)?;
     let cli = crate::provider_cli::codex_control().await.ok_or_else(|| {
         AppError::new(
             503,
@@ -147,7 +229,7 @@ pub(super) async fn connect_control(path: &Path) -> Result<ControlStream, AppErr
     let mut process = tokio::process::Command::from(cli.command());
     let mut child = process
         .args(["app-server", "proxy", "--sock"])
-        .arg(path)
+        .arg(&path)
         .current_dir(path.parent().ok_or_else(invalid_owner)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

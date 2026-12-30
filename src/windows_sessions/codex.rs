@@ -16,7 +16,7 @@ impl Binding {
         spec: Launch,
     ) -> Result<Value, AppError> {
         let dir = windows::open_thread(&spec.cwd).ok_or_else(stale)?;
-        let (_held, endpoint) = CodexTasks::new().resume_endpoint()?;
+        let (address, (_held, endpoint)) = CodexTasks::new().resume_target()?;
         if self.cwd != spec.cwd
             || spec.cli != "codex"
             || dir.id != self.directory
@@ -29,12 +29,7 @@ impl Binding {
             .filter(|p| p.script.is_none())
             .ok_or_else(failed)?;
         let id = Uuid::parse_str(&self.id).map_err(|_| stale())?;
-        let args = vec![
-            "resume".into(),
-            "--remote".into(),
-            "unix://".into(),
-            id.to_string(),
-        ];
+        let args = vec!["resume".into(), "--remote".into(), address, id.to_string()];
         sessions.start(slot, spec, program, args, Some((self, dir)))
     }
     pub(super) fn valid(&self) -> bool {
@@ -57,7 +52,7 @@ impl Sessions {
         // HTTP 中断不会立即取消阻塞任务，在实际创建进程处串行复核并复用。
         static LAUNCH: Mutex<()> = Mutex::new(());
         let _lock = LAUNCH.lock().map_err(|_| failed())?;
-        let (_held, endpoint) = client.resume_endpoint()?;
+        let (address, (_held, endpoint)) = client.resume_target()?;
         let cwd = dir.path.to_str().ok_or_else(stale)?.to_owned();
         permit()?;
         for ((owner, _), slot) in self.0.lock().unwrap().iter() {
@@ -78,12 +73,7 @@ impl Sessions {
             .filter(|p| p.script.is_none())
             .ok_or_else(|| AppError::new(503, "CODEX_CLI_NOT_FOUND", "找不到原生 Codex CLI。"))?;
         let id = Uuid::parse_str(thread).map_err(|_| stale())?;
-        let args = vec![
-            "resume".into(),
-            "--remote".into(),
-            "unix://".into(),
-            id.to_string(),
-        ];
+        let args = vec!["resume".into(), "--remote".into(), address, id.to_string()];
         let binding = Binding {
             id: thread.into(),
             cwd: cwd.clone(),

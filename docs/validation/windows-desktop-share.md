@@ -64,3 +64,39 @@ release SHA-256 为 `3798bf60a603bd29a045a89727db79838c3d689780969297c50866e3912
 ## 普通图标重开与共享入口复测
 
 2026-12-27，18:31 通过普通图标重开 ChatGPT 后，桌面另起私有 App Server，原共享服务仍有活动任务。桌面提示「已在另一个应用中打开」。用户确认没有未保存草稿和独立任务并授权重开。通过「文件」中的「退出 ChatGPT」正常退出，保留原共享服务。18:39 使用同一 R10 程序的独立副本运行 codex-desktop，进程链确认桌面经适配器及官方代理连接原共享服务，活动任务仍在，用户确认恢复。没有改原图标、创建快捷方式或改全局环境。现有桌面使用的适配器及等待其输出关闭的辅助进程保留到桌面退出。
+
+## 2026-12-30 候选 Y 的启动对照
+
+[设计与边界](../plans/windows-desktop-tools.md)。在 Windows 11 x64 上使用已注册的主应用别名、隔离的用户配置与临时 CODEX_HOME。通过 Windows 进程信息核对主应用启动的长期进程，未记录认证请求、登录数据、实际用户名或 SSH 地址。
+
+### 官方入口
+
+Windows 主应用标识为 `OpenAI.Codex_2p2nqsd0c76g0!App`，别名为 `chatgpt-desktop.exe`。主窗口程序为包内 `app/ChatGPT.exe`。下方按参数分行展示首次启动观察到的本机命令，`<resources>` 代表安装包的 `app/resources`，`<home>` 代表当前 Codex 配置目录。
+
+```text
+"<resources>\codex.exe"
+-c features.code_mode_host=true
+app-server --analytics-default-enabled
+-c plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true
+-c features.windows_sandbox_service=true
+--plugin-mcp-launch-cwd unified-computer-use@openai-bundled cua_repl "<home>"
+--mcp-launch-cwd node_repl "<resources>\cua_node\bin\node_repl.exe" "<home>"
+--mcp-launch-cwd artifact_session "<resources>\cua_node\bin\node_repl.exe" "<home>"
+```
+
+再次启动同一配置时还观察到 `-c features.statsig_gates=true`。该开关由官方客户端下发。两次都没有单独的 `goal` 启动命令。
+
+### JMux 共享入口
+
+- X 版指定桥接程序后，桌面未传入上述沙箱开关与三组 MCP 工作目录。实测已有独立服务时，桌面启动时间晚于正在执行任务的服务，桥接仅启动 `app-server proxy --sock`，桌面参数也无法追加给旧进程。
+- Y 版对已实测的 26.1218.14179.0 包补全缺项，显式值优先。归一化临时目录后，首次启动的程序和实参共 21 项一致。共享服务另需 `--listen unix://` 或 `--listen unix://<独立端点>`，桌面经代理连接。浏览器 CLI 配置指向桥接时，另加仅本次进程生效的官方程序路径覆盖。标准输入输出桥接、进程父子关系和用户授权状态仍有差异。
+- 原生功能开关查询显示本机和两台已连接的 SSH 主机均有 `goals=true`、`defer_goal_tools=true`，两种桌面日志均出现 `thread/goal/get`。功能开启不证明特定模型、会话或菜单会展示目标操作。
+- Windows 服务列出 `node_repl` 与 `cua_repl`。两台 SSH 主机均未列出它们。一台配置了 `npx -y chrome-devtools-mcp@latest`，工具数为 0，原生和共享日志都有初始化握手关闭记录。其非交互环境未在 PATH 找到 Chrome 或 Chromium，未见 DISPLAY 或 WAYLAND_DISPLAY。没有证据确定握手失败的唯一原因。另一台没有列出该 MCP。
+- SSH 由官方桌面自行建立连接。JMux 手机端另用受管 SSH 连接运行 `codex app-server proxy`。没有向远端导出本地浏览器控制管道、屏幕或键盘权限。没有运行真实网页点击、鼠标移动、截屏或修改真实目标的验收。
+
+### Y 版验证
+
+- Windows x64 优化程序 SHA-256 为 `ec81f4a5650c411d75c0385e9957f740d7201ac287a5666aa3b3aa3b9c357e61`。静态核对 19 项 Web 资源。Windows 桌面及远程筛选测试 31 项通过，4 项需独立环境的测试未在该组运行。既有 Windows 未使用项告警仍在。
+- 首次测试由 JMux 预建目录，因授予 SYSTEM 与管理员而被官方控制服务拒绝，报 `path is not private to the current user`。改由包内程序创建后复测通过。优化程序的隔离托盘验证覆盖默认端点已占用时旧服务保持在线、新桌面拥有单独的控制端点、重复打开、按开关保留或关闭桌面。另用临时驱动验证托盘退出后重新启动，能够找回已连接的独立桌面。
+- 未安装到日常目录，未修改远端主机。没有实测从手机打开独立端点上的任务终端、Windows 10 和真实系统重启。Web 与 Linux 运行时代码未改动。
+- Inno Setup 7.1.1 的无输出编译检查通过。回环验包的 UAC 请求未确认，已停止等待并核对临时规则为零。Y 版只交付未签名的独立程序和诊断脚本，未完成 Windows HTTP 资源和负例验证，未生成安装包。

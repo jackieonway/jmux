@@ -1,6 +1,6 @@
 //! 仅供 Windows 本机用户启动。网页和手机不能调用此入口。
 pub(crate) mod lifetime;
-use super::CodexTasks;
+use super::{windows_control, CodexTasks};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
     ffi::OsString,
@@ -235,6 +235,52 @@ fn shared_args(args: &[String]) -> bool {
         .any(|s| matches!(s.as_str(), "--listen" | "--stdio" | "--") || s.starts_with("--listen="))
 }
 
+// 对照该版本官方主应用在未指定 CODEX_CLI_PATH 时创建的命令。
+// 其他版本以及原生已指定的值完全由桌面决定，不能把功能开关当作工具授权。
+fn desktop_args(app: &Path, home: &Path, args: &[String]) -> Vec<OsString> {
+    let mut result: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let runtime = app.join(r"resources\cua_node\bin\node_repl.exe");
+    if app.parent().and_then(Path::file_name)
+        != Some("OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0".as_ref())
+        || !runtime.is_file()
+        || !home.is_absolute()
+    {
+        return result;
+    }
+    if !args
+        .iter()
+        .any(|v| v.contains("features.windows_sandbox_service="))
+    {
+        result.extend(["-c".into(), "features.windows_sandbox_service=true".into()]);
+    }
+    if !args.windows(3).any(|v| {
+        v[0] == "--plugin-mcp-launch-cwd"
+            && v[1] == "unified-computer-use@openai-bundled"
+            && v[2] == "cua_repl"
+    }) {
+        result.extend([
+            "--plugin-mcp-launch-cwd".into(),
+            "unified-computer-use@openai-bundled".into(),
+            "cua_repl".into(),
+            home.into(),
+        ]);
+    }
+    for name in ["node_repl", "artifact_session"] {
+        if !args
+            .windows(2)
+            .any(|v| v[0] == "--mcp-launch-cwd" && v[1] == name)
+        {
+            result.extend([
+                "--mcp-launch-cwd".into(),
+                name.into(),
+                runtime.clone().into_os_string(),
+                home.into(),
+            ]);
+        }
+    }
+    result
+}
+
 fn run_child(args: &[String], gen: Option<[u32; 5]>) -> io::Result<i32> {
     let app = package_dir()?;
     let (_peer, no_input) = desktop_pipes(&app, args).inspect_err(|_| {
@@ -263,11 +309,20 @@ fn run_child(args: &[String], gen: Option<[u32; 5]>) -> io::Result<i32> {
         .build()?
         .block_on(async {
             if let Some(generation) = gen {
-                return super::desktop_bridge::forward(generation).await;
+                // 命令行显式连接保留原语义。托盘启动不能把本次桌面授权交给旧服务。
+                let Some(owner) = std::env::var_os(lifetime::OWNER) else {
+                    return super::desktop_bridge::forward(generation).await;
+                };
+                let id = owner
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(unavailable)?;
+                windows_control::prepare_desktop(id)?;
             }
             // 只有经双管道验证的官方宿主才可带入本次启动参数和浏览器授权环境。
             let client = CodexTasks::new();
-            let server = start_local(&client, args).await?;
+            let server =
+                start_local(&client, &desktop_args(&app, &super::codex_home(), args)).await?;
             let result = super::desktop_bridge::forward(server.generation).await;
             server.on_exit(&client).await;
             result
@@ -327,7 +382,38 @@ pub(crate) fn connected(client: &CodexTasks) -> bool {
     let Ok((_pins, generation)) = client.resume_endpoint() else {
         return false;
     };
+    marked(generation)
+}
+
+pub(super) fn marked(generation: [u32; 5]) -> bool {
     has_marker(&bridge_name(generation))
+}
+
+// 配置重启和托盘重新打开时，只认仍有桌面和桥接双重标识的同用户端点。
+fn recover_desktop() {
+    let dir = super::codex_home().join("jmux-control");
+    if crate::windows_data::verify_private_path(&dir, false).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse().ok())
+        else {
+            continue;
+        };
+        if path == windows_control::desktop_socket(id)
+            && lifetime::active(id)
+            && windows_control::select_desktop(id)
+        {
+            break;
+        }
+    }
 }
 
 fn has_marker(name: &[u16]) -> bool {
@@ -347,16 +433,24 @@ fn has_marker(name: &[u16]) -> bool {
 pub(crate) async fn launch_shared() -> Result<(), &'static str> {
     let client = CodexTasks::new();
     let app = package_dir().map_err(|_| "请先安装 Windows 版 Codex 桌面应用。")?;
-    let generation = preferred(&client).await;
+    // 上一私有端点关闭后也必须为下一次启动分配新端点，不能退回已占用的默认服务。
+    let generation = match windows_control::selected_generation() {
+        Some(previous) => Some(previous),
+        None => preferred(&client).await,
+    };
     if generation.is_none() {
         check_start(&client)
             .await
             .map_err(|_| "无法确认共享端点已停止，请检查服务和当前用户权限。")?;
     }
-    let mut child = open(app, Link::Shared(generation))
+    let owner = uuid::Uuid::new_v4();
+    let mut child = open(app, Link::Shared(generation, Some(owner)))
         .await
         .map_err(|_| "无法打开 Codex 共享桌面。")?;
     for _ in 0..120 {
+        if generation.is_some() && lifetime::active(owner) {
+            windows_control::select_desktop(owner);
+        }
         if connected(&client) {
             crate::windows_tray::notify_capabilities_changed();
             return Ok(());
@@ -391,7 +485,7 @@ pub(crate) async fn launch() -> io::Result<()> {
         package_dir()?,
         preferred(&client)
             .await
-            .map_or(Link::Independent, |g| Link::Shared(Some(g))),
+            .map_or(Link::Independent, |g| Link::Shared(Some(g), None)),
     )
     .await
     .map(|_| ())
@@ -400,19 +494,21 @@ pub(crate) async fn launch() -> io::Result<()> {
 enum Link {
     Independent,
     // 首次启动由桌面桥接创建服务。复用时仍锁定已有端点代次。
-    Shared(Option<[u32; 5]>),
+    Shared(Option<[u32; 5]>, Option<uuid::Uuid>),
 }
 
 async fn open(app: PathBuf, link: Link) -> io::Result<tokio::process::Child> {
     let alias = desktop_alias(&app);
-    let owner = (matches!(link, Link::Shared(_)) && crate::windows_tray::automatic_projects())
-        .then(uuid::Uuid::new_v4);
+    let owner = match link {
+        Link::Shared(_, id) => id,
+        Link::Independent => None,
+    };
     let spawn = |exe| -> io::Result<tokio::process::Child> {
         let mut cmd = program(exe);
         if let Some(id) = owner {
             cmd.env(lifetime::OWNER, id.to_string());
         }
-        if let Link::Shared(generation) = link {
+        if let Link::Shared(generation, _) = link {
             cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
                 .env(LINK, serde_json::to_string(&generation)?);
             if generation.is_some() {
@@ -501,13 +597,14 @@ impl OwnedServer {
 async fn check_start(client: &CodexTasks) -> io::Result<()> {
     use socket2::{Domain, SockAddr, Socket, Type};
 
-    if !client.socket_path.try_exists()? {
+    let path = windows_control::selected_path(&client.socket_path);
+    if !path.try_exists()? {
         return Ok(());
     }
     let (_pins, _) = client
         .resume_endpoint()
         .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    let address = SockAddr::unix(&client.socket_path)?;
+    let address = SockAddr::unix(&path)?;
     for attempt in 0..2 {
         if attempt != 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -542,7 +639,7 @@ fn browser_cli(config: &str, bridge: &Path, cli: &Path) -> Option<String> {
     ))
 }
 
-async fn start_local(client: &CodexTasks, args: &[String]) -> io::Result<OwnedServer> {
+async fn start_local(client: &CodexTasks, args: &[OsString]) -> io::Result<OwnedServer> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     let cli = crate::provider_cli::codex_control()
@@ -556,7 +653,9 @@ async fn start_local(client: &CodexTasks, args: &[String]) -> io::Result<OwnedSe
             cmd.arg("-c").arg(setting);
         }
     }
-    cmd.args(["--listen", "unix://"])
+    let path = windows_control::selected_path(&client.socket_path);
+    cmd.arg("--listen")
+        .arg(windows_control::address(&path, &client.socket_path))
         .current_dir(cli.exe.parent().ok_or_else(unavailable)?)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -599,6 +698,9 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
         return None;
     }
 
+    if crate::windows_tray::automatic_projects() {
+        recover_desktop();
+    }
     if open_desktop && !lifetime::attached() && crate::windows_tray::automatic_projects() {
         // 登录时 MSIX 注册和本机服务可能尚未就绪。后台等待，不阻塞手机连接。
         let login = args.iter().any(|arg| arg == "--autostart");
@@ -633,7 +735,7 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
     }
     if open_desktop && !lifetime::attached() {
         if let Ok(app) = package_dir() {
-            let link = generation.map_or(Link::Independent, |g| Link::Shared(Some(g)));
+            let link = generation.map_or(Link::Independent, |g| Link::Shared(Some(g), None));
             if let (Ok(child), Some(server)) = (open(app, link).await, &mut owned) {
                 server.desktop = Some(child);
             }
@@ -669,6 +771,46 @@ CODEX_CLI_PATH = 'C:\JMux\jmux.exe'"#;
         );
         assert!(browser_cli(config, cli, bridge).is_none());
         assert!(browser_cli("", bridge, cli).is_none());
+    }
+
+    #[test]
+    fn desktop_tool_defaults_only_fill_missing_packaged_arguments() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let app = base.join(r"OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app");
+        let bin = app.join(r"resources\cua_node\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let args = [
+            "app-server",
+            "-c",
+            "features.windows_sandbox_service=false",
+            "--mcp-launch-cwd",
+            "node_repl",
+            "provided",
+            "work",
+        ]
+        .map(str::to_owned);
+        let original = args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(desktop_args(&app, &base, &args), original);
+        std::fs::write(bin.join("node_repl.exe"), []).unwrap();
+        let complete = desktop_args(&app, &base, &args);
+        assert!(complete.starts_with(&original));
+        assert!(!complete
+            .iter()
+            .any(|a| a == "features.windows_sandbox_service=true"));
+        for name in [
+            "--plugin-mcp-launch-cwd",
+            "node_repl",
+            "cua_repl",
+            "artifact_session",
+        ] {
+            assert_eq!(complete.iter().filter(|s| *s == name).count(), 1);
+        }
+        let full = complete
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(desktop_args(&app, &base, &full), complete);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

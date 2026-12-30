@@ -60,6 +60,10 @@ pub(crate) fn restore() {
     }
 }
 
+pub(super) fn active(id: Uuid) -> bool {
+    has_marker(&marker(id))
+}
+
 pub(super) fn attached() -> bool {
     DESKTOP
         .lock()

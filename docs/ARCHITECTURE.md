@@ -34,7 +34,7 @@ Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/c
 
 ### Windows Codex 控制端点
 
-Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。安装版需要共享桌面且端点缺失时，先启动官方桌面。经双管道和程序路径核验的桥接进程用包内 CLI 和桌面传入的参数、环境创建共享服务，再固定端点代次。无桌面模式使用选中的兼容 CLI。对未就绪的已有端点，启动和手动接入期间固定同一可信套接字，间隔 250 毫秒进行两次限时连接。仅两次均明确拒绝连接时才允许 CLI 通过自身启动锁恢复端点。JMux 不删除套接字。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 无桌面模式复用已就绪的 daemon 或普通 App Server。托盘新启动的桌面在默认端点已就绪时使用 `CODEX_HOME/jmux-control/<启动标识>.sock`。首次由官方程序创建私有目录，核验端点和同用户、同代次的桥接标识后，再将新连接切到该服务。既有连接不会重放或迁移。具体约束见[共享桌面工具](plans/windows-desktop-tools.md)。安装版需要共享桌面且端点缺失时，先启动官方桌面。经双管道和程序路径核验的桥接进程用包内 CLI 和桌面传入的参数、环境创建共享服务，再固定端点代次。无桌面模式使用选中的兼容 CLI。对未就绪的已有端点，启动和手动接入期间固定同一可信套接字，间隔 250 毫秒进行两次限时连接。仅两次均明确拒绝连接时才允许 CLI 通过自身启动锁恢复端点。JMux 不删除套接字。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
 任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。运行中断线保留终端入口，已绑定任务不自动切换端点。
 
@@ -48,7 +48,7 @@ Windows 的原请求审批与阻塞提问单独受 `JMUX_APPROVAL=1` 控制，�
 
 初始输入沿用选目录时的根与目录身份。Codex 绑定线程与当前视图，Claude 绑定当前账号的专用进程与已核验转录。文件接口只接受当前工作目录及其下级，拒绝跨根、私有配置、设备路径、重解析点和多硬链接。搜索保留名称排序、深度与数量限制。预览从已核验的文件句柄读取，限 5 MiB。图片请求在服务端复查原消息与附件索引，线程可视化目录仅允许对应线程。视图凭据随请求头或正文传递。
 
-Windows 的[线程终端与归档](validation/windows-task-terminal.md)沿用已验证的控制端点。任务终端用 `codex resume --remote unix:// <UUID>`，按账号和线程串行复用，端点或根目录换代时拒绝。列表隐藏绑定终端，容量仍计入。归档校验视图和末轮，恢复及删除再次核对当前账号的归档列表、目录对象和版本。删除必须另有明确确认。
+Windows 的[线程终端与归档](validation/windows-task-terminal.md)沿用已验证的控制端点。任务终端用 `codex resume --remote unix:// <UUID>` 或绑定同一代次的显式 Unix 套接字路径，按账号和线程串行复用，端点或根目录换代时拒绝。列表隐藏绑定终端，容量仍计入。归档校验视图和末轮，恢复及删除再次核对当前账号的归档列表、目录对象和版本。删除必须另有明确确认。
 
 Windows 附件写入私有数据目录下的 uploads，按线程或会话标识分目录。暂存时固定目录及文件句柄并核对 ACL。Codex 在控制请求实际派发时释放暂存，Claude 先返回一次性暂存标识。页面确认原连接仍可写后，按账号、设备、版本和专用会话交换清单，未派发时取消或在 60 秒后清理。已派发和结果未知的文件保留 24 小时，启动及每小时复查。总容量 256 MiB，每次最多四件，单件 10 MiB，整个 JSON 请求 25 MiB。
 
