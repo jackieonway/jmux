@@ -90,8 +90,12 @@ await run(async ({ browser, base, state }) => {
   assert.equal(posts.length, 5);
   await button("删除").click();
   await button("确认删除").click();
+  await page.getByText(/远程会话校验失败，操作未发送/).waitFor();
+  await menu();
+  await button("删除").click();
+  await button("确认删除").click();
   await current.waitFor({state:"hidden"});
-  assert.deepEqual(posts.map(p => p.action), ["archive", "archive", "restore", "archive", "delete", "delete"]);
+  assert.deepEqual(posts.map(p => p.action), ["archive", "archive", "restore", "archive", "delete", "delete", "delete"]);
   assert.equal(new Set(posts.map(p => p.operationId)).size, posts.length);
   assert.equal(state.writes.length, posts.length);
   assert(!state.requests.some(path => path.startsWith("/api/jmux/codex-tasks")));
@@ -152,6 +156,8 @@ await run(async ({ browser, base, state }) => {
       acknowledge();
     } else if (posts.length === 5) {
       res.writeHead(502).end("{}");
+    } else if (posts.length === 6) {
+      res.writeHead(502).end(JSON.stringify({code:"ARCHIVE_CHECK_FAILED"}));
     } else done();
   });
   return false;

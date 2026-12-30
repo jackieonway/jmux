@@ -177,10 +177,14 @@ stream_max_retries = 0
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startup.wShowWindow = 0
+            seed = workspace
+            if case.endswith("::automatic_contract"):
+                seed = workspace / "temporary-worktree"
+                seed.mkdir()
             terminal = subprocess.Popen(
                 [cli, "--remote", "unix://", "--no-alt-screen",
                  "fixture-live-handoff" if live else "fixture-seed"],
-                env=env, cwd=workspace, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                env=env, cwd=seed, creationflags=subprocess.CREATE_NEW_CONSOLE,
                 startupinfo=startup,
             )
             for _ in range(200):

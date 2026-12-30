@@ -59,6 +59,9 @@ async fn lookup(
     cwd: &str,
     archived: bool,
 ) -> Result<Option<Value>, AppError> {
+    if (client.platform == "windows") == cwd.starts_with('/') {
+        return Err(stale());
+    }
     let mut params = catalog_params(project, archived);
     params["includedThreadIds"] = json!([id]);
     params["useStateDbOnly"] = json!(true);
@@ -113,15 +116,24 @@ pub(super) async fn manage(
         scope.verify()
     };
     verify()?;
-    let mut client = project.connect().await?;
+    let preflight = |err: AppError| match err.code.as_deref() {
+        Some("CODEX_FAILED" | "CODEX_UNAUTHORIZED" | "CODEX_FORBIDDEN") => AppError::new(
+            502,
+            "ARCHIVE_CHECK_FAILED",
+            "远程会话校验失败，操作未发送。",
+        ),
+        _ => err,
+    };
+    let mut client = project.connect().await.map_err(preflight)?;
     let row = lookup(&mut client, project, &id, cwd, archived)
-        .await?
+        .await
+        .map_err(preflight)?
         .ok_or_else(stale)?;
     let expected = revision(&row, &json!(key), version).ok_or_else(stale)?;
     if body["archiveRevision"] != expected {
         return Err(stale());
     }
-    let directory = folders::identity(&mut client, project, cwd).await?;
+    // 仅按账号内的线程 ID 修改索引。原临时工作树可以已经移除，不读写其文件系统。
     if !archived {
         let latest = client
             .request(
@@ -129,7 +141,8 @@ pub(super) async fn manage(
                 json!({"threadId":id,
             "limit":1,"sortDirection":"desc","itemsView":"notLoaded"}),
             )
-            .await?;
+            .await
+            .map_err(preflight)?;
         let turns = latest["data"].as_array().ok_or_else(invalid)?;
         if turns.iter().any(|turn| {
             !matches!(
@@ -141,15 +154,16 @@ pub(super) async fn manage(
         }
     }
     // 再次检查目录和当前账号的列表，避免把已恢复的归档或更新过的会话送入删除接口。
-    if folders::identity(&mut client, project, cwd).await? != directory
-        || lookup(&mut client, project, &id, cwd, !archived)
-            .await?
-            .is_some()
+    if lookup(&mut client, project, &id, cwd, !archived)
+        .await
+        .map_err(preflight)?
+        .is_some()
     {
         return Err(stale());
     }
     let current = lookup(&mut client, project, &id, cwd, archived)
-        .await?
+        .await
+        .map_err(preflight)?
         .ok_or_else(stale)?;
     if revision(&current, &json!(key), version).as_deref() != Some(expected.as_str()) {
         return Err(stale());

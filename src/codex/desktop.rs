@@ -66,6 +66,60 @@ pub(crate) fn package_dir() -> io::Result<PathBuf> {
     }
 }
 
+// 从主应用的注册别名启动，让 Windows 按与开始菜单相同的包身份选择任务栏图标。
+// 不通过 PATH 解析。启动前核对 AppExecLink 的包族、应用 ID 和已注册的实际目标。
+fn desktop_alias(app: &Path) -> Option<(PathBuf, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::{Storage::FileSystem::*, System::IO::DeviceIoControl};
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x900a8;
+    const APP_EXEC_LINK: u32 = 0x8000001b;
+    let family = "OpenAI.Codex_2p2nqsd0c76g0";
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Microsoft\WindowsApps")
+        .join(family)
+        .join("chatgpt-desktop.exe");
+    if !path.is_absolute() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+        .ok()?;
+    let mut data = [0u8; 16384];
+    let mut n = 0;
+    // SAFETY: 同步读取固定句柄的重解析数据，缓冲区和长度在调用期间有效。
+    if unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || data[..4] != APP_EXEC_LINK.to_le_bytes()
+    {
+        return None;
+    }
+    // 八字节重解析头和四字节版本之后为 NUL 分隔的 UTF-16 字符串。
+    let units: Vec<_> = data
+        .get(12..n as usize)?
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let mut fields = units.split(|&c| c == 0).map(OsString::from_wide);
+    (fields.next()? == family
+        && fields.next()? == "OpenAI.Codex_2p2nqsd0c76g0!App"
+        && PathBuf::from(fields.next()?) == app.join("ChatGPT.exe"))
+    .then_some((path, file))
+}
+
 const LINK: &str = "JMUX_DESKTOP_LINK";
 
 fn program(path: PathBuf) -> std::process::Command {
@@ -175,7 +229,13 @@ fn print_startup_config(args: &[String]) -> bool {
     print
 }
 
-fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
+fn shared_args(args: &[String]) -> bool {
+    !args
+        .iter()
+        .any(|s| matches!(s.as_str(), "--listen" | "--stdio" | "--") || s.starts_with("--listen="))
+}
+
+fn run_child(args: &[String], gen: Option<[u32; 5]>) -> io::Result<i32> {
     let app = package_dir()?;
     let (_peer, no_input) = desktop_pipes(&app, args).inspect_err(|_| {
         eprintln!("JMux: desktop pipe verification failed");
@@ -192,10 +252,7 @@ fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
         })?;
         return Ok(status.code().unwrap_or(1));
     }
-    if args
-        .iter()
-        .any(|s| s == "--listen" || s.starts_with("--listen="))
-    {
+    if !shared_args(args) {
         return Err(unavailable());
     }
     // 子进程尚未创建线程。只固定此进程调用的官方代理，防止 PATH 递归指回自身。
@@ -204,7 +261,17 @@ fn run_child(args: &[String], gen: [u32; 5]) -> io::Result<i32> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(super::desktop_bridge::forward(gen))?;
+        .block_on(async {
+            if let Some(generation) = gen {
+                return super::desktop_bridge::forward(generation).await;
+            }
+            // 只有经双管道验证的官方宿主才可带入本次启动参数和浏览器授权环境。
+            let client = CodexTasks::new();
+            let server = start_local(&client, args).await?;
+            let result = super::desktop_bridge::forward(server.generation).await;
+            server.on_exit(&client).await;
+            result
+        })?;
     Ok(0)
 }
 
@@ -280,29 +347,18 @@ fn has_marker(name: &[u16]) -> bool {
 pub(crate) async fn launch_shared() -> Result<(), &'static str> {
     let client = CodexTasks::new();
     let app = package_dir().map_err(|_| "请先安装 Windows 版 Codex 桌面应用。")?;
-    let generation = match preferred(&client).await {
-        Some(current) => current,
-        None => {
-            start_local(&client)
-                .await
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::PermissionDenied => {
-                        "无法验证共享端点，请检查 CODEX_HOME 和当前用户权限。"
-                    }
-                    io::ErrorKind::AlreadyExists => "已有控制端点，但服务未就绪。请稍后重试。",
-                    io::ErrorKind::NotFound => "未找到兼容的 Codex 程序，请检查 CLI 搜索路径。",
-                    _ => "共享服务启动失败，请检查 Codex 服务后重试。",
-                })?
-                .generation
-        }
-    };
-    // 即使独立桌面阻止窗口切换，手机也已可以重新使用本机服务。
-    crate::windows_tray::notify_capabilities_changed();
-    let mut child = open(app, Some(generation))
+    let generation = preferred(&client).await;
+    if generation.is_none() {
+        check_start(&client)
+            .await
+            .map_err(|_| "无法确认共享端点已停止，请检查服务和当前用户权限。")?;
+    }
+    let mut child = open(app, Link::Shared(generation))
         .await
         .map_err(|_| "无法打开 Codex 共享桌面。")?;
-    for _ in 0..60 {
+    for _ in 0..120 {
         if connected(&client) {
+            crate::windows_tray::notify_capabilities_changed();
             return Ok(());
         }
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -331,39 +387,61 @@ pub(crate) async fn serve() -> io::Result<()> {
 
 pub(crate) async fn launch() -> io::Result<()> {
     let client = CodexTasks::new();
-    open(package_dir()?, preferred(&client).await)
-        .await
-        .map(|_| ())
+    open(
+        package_dir()?,
+        preferred(&client)
+            .await
+            .map_or(Link::Independent, |g| Link::Shared(Some(g))),
+    )
+    .await
+    .map(|_| ())
 }
 
-async fn open(app: PathBuf, generation: Option<[u32; 5]>) -> io::Result<tokio::process::Child> {
-    let mut cmd = program(app.join("ChatGPT.exe"));
-    let owner = (generation.is_some() && crate::windows_tray::automatic_projects())
+enum Link {
+    Independent,
+    // 首次启动由桌面桥接创建服务。复用时仍锁定已有端点代次。
+    Shared(Option<[u32; 5]>),
+}
+
+async fn open(app: PathBuf, link: Link) -> io::Result<tokio::process::Child> {
+    let alias = desktop_alias(&app);
+    let owner = (matches!(link, Link::Shared(_)) && crate::windows_tray::automatic_projects())
         .then(uuid::Uuid::new_v4);
-    if let Some(id) = owner {
-        cmd.env(lifetime::OWNER, id.to_string());
-    }
-    if let Some(generation) = generation {
-        cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
-            .env(LINK, serde_json::to_string(&generation)?);
-        println!("本机控制端点已就绪，正在请求共享桌面会话。已经打开的窗口不会切换。");
-    } else {
-        eprintln!("共享服务未就绪，按原桌面模式打开。手机不能控制这些运行中的任务。");
-    }
-    if let Some(profile) = std::env::var_os("CODEX_ELECTRON_USER_DATA_PATH") {
-        let path = Path::new(&profile);
-        if !path.is_absolute() {
-            return Err(unavailable());
+    let spawn = |exe| -> io::Result<tokio::process::Child> {
+        let mut cmd = program(exe);
+        if let Some(id) = owner {
+            cmd.env(lifetime::OWNER, id.to_string());
         }
-        let mut arg = OsString::from("--user-data-dir=");
-        arg.push(path);
-        cmd.arg(arg);
-    }
-    cmd.current_dir(&app)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut child = tokio::process::Command::from(cmd).spawn()?;
+        if let Link::Shared(generation) = link {
+            cmd.env("CODEX_CLI_PATH", std::env::current_exe()?)
+                .env(LINK, serde_json::to_string(&generation)?);
+            if generation.is_some() {
+                println!("本机控制端点已就绪。");
+            }
+            println!("正在请求共享桌面会话。已经打开的窗口不会切换。");
+        } else {
+            eprintln!("共享服务未就绪，按原桌面模式打开。手机不能控制这些运行中的任务。");
+        }
+        if let Some(profile) = std::env::var_os("CODEX_ELECTRON_USER_DATA_PATH") {
+            let path = Path::new(&profile);
+            if !path.is_absolute() {
+                return Err(unavailable());
+            }
+            let mut arg = OsString::from("--user-data-dir=");
+            arg.push(path);
+            cmd.arg(arg);
+        }
+        cmd.current_dir(&app)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        tokio::process::Command::from(cmd).spawn()
+    };
+    // 注册别名在系统更新或用户目录重定向后可能无法执行。仅在未创建进程时回退。
+    let mut child = match alias {
+        Some((path, _pin)) => spawn(path).or_else(|_| spawn(app.join("ChatGPT.exe")))?,
+        None => spawn(app.join("ChatGPT.exe"))?,
+    };
     println!("桌面启动进程 PID={}", child.id().ok_or_else(unavailable)?);
     if let Ok(status) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
         if !status?.success() {
@@ -435,8 +513,7 @@ async fn check_start(client: &CodexTasks) -> io::Result<()> {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        match socket.connect(&address) {
+        match socket.connect_timeout(&address, Duration::from_millis(500)) {
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
             _ => {
                 return Err(io::Error::new(
@@ -449,7 +526,23 @@ async fn check_start(client: &CodexTasks) -> io::Result<()> {
     Ok(())
 }
 
-async fn start_local(client: &CodexTasks) -> io::Result<OwnedServer> {
+// 桌面会将 CLI 覆盖路径写入浏览器运行时配置。只修正指向当前桥接的值，
+// 仅当前服务生效，不修改用户配置或创建缺少启动命令的 MCP 服务。
+fn browser_cli(config: &str, bridge: &Path, cli: &Path) -> Option<String> {
+    let config = config.parse::<toml::Table>().ok()?;
+    let node = config.get("mcp_servers")?.get("node_repl")?;
+    node.get("command")?.as_str()?;
+    let configured = node.get("env")?.get("CODEX_CLI_PATH")?.as_str()?;
+    if Path::new(configured) != bridge {
+        return None;
+    }
+    Some(format!(
+        "mcp_servers.node_repl.env.CODEX_CLI_PATH={}",
+        serde_json::to_string(cli).ok()?
+    ))
+}
+
+async fn start_local(client: &CodexTasks, args: &[String]) -> io::Result<OwnedServer> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     let cli = crate::provider_cli::codex_control()
@@ -457,7 +550,13 @@ async fn start_local(client: &CodexTasks) -> io::Result<OwnedServer> {
         .ok_or_else(unavailable)?;
     check_start(client).await?;
     let mut cmd = program(cli.exe.clone());
-    cmd.args(["app-server", "--listen", "unix://"])
+    cmd.args(args);
+    if let Ok(config) = std::fs::read_to_string(super::codex_home().join("config.toml")) {
+        if let Some(setting) = browser_cli(&config, &std::env::current_exe()?, &cli.exe) {
+            cmd.arg("-c").arg(setting);
+        }
+    }
+    cmd.args(["--listen", "unix://"])
         .current_dir(cli.exe.parent().ok_or_else(unavailable)?)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -500,36 +599,45 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
         return None;
     }
 
+    if open_desktop && !lifetime::attached() && crate::windows_tray::automatic_projects() {
+        // 登录时 MSIX 注册和本机服务可能尚未就绪。后台等待，不阻塞手机连接。
+        let login = args.iter().any(|arg| arg == "--autostart");
+        tokio::spawn(async move {
+            for delay in if login { &[0, 3, 8, 15][..] } else { &[0][..] } {
+                tokio::time::sleep(Duration::from_secs(*delay)).await;
+                if lifetime::attached()
+                    || connected(&CodexTasks::new())
+                    || launch_shared().await.is_ok()
+                {
+                    return;
+                }
+            }
+            eprintln!("未能连接共享桌面，请从「会话」重试。");
+            let client = CodexTasks::new();
+            if preferred(&client).await.is_none()
+                && start_local(&client, &["app-server".into()]).await.is_ok()
+            {
+                crate::windows_tray::notify_capabilities_changed();
+            }
+        });
+        return None;
+    }
     let mut owned = None;
-    let generation = if let Some(existing) = preferred(client).await {
-        println!("复用已就绪的本机 Codex 共享端点。");
-        Some(existing)
-    } else {
-        match start_local(client).await {
-            Ok(server) => {
-                let generation = server.generation;
-                println!("已启动 Codex 本地共享服务。");
-                owned = Some(server);
-                Some(generation)
-            }
-            Err(_) => preferred(client).await,
+    let mut generation = preferred(client).await;
+    if generation.is_none() {
+        if let Ok(server) = start_local(client, &["app-server".into()]).await {
+            println!("已启动 Codex 本地共享服务。");
+            generation = Some(server.generation);
+            owned = Some(server);
         }
-    };
-    if !open_desktop || lifetime::attached() {
-        return owned;
     }
-    let Ok(app) = package_dir() else { return owned };
-    if generation.is_none() && crate::windows_tray::automatic_projects() {
-        eprintln!("共享端点未就绪，稍后可从「会话」打开共享桌面。");
-        return owned;
-    }
-    match open(app, generation).await {
-        Ok(child) => {
-            if let Some(server) = &mut owned {
-                server.desktop = Some(child)
+    if open_desktop && !lifetime::attached() {
+        if let Ok(app) = package_dir() {
+            let link = generation.map_or(Link::Independent, |g| Link::Shared(Some(g)));
+            if let (Ok(child), Some(server)) = (open(app, link).await, &mut owned) {
+                server.desktop = Some(child);
             }
         }
-        Err(_) => eprintln!("未能启动桌面应用，JMux 继续使用原有任务控制方式。"),
     }
     owned
 }
@@ -537,6 +645,32 @@ pub(crate) async fn on_start(client: &CodexTasks, args: &[String]) -> Option<Own
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需要安装具有应用执行别名的 Windows 桌面包"]
+    fn desktop_registered_alias() {
+        assert!(desktop_alias(&package_dir().unwrap()).is_some());
+    }
+
+    #[test]
+    fn desktop_browser_cli_is_scoped_to_bridge() {
+        let bridge = Path::new(r"C:\JMux\jmux.exe");
+        let cli = Path::new(r"C:\Official App\codex.exe");
+        let config = r#"[mcp_servers.node_repl]
+command = 'node_repl.exe'
+[mcp_servers.node_repl.env]
+CODEX_CLI_PATH = 'C:\JMux\jmux.exe'"#;
+        let setting = browser_cli(config, bridge, cli)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(
+            setting["mcp_servers"]["node_repl"]["env"]["CODEX_CLI_PATH"].as_str(),
+            cli.to_str()
+        );
+        assert!(browser_cli(config, cli, bridge).is_none());
+        assert!(browser_cli("", bridge, cli).is_none());
+    }
+
     #[test]
     fn desktop_auto_policy() {
         assert!(enabled(None, true));
@@ -586,6 +720,12 @@ mod tests {
         ]
         .map(str::to_owned);
         assert!(session(&main));
+        assert!(shared_args(&main));
+        for flag in ["--listen", "--listen=unix://", "--stdio", "--"] {
+            let mut args = main.to_vec();
+            args.push(flag.into());
+            assert!(!shared_args(&args));
+        }
         for flag in [
             "--startup-oauth",
             "--print-startup-config",

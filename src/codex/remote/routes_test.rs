@@ -211,6 +211,7 @@ async fn automatic_contract() {
     let base = env::temp_dir();
     let home = base.join("h");
     let work = base.join("work");
+    let seed = work.join("temporary-worktree");
     let socket = home.join("app-server-control/app-server-control.sock");
     assert_eq!(env::current_dir().unwrap(), work);
     assert_eq!(PathBuf::from(env::var_os("CODEX_HOME").unwrap()), home);
@@ -248,7 +249,7 @@ async fn automatic_contract() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|row| row["id"] == id && row["cwd"] == json!(work)));
+        .any(|row| row["id"] == id && row["cwd"] == json!(seed)));
     assert_eq!(get(&app, &token, BASE).await.1["workspaces"], json!([]));
     let fixture = json!({"codex-managed-remote-connections":[{
         "hostId":"fixture","source":"codex-managed","hostname":"user@fixture.invalid",
@@ -269,7 +270,7 @@ async fn automatic_contract() {
     let project = format!("{BASE}/{ws}");
     let data = get(&app, &token, &summary).await.1;
     let thread = &data["projects"][0]["threads"][0];
-    assert_eq!(thread["cwd"], json!(work));
+    assert_eq!(thread["cwd"], json!(seed));
     let key = thread["id"].as_str().unwrap();
     let read = format!("{project}/{key}");
     assert_eq!(get(&app, &token, &read).await.0, 200);
@@ -526,6 +527,8 @@ async fn automatic_contract() {
         .iter()
         .find(|row| row["id"] == key)
         .unwrap();
+    // 桌面原工作树已移走。归档和确认删除仍按当前账号的索引绑定原 cwd。
+    fs::rename(&seed, work.join("moved-worktree")).unwrap();
     let second = request(
         &app,
         &token,

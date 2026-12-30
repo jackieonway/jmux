@@ -34,7 +34,7 @@ Windows 选择远程目录后，通过 `GET /api/jmux/codex-remote/{workspace}/c
 
 ### Windows Codex 控制端点
 
-Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。已授权工作区且端点缺失时，使用选中的兼容 CLI 启动普通 App Server。对未就绪的已有端点，启动和手动接入期间固定同一可信套接字，间隔 250 毫秒进行两次非阻塞连接。仅两次均明确拒绝连接时才允许 CLI 通过自身启动锁恢复端点。JMux 不删除套接字。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
+Windows 使用当前用户原生 Codex CLI 的 `app-server proxy --sock` 转发本机 AF_UNIX 上的 WebSocket，默认位置为 `CODEX_HOME/app-server-control/app-server-control.sock`。逐级固定本地路径，通过句柄检查目录与套接字的所有者、DACL、重解析类型及链接数。Windows 启动时复用已就绪的 daemon 或普通 App Server。安装版需要共享桌面且端点缺失时，先启动官方桌面。经双管道和程序路径核验的桥接进程用包内 CLI 和桌面传入的参数、环境创建共享服务，再固定端点代次。无桌面模式使用选中的兼容 CLI。对未就绪的已有端点，启动和手动接入期间固定同一可信套接字，间隔 250 毫秒进行两次限时连接。仅两次均明确拒绝连接时才允许 CLI 通过自身启动锁恢复端点。JMux 不删除套接字。图形窗口独立控制，已有的私有 stdio 实例无法接入。控制探测仅做一次限时模型查询，`codexTransport` 分别返回 ready、offline、timeout、untrusted、unsupported 或 failed。业务入口和写入另按能力授权。代理断开时不得重发输入。
 
 任务浏览要求实例所有者及可核验的本地目录。服务端按当前 Codex 账号和目录句柄过滤列表、详情与历史，校验已有视图绑定，历史翻页使用 `X-JMux-View`。已保存线程只读浏览不恢复线程。模型、目标、归档写入、任务终端与普通任务列表的能力单独声明。运行中断线保留终端入口，已绑定任务不自动切换端点。
 
@@ -42,7 +42,7 @@ Windows 的任务创建和轮次写入需显式开启 `JMUX_TASK_WRITE=1`，新�
 
 Windows 的原请求审批与阻塞提问单独受 `JMUX_APPROVAL=1` 控制，服务端核对令牌、原轮次和服务器下发的选项。助手消息内的异步问题、目标和内置命令使用任务写权限。异步答复绑定最近一题，目标变更回读原线程，`/clear` 新建空白任务还需要终端写权限。见[交互验证](validation/windows-interactions.md)。
 
-桌面托管主机的 `POST /api/jmux/codex-remote/{workspace}/{thread}/archived` 只接受归档、恢复及已确认删除。沿用任务写入权限和设备操作标识。写入前复核主机、当前账号、线程、工作目录、空闲状态与归档版本，调用官方线程接口后最多四次只读核对未归档与已归档列表。归档或恢复回执丢失时，重连原主机并核对同一账号范围、线程和目录。删除需明确回执，不能只凭列表缺项判定成功。不会通过文件路径删除会话。外部客户端仍可能在检查与写入之间修改状态，未确认结果时不自动重发。
+桌面托管主机的 `POST /api/jmux/codex-remote/{workspace}/{thread}/archived` 只接受归档、恢复及已确认删除。沿用任务写入权限和设备操作标识。写入前复核主机、当前账号、线程、平台、索引中的完整工作目录、空闲状态与归档版本，调用官方线程接口后最多四次只读核对未归档与已归档列表。归档或恢复回执丢失时，重连原主机并核对同一账号范围、线程和目录。删除需明确回执，不能只凭列表缺项判定成功。归档操作只按线程 ID 调用官方接口，原工作树移除后仍可管理历史。不按文件路径删除会话。创建、文件和终端操作仍校验实际目录身份。外部客户端仍可能在检查与写入之间修改状态，未确认结果时不自动重发。
 
 ### Windows 文件引用与预览
 

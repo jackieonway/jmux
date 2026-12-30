@@ -100,6 +100,8 @@ function ProjectList({ go, openTerminals, t, catalog, isActive, server }: Projec
         setArchiveError(t("远程会话不可用，请检查连接和写入权限。", "Remote session unavailable. Check connectivity and write access."));
       } else if (result === "offline") {
         setArchiveError(t("远程连接不可用，操作未发送。连接恢复后请重试。", "Remote host offline. No change sent. Retry after reconnecting."));
+      } else if (result === "checkFailed") {
+        setArchiveError(t("远程会话校验失败，操作未发送。请检查远端 Codex 登录状态和会话记录。", "Remote session check failed. No change sent. Check the remote Codex sign-in and session history."));
       } else if (result === "unsupported") {
         setArchiveError(t("此远程 Codex 版本不支持该操作。", "This version of remote Codex does not support this operation."));
       }

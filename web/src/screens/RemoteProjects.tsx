@@ -129,7 +129,7 @@ export async function updateRemoteArchive(server: Server, workspace: Workspace, 
   const path = base + "/" + encodeURIComponent(workspace.id) + "/" + encodeURIComponent(thread.id) + "/archived";
   // 不复用本机控制视图，不重放结果未知的写请求。
   const response = await fetch(path, {
-    method: "POST", headers: headers(server), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(45000),
+    method: "POST", headers: headers(server), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(50000),
     body: JSON.stringify({
       action, expectedRoot: thread.cwd, archiveRevision: thread.archiveRevision, operationId: crypto.randomUUID(),
       ...(action === "delete" ? {confirmed: true} : {}),
@@ -138,6 +138,7 @@ export async function updateRemoteArchive(server: Server, workspace: Workspace, 
   if (response.status === 401) window.dispatchEvent(new Event("jmux:revoked"));
   if ([401, 403, 404].includes(response.status)) return "denied";
   const data = await response.json().catch(() => null);
+  if (data?.code === "ARCHIVE_CHECK_FAILED") return "checkFailed";
   if (data?.code === "OUTCOME_UNKNOWN") throw Error();
   if (response.status === 409) return "changed";
   if (["CODEX_REMOTE_OFFLINE", "CODEX_REMOTE_CONFIG", "CODEX_OFFLINE"].includes(data?.code)) return "offline";

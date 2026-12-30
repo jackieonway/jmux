@@ -11,7 +11,7 @@ $linked = @($desktop | Where-Object { $tray.ProcessId -contains $_.ParentProcess
 $target = if ($linked.Count -eq 1) { $linked[0] } elseif ($desktop.Count -eq 1) { $desktop[0] }
 $proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
 $summary = [ordered]@{
-    DiagnosticVersion = 2
+    DiagnosticVersion = 3
     JMux = $version
     ChatGPT = [string]$pkg.Version
     Tray = $tray.Count
@@ -38,6 +38,12 @@ $local = @($apps | Where-Object {
 })
 $bridge = @($local | Where-Object Name -eq 'jmux.exe')
 $summary.BridgeRunning = $bridge.Count
+$shared = @($apps | Where-Object {
+    $_.Name -eq 'codex.exe' -and $bridge.ProcessId -contains $_.ParentProcessId -and
+    $_.CreationDate -ge $target.CreationDate -and $_.CommandLine -match '\bapp-server\b.*--listen\s+unix://'
+})
+$summary.ServerStartedByBridge = $shared.Count
+$summary.DesktopToolFlags = @($shared | Where-Object { $_.CommandLine -match 'features\.code_mode_host=true' }).Count
 $summary.ProxyRunning = @($apps | Where-Object {
     $_.Name -eq 'codex.exe' -and $bridge.ProcessId -contains $_.ParentProcessId -and
     $_.CreationDate -ge $target.CreationDate -and $_.CommandLine -match 'app-server\s+proxy\s+--sock'

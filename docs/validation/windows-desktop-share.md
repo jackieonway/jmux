@@ -2,6 +2,15 @@
 
 2026-12-26，Windows 11 x64，Microsoft Store 桌面包 26.1218.6710.0，内置 Codex 0.180.0-alpha.5.1。结论仅适用于从新入口启动的窗口。没有把正在运行的私有桌面进程改成共享服务。
 
+## 2026-12-30 候选 X
+
+Windows 11 x64，官方桌面包 26.1218.14179.0，内置 Codex 0.180.0-alpha.5.1。Windows 程序 SHA-256 为 `a5a50d6af98155216937d8e251b13d6f7d95dbe07dbcb7e3c84d4f8444906a0d`。
+
+- 旧版实测桌面向桥接传入代码执行和桌面工具开关，独立预启动的 App Server 没有这些参数。浏览器运行时配置的 CLI 指向 JMux。新版首次启动由桥接把官方参数及环境传给包内程序。已运行的服务保留原环境。
+- 使用独立配置、临时目录与回环模型桩验证 `tray --native --autostart`。正式优化程序通过已注册的应用执行别名启动，系统返回 `OpenAI.Codex_2p2nqsd0c76g0!App`。确认共享响应、重复打开、退出联动，以及桌面传入的 `features.code_mode_host` 和 `codex-app-tools` 开关均到达实际服务。隔离桌面未传入日常客户端的 statsig 开关。没有登录真实账号测试网页检索、点击、组织策略和工具审批，也未实测系统重启、任务栏图标的像素尺寸或 Windows 10。
+- Windows 原生筛选测试 30 项通过，另单独通过启动别名验证和 `windows_remote_control.py` 的 automatic 契约。官方代理替代 SSH，原工作树移走后仍能归档和确认删除。WSL 隔离会话实测原目录缺失时 `fs/getMetadata` 返回系统错误 2，按线程 ID 归档与删除均成功。没有对真实远程会话执行写入。Web 两套构建、windows-remote、windows-remote-archive、Linux 严格 Clippy 和 71 项单测通过。
+- 临时副本初次监听成功但回环连接超时。经授权，仅对该副本和双端 127.0.0.1 临时允许 TCP，`binary.py` 校验 19 项资源及负例通过，规则已删除。Inno Setup 7.1.1 生成未签名的 `JMux-1.0.0-X-x64.exe`，SHA-256 为 `1eae393d95d870f7b79a60cce9c194d1e0fbbf1091320d5177062b2cabb58d88`。没有安装或覆盖日常程序。
+
 ## 原启动命令自动接入
 
 2026-12-27，Windows 11。交互式 `jmux start`、`jmux start --interactive` 和无参数启动使用同一逻辑。无需输入下面的单独诊断命令。没有授权工作区、未安装官方桌面包或 `JMUX_CODEX_DESKTOP=0` 时保持原有服务模式。非交互进程可以在用户桌面会话中显式设置 `JMUX_CODEX_DESKTOP=1`。
