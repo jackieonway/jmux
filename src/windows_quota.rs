@@ -66,7 +66,12 @@ fn codex_snapshot(result: Result<Value, AppError>) -> Value {
             }
         }
     };
-    let limits = &raw["rateLimits"];
+    let codex = &raw["rateLimitsByLimitId"]["codex"];
+    let limits = if codex["primary"].is_object() || codex["secondary"].is_object() {
+        codex
+    } else {
+        &raw["rateLimits"]
+    };
     if !limits.is_object() {
         return unavailable("unreadable", "source_error");
     }
@@ -109,12 +114,12 @@ fn current_sample(sample: &Value) -> bool {
             .is_some_and(|windows| windows.iter().all(|w| w["expired"] != true))
 }
 
-pub async fn codex(client: &CodexTasks) -> Value {
+pub async fn codex(client: &CodexTasks, refresh: bool) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let local = match tokio::time::timeout_at(deadline, rollout::read(client)).await {
         Ok(Some(mut sample)) => {
             sample["source"] = json!("rollout");
-            if current_sample(&sample) {
+            if !refresh && current_sample(&sample) {
                 return sample;
             }
             Some(sample)

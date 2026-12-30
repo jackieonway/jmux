@@ -1,9 +1,12 @@
-//! 只读的 Windows 主机采样，不读取 CLI 历史、代理密钥或终端内容。
+//! 只读的 Windows 主机采样，额度仅返回用量窗口和采样状态。
 use super::status_metrics::{terminals, Interfaces, NetworkSampler};
-use crate::{auth, capabilities::quota_access, errors::AppError, state::AppState, windows_quota};
+use crate::{
+    auth, capabilities::quota_access, codex::remote, errors::AppError, state::AppState,
+    windows_quota,
+};
 use axum::{
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
     Json,
 };
@@ -187,7 +190,11 @@ fn sample(network: &NetworkSampler) -> Value {
         "network":network.sample(interfaces()),"memory":memory,"disks":disks.iter().map(|disk| disk.snapshot()).collect::<Vec<_>>()})
 }
 
-pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn server_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     let session = match auth::require_auth(&state, &headers) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -201,9 +208,24 @@ pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMa
             authorized.then(windows_quota::claude),
         )
     });
-    let (snapshot, codex) = tokio::join!(sampling, async {
+    let refresh = super::query_params(&uri)
+        .get("refreshQuota")
+        .is_some_and(|v| v == "1");
+    let wsl = async {
+        if authorized
+            && session.credential_id.is_some()
+            && crate::windows_tray::automatic_projects()
+            && crate::capabilities::can_read_tasks(&state, session.user.id)
+        {
+            return tokio::time::timeout(Duration::from_secs(3), remote::wsl_quotas(&state))
+                .await
+                .unwrap_or_default();
+        }
+        Vec::new()
+    };
+    let (snapshot, wsl, codex) = tokio::join!(sampling, wsl, async {
         if authorized {
-            Some(windows_quota::codex(&state.codex).await)
+            Some(windows_quota::codex(&state.codex, refresh).await)
         } else {
             None
         }
@@ -217,7 +239,7 @@ pub async fn server_status(State(state): State<Arc<AppState>>, headers: HeaderMa
     let mut result =
         json!({"system":system,"generatedAt":crate::util::now_ms(),"terminals":capacity});
     if let (Some(claude), Some(codex)) = (claude, codex) {
-        result["quotas"] = json!({"claude":claude,"codex":codex});
+        result["quotas"] = json!({"claude":claude,"codex":codex,"wsl":wsl});
     }
     Json(result).into_response()
 }

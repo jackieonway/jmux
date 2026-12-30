@@ -411,3 +411,27 @@ mod tests {
         }
     }
 }
+
+// 状态页轮询只访问正在运行的发行版，避免唤醒已关闭的 WSL。
+pub(super) async fn running_wsl() -> String {
+    let Ok(mut cmd) = system_command("wsl.exe") else {
+        return String::new();
+    };
+    let Ok(output) = cmd
+        .args(["--list", "--running", "--quiet"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+    else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    let units: Vec<_> = output
+        .stdout
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}

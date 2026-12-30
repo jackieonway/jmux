@@ -47,7 +47,9 @@ Windows 打开任务终端需 `JMUX_TERMINAL_WRITE=1`，归档、恢复和确认
 
 Windows 只读镜像默认关闭。需要时在私有 `jmux.env` 设置 `JMUX_MIRROR_READ=1`，按原有终端退出规则重新启动服务，再通过本机 `jmux mirror start codex` 或 `jmux mirror start claude` 明确启动共享来源。用 `jmux mirror list` 查询标识，`jmux mirror remove <UUID>` 只撤销共享。详见[本地接入、权限和回退](validation/windows-mirrors.md)。
 
-Windows 状态页优先读取最近的 Codex 配额记录。超过 15 分钟或窗口到达重置时间时，刷新会自动查询当前控制服务。看到「等待更新」时，请查看采样时间和查询提示。「上次已用」只表示当时的用量。「等待新周期数据」表示已到重置时间，需等待新记录。
+Windows 状态页优先读取最近的 Codex 配额记录。点击「刷新」会立即查询 Windows 控制服务，同时重新读取 WSL 记录。服务商不支持实时查询时，额度和采样时间只随新的会话额度事件更新。超过 15 分钟或窗口到达重置时间时，刷新会自动查询当前控制服务。看到「等待更新」时，请查看采样时间和查询提示。「上次已用」只表示当时的用量。「等待新周期数据」表示已到重置时间，需等待新记录。
+
+安装版会单独显示 ChatGPT 已保存、已注册且正在运行的 WSL 发行版额度。需要发行版内有 /usr/bin/python3，采样目录为默认用户的 ~/.codex/sessions。Windows 和各发行版的窗口分别显示，不合计。
 
 Windows 上的 Claude 额度采集可在设置页启用。已有自定义状态栏时保留原配置。更换配置目录、卸载或回退前，先在设置页停用采集，再检查状态栏。程序路径变化时需重新确认。详见[采集设置验证](validation/windows-quota.md)。
 

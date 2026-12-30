@@ -20,7 +20,7 @@ Windows x64 与 Linux 共用 Web 资源、鉴权及四个底部菜单。Windows 
 
 `POST /api/providers/dedicated` 显式 terminal 即使带初始提示也创建原始终端。codex 用于 Linux、WSL2 和 Windows 上的 Codex 任务，需同时允许任务与终端写入。省略 kind 时 Linux 保留按提示推断的规则，Windows 使用终端。类型未知或不匹配时拒绝。操作沿用 operationId 去重，Windows 创建需提交目录接口最近返回的 cwd（current）和 directoryId。
 
-Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。优先读取同一 CODEX_HOME 下最新的本地额度事件。没有可用窗口、采样超过 15 分钟、采样时间异常或窗口已到重置时间时，查询控制端的 `account/rateLimits/read`。实时查询失败时保留原始采样时间和来源，附带查询失败原因。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
+Windows 的实例所有者可从状态页读取当前 Codex 控制服务的额度窗口。常规采样优先读取同一 CODEX_HOME 下最新的本地额度事件。手动刷新会强制查询控制端，成功后页面继续轮询实时来源，优先使用 rateLimitsByLimitId.codex 的窗口，兼容 rateLimits。没有可用窗口、采样超过 15 分钟、采样时间异常或窗口已到重置时间时，查询控制端的 `account/rateLimits/read`。实时查询失败时保留原始采样时间和来源，附带查询失败原因。Windows 安装版还为已配对且有任务读取权限的所有者单独展示正在运行的 WSL 发行版额度。采样前后均核对桌面授权，固定脚本仅输出默认用户的额度字段，按发行版独立计算。Claude 采集需在设置中主动开启，独立进程通过标准输入接收状态栏数据，仅保存额度、重置时间和采集状态。详见[配额边界与回退](validation/windows-quota.md)。
 
 ### Windows 专用终端
 

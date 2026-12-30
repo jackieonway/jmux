@@ -52,6 +52,8 @@ fn live_quota_reads_the_same_windows_as_parity() {
     "rateLimits":{"primary":{"usedPercent":24,"windowDurationMins":300,"resetsAt":seconds},
         "secondary":{"usedPercent":11,"windowDurationMins":10080,"resetsAt":seconds*1000}
     }});
+    let pools = json!({"rateLimitsByLimitId":{"codex":raw["rateLimits"],"review":{"primary":{"usedPercent":99}}}});
+    assert_eq!(codex_snapshot(Ok(pools))["windows"][0]["usedPercent"], 24.0);
     let q = codex_snapshot(Ok(raw));
     assert_eq!(q["source"], "appServer");
     assert_eq!(q["windows"][0]["usedPercent"], 24.0);
@@ -392,7 +394,7 @@ async fn isolated_account_quota() {
         client.socket_path
     );
     assert_eq!(client.control_status().await, "ready");
-    let value = codex(&client).await;
+    let value = codex(&client, false).await;
     if env::var_os("JMUX_TEST_ROLLOUT").is_some() {
         assert_eq!(value["state"], "ok");
         assert_eq!(value["source"], "rollout");
@@ -411,6 +413,17 @@ async fn isolated_account_quota() {
             assert!(value["capturedAt"].as_i64().unwrap() < now_ms() - 900_000);
         } else {
             assert!(value.get("reason").is_none());
+            let refreshed = codex(&client, true).await;
+            assert_eq!(refreshed["source"], "rollout");
+            assert_eq!(refreshed["capturedAt"], value["capturedAt"]);
+            assert_eq!(
+                refreshed["reason"],
+                if env::var_os("JMUX_TEST_PROVIDER").is_some() {
+                    "provider_no_account"
+                } else {
+                    "login_required"
+                }
+            );
         }
         return;
     }

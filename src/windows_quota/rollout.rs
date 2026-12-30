@@ -207,7 +207,7 @@ mod tests {
         fs::write(day.join("unexpected.jsonl"), fixture()).unwrap();
         assert!(read(&client).await.is_none());
         fs::write(&target, fixture()).unwrap();
-        let result = codex(&client).await;
+        let result = codex(&client, false).await;
         assert_eq!(result["state"], "ok");
         assert_eq!(result["source"], "rollout");
         assert_eq!(result["windows"][0]["usedPercent"], 38.0);

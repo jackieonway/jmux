@@ -20,7 +20,7 @@ type Quota = {
 type Sample = {
   generatedAt?: number;
   terminals?: { active?: number; limit?: number; codex?: boolean; claude?: boolean };
-  quotas?: { codex?: Quota; claude?: Quota };
+  quotas?: { codex?: Quota; claude?: Quota; wsl?: (Quota & { distribution: string })[] };
   system?: {
     cpu?: { usagePercent?: number };
     memory?: Usage;
@@ -95,19 +95,23 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
   const [snapshot, save] = useState<{ data: Sample; received: number }>(),
     [clock, tick] = useState(() => performance.now()),
     [revision, reload] = useState(0),
+    [refreshing, setRefreshing] = useState(false),
     [error, fail] = useState(false);
   useEffect(() => {
     if (!active) return;
     const c = new AbortController();
     let busy = false;
+    // 实时查询成功后继续查询，避免下次轮询又展示较早的会话记录。
+    let live = revision > 0;
     async function load() {
       if (document.hidden || busy) return;
       busy = true;
       try {
-        const sample = await read<Sample>("/api/jmux/status",
+        const sample = await read<Sample>(live ? "/api/jmux/status?refreshQuota=1" : "/api/jmux/status",
           AbortSignal.any([c.signal, AbortSignal.timeout(10000)]));
         if (!sample || typeof sample !== "object") throw Error();
         if (c.signal.aborted) return;
+        live = sample.quotas?.codex?.source === "appServer";
         const received = performance.now();
         // 重复收到同一份缓存样本时，不重置样本年龄和倒计时。
         save((last) => ({
@@ -120,6 +124,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         if (!c.signal.aborted) fail(true);
       } finally {
         busy = false;
+        if (!c.signal.aborted) setRefreshing(false);
       }
     }
     void load();
@@ -229,9 +234,12 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
       </article>
     );
   }
-  const quota = ["claude", "codex"].map((key) => {
-    const q = data?.quotas?.[key as "codex" | "claude"];
-    const name = key === "codex" ? "Codex" : "Claude";
+  const wsl = data?.quotas?.wsl ?? [];
+  const quota = [
+    { key: "claude", name: "Claude", q: data?.quotas?.claude },
+    { key: "codex", name: wsl.length ? "Codex · Windows" : "Codex", q: data?.quotas?.codex },
+    ...wsl.map((q, i) => ({ key: "wsl-" + i + "-", name: "Codex · WSL · " + q.distribution, q })),
+  ].map(({ key, name, q }) => {
     if (q?.state !== "ok" || !Array.isArray(q.windows) || !q.windows.length) {
       const notice = key === "codex" && codexNotice(q?.reason, t);
       if (notice) return (
@@ -249,7 +257,7 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
         </article>
       );
     }
-    const source = key === "codex" && (q.source === "appServer"
+    const source = key !== "claude" && (q.source === "appServer"
       ? t("实时查询", "Live query")
       : q.source === "rollout" ? t("本地记录", "Local record") : "");
     const outdated = error || !stamp(data?.generatedAt) || stale(q.capturedAt, 900000);
@@ -337,8 +345,8 @@ export function Status({ t, active }: { t: Translate; active: boolean }) {
     <main className="fields metrics p-4">
       <div className="sample">
         {t("采样", "Sample")} · {date(data?.generatedAt)}{" "}
-        <button onClick={() => reload(revision + 1)}>
-          {t("刷新", "Refresh")}
+        <button disabled={refreshing} onClick={() => { setRefreshing(true); reload(revision + 1); }}>
+          {refreshing ? t("刷新中…", "Refreshing…") : t("刷新", "Refresh")}
         </button>
       </div>
       {error && <p role="alert">{t("无法刷新", "Refresh failed")}</p>}
